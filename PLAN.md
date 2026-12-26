@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–5 complete, 2026-12-26  
+Status: Milestones 1–6 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -388,11 +388,35 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   Full report: `reports/milestone-5-simulator.md`. Retired hurt, Impact
   Player substitutions and super overs remain deferred.
 
-### Milestone 6 — Weather/tracking ablations
+### Milestone 6 — Weather/tracking ablations ✅ (neither enrichment enabled)
 
 - Venue coordinates and Open-Meteo cache
 - Ari dataset coverage audit, then tracking-tendency features
 - Gate: each enrichment must improve held-out metrics to remain enabled
+- Gate measured, neither enrichment passed (2025 validation, 2026
+  sealed; predeclared criterion: log-loss improvement with match-level
+  bootstrap 95% CI entirely below zero and calibration not materially
+  worse, vs Milestone 4 neural 1.5955): neural+weather 1.5961
+  (Δ +0.0006, 95% CI [−0.0003, +0.0014]), neural+tracking 1.5958
+  (Δ +0.0003, 95% CI [−0.0008, +0.0015]); logistic sensitivity checks
+  also showed no improvement. Both enrichments stay off by default;
+  combined variant not run per the predeclared rule. Full report:
+  `reports/milestone-6-weather-tracking.md`.
+- Weather: `data/reference/venues.csv` (36 canonical venues, city
+  centroids + timezones), batched cached fetch in
+  `src/cricket_predictor/enrichment/weather.py`. Primary source is
+  Open-Meteo ERA5; the 2026-12-26 run used the NASA POWER MERRA-2
+  fallback because the Open-Meteo free-tier daily limit for the
+  shared egress IP was already exhausted (429, reset midnight UTC).
+  Features anchor at/before an assumed 19:30 local start (Cricsheet
+  has dates, no start times); 1,169/1,169 matches covered.
+- Tracking: Ari Adaikalam's `cricinfo_tracking.csv` obtained via
+  Kaggle's public download endpoint; 277,961 rows joining 1,168/1,169
+  IPL matches up to 2025. Line/length coverage is ~99.5%+ from 2014
+  and near zero before; shot ~99.6% overall, timestamps ~98%+ from
+  2020. Prior-match-only shrunk tendency features plus
+  previous-delivery indicators; current-ball descriptors never inputs.
+  No tracking data or row-level derivatives are committed.
 
 ### Milestone 7 — Web app
 
@@ -412,7 +436,17 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
 - New public repository named `cricket-predictor`, because none of the existing
   repositories is a cricket project
 
-## 13. Decisions still needing owner approval
+## 13. Owner decisions
 
-1. Whether v1 is a public portfolio app or local-only until the model report is strong
-2. Whether to include Ari/Cricinfo-derived fields at all in a public version, given licensing restrictions
+1. Resolved 2026-12-26: the app is for personal use only and will not
+   be monetised; it may be shared privately with friends/family, and
+   possibly put on the owner's personal website. If a public website
+   version happens, the proposed split is a public
+   Cricsheet(+weather)-only demo with any Cricinfo-tracking version
+   kept private/password-protected; final call deferred until after
+   Milestone 6 (which found neither enrichment improves the model, so
+   the production candidate remains Cricsheet-only).
+2. Ari/Cricinfo-derived fields are acceptable to the owner in the
+   private, non-commercial deployment if they ever pass the gate;
+   committing or redistributing the raw tracking data in the public
+   repository remains out.

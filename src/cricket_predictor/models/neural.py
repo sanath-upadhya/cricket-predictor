@@ -602,8 +602,20 @@ def train_neural(
     seeds: tuple[int, ...] = DEFAULT_SEEDS,
     config: dict | None = None,
     milestone3_predictions_path: str | Path | None = None,
+    feature_columns: list[str] | None = None,
+    variants_to_run: tuple[str, ...] = VARIANTS,
+    reference_predictions: dict[str, np.ndarray] | None = None,
+    reference_name: str = "M2 logistic",
+    reference_source_label: str | None = None,
 ) -> dict:
-    """Run the full predeclared Milestone 4 protocol on an eligible frame."""
+    """Run the full predeclared Milestone 4 protocol on an eligible frame.
+
+    Milestone 6 enrichment ablations reuse this protocol unchanged with
+    ``feature_columns`` extended by the enrichment columns, a single
+    (primary) variant, and the Milestone 4 ensemble as the bootstrap
+    reference. Defaults reproduce Milestone 4 exactly.
+    """
+    feature_columns = list(feature_columns or MODEL_FEATURE_COLUMNS)
     torch = _require_torch()
     config = {**NEURAL_CONFIG, **(config or {})}
     started = time.monotonic()
@@ -637,7 +649,7 @@ def train_neural(
     match_ids = np.array(validation["match_id"].to_list())
 
     # Inner phase: encoder/vocabularies fit on inner train only.
-    inner_encoder = OneHotFeatureEncoder(MODEL_FEATURE_COLUMNS).fit(inner_train)
+    inner_encoder = OneHotFeatureEncoder(feature_columns).fit(inner_train)
     inner_vocabs = {
         column: build_vocab(inner_train[column].to_list()) for column, _ in ENTITY_COLUMNS
     }
@@ -649,7 +661,7 @@ def train_neural(
     inner_tabular_dim = inner_data["inner_train"]["tabular"].shape[1]
 
     # Final phase: encoder/vocabularies refit on all pre-2025 data.
-    final_encoder = OneHotFeatureEncoder(MODEL_FEATURE_COLUMNS).fit(full_train)
+    final_encoder = OneHotFeatureEncoder(feature_columns).fit(full_train)
     final_vocabs = {
         column: build_vocab(full_train[column].to_list()) for column, _ in ENTITY_COLUMNS
     }
@@ -664,7 +676,7 @@ def train_neural(
 
     variants: dict[str, dict] = {}
     checkpoints: dict[str, dict] = {}
-    for variant in VARIANTS:
+    for variant in variants_to_run:
         inner_runs = []
         for seed in seeds:
             run = _train_one(
@@ -746,8 +758,9 @@ def train_neural(
             "metrics": summarise(y_val, scaled_ensemble, runs_val, mean_runs),
         }
 
-    reference = None
-    if milestone3_predictions_path is not None:
+    reference = reference_predictions
+    reference_source = reference_source_label or "supplied reference predictions"
+    if reference is None and milestone3_predictions_path is not None:
         reference = _load_milestone3_predictions(Path(milestone3_predictions_path), validation)
     if reference is None:
         # Regenerate logistic deterministically; M1/M3 fall back to the
@@ -759,7 +772,7 @@ def train_neural(
         )
         reference = {"M2 logistic": logistic.predict_proba(validation)}
         reference_source = "regenerated logistic (Milestone 3 artifact absent/misaligned)"
-    else:
+    elif milestone3_predictions_path is not None and reference_predictions is None:
         reference_source = "artifacts/milestone-3/validation_predictions.parquet (aligned)"
 
     reference_metrics = {
@@ -767,7 +780,7 @@ def train_neural(
     }
     primary = variants[PRIMARY_VARIANT]
     bootstrap_vs_logistic = bootstrap_log_loss_diff(
-        y_val, primary["predictions"], reference["M2 logistic"], match_ids
+        y_val, primary["predictions"], reference[reference_name], match_ids
     )
 
     return {
@@ -786,6 +799,9 @@ def train_neural(
         "reference_metrics": reference_metrics,
         "reference_source": reference_source,
         "bootstrap_vs_logistic": bootstrap_vs_logistic,
+        "bootstrap_vs_reference": bootstrap_vs_logistic,
+        "reference_name": reference_name,
+        "feature_columns": feature_columns,
         "y_validation": y_val,
         "validation_frame": validation,
         "runtime_seconds": time.monotonic() - started,

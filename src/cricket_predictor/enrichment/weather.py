@@ -1,0 +1,541 @@
+"""Milestone 6 weather enrichment: historical reanalysis per venue/match.
+
+Sources
+-------
+Primary (PLAN.md Section 3): Open-Meteo historical archive API (ERA5 /
+ERA5-Land), free, no key, CC BY 4.0. Fallback: NASA POWER hourly point API
+(MERRA-2 reanalysis), also free and keyless. The fallback exists because
+the Open-Meteo free tier enforces a daily request limit per egress IP;
+on a shared IP that limit can already be exhausted before we make a
+single request (observed 2026-12-26: HTTP 429, ``Retry-After`` ~5.8h,
+reset at midnight UTC). Both sources are hourly modelled reanalysis on a
+coarse grid (~25 km ERA5, ~50 km MERRA-2), not in-stadium measurements,
+and both are fetched into the same canonical hourly table so the feature
+derivation and ablation are source-agnostic. The report records which
+source actually supplied the ablation data.
+
+Timing honesty
+--------------
+Cricsheet gives match dates but no start times. IPL matches are mostly
+evening starts (~19:30 local) with some afternoon starts (~15:30). To
+stay computable before the match in a live setting (where a forecast
+would be used), every feature is anchored at or before an assumed
+19:30 local start: afternoon/evening-approach means and trends up to
+19:00, and precipitation sums over the 6/24/72 hours before 19:30.
+No post-start reanalysis actuals are used. The cost is approximation:
+for afternoon matches some "pre-start" hours are actually in-match, and
+second-innings dew is proxied by the humidity/dew-point-spread trend
+into the evening plus an innings interaction, not measured at 22:00.
+
+The 2026 season is sealed: fetch windows and match features are built
+only for matches up to the end of 2025 by default.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import polars as pl
+
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+NASA_POWER_HOURLY_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
+SOURCES = ("open-meteo", "nasa-power")
+
+# Canonical hourly columns. Wind gusts exist only in Open-Meteo; the
+# feature derivation deliberately uses only variables both sources have.
+HOURLY_COLUMNS: tuple[str, ...] = (
+    "venue_id",
+    "timestamp_utc",
+    "temperature_c",
+    "relative_humidity_pct",
+    "dew_point_c",
+    "precipitation_mm",
+    "cloud_cover_pct",
+    "pressure_hpa",
+    "wind_speed_ms",
+    "wind_direction_deg",
+    "wind_gusts_ms",
+)
+
+_OPEN_METEO_HOURLY = (
+    "temperature_2m,relative_humidity_2m,dew_point_2m,precipitation,"
+    "cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,"
+    "wind_gusts_10m"
+)
+_OPEN_METEO_MAP = {
+    "temperature_2m": "temperature_c",
+    "relative_humidity_2m": "relative_humidity_pct",
+    "dew_point_2m": "dew_point_c",
+    "precipitation": "precipitation_mm",
+    "cloud_cover": "cloud_cover_pct",
+    "surface_pressure": "pressure_hpa",
+    "wind_speed_10m": "wind_speed_ms",
+    "wind_direction_10m": "wind_direction_deg",
+    "wind_gusts_10m": "wind_gusts_ms",
+}
+_NASA_POWER_PARAMETERS = "T2M,RH2M,T2MDEW,PRECTOTCORR,CLOUD_AMT,PS,WS10M,WD10M"
+_NASA_POWER_MAP = {
+    "T2M": "temperature_c",
+    "RH2M": "relative_humidity_pct",
+    "T2MDEW": "dew_point_c",
+    "PRECTOTCORR": "precipitation_mm",
+    "CLOUD_AMT": "cloud_cover_pct",
+    "PS": "pressure_hpa",  # kPa in the API; converted to hPa on parse
+    "WS10M": "wind_speed_ms",
+    "WD10M": "wind_direction_deg",
+}
+_NASA_FILL = -999.0
+
+# Assumed local start anchor; see module docstring.
+ANCHOR_HOUR = 19
+ANCHOR_MINUTE = 30
+
+MATCH_WEATHER_COLUMNS: tuple[str, ...] = (
+    "wx_available",
+    "wx_temp_afternoon_c",
+    "wx_temp_evening_c",
+    "wx_temp_day_max_c",
+    "wx_humidity_afternoon_pct",
+    "wx_humidity_evening_pct",
+    "wx_humidity_rise_pct",
+    "wx_dew_point_evening_c",
+    "wx_dew_spread_evening_c",
+    "wx_dew_spread_trend_c",
+    "wx_precip_prev_6h_mm",
+    "wx_precip_prev_24h_mm",
+    "wx_precip_prev_72h_mm",
+    "wx_cloud_evening_pct",
+    "wx_pressure_evening_hpa",
+    "wx_wind_speed_evening_ms",
+    "wx_wind_dir_sin",
+    "wx_wind_dir_cos",
+)
+
+# Per-delivery columns: match weather plus second-innings interactions
+# (dew is primarily a chase phenomenon).
+WEATHER_FEATURE_COLUMNS: tuple[str, ...] = MATCH_WEATHER_COLUMNS + (
+    "wx_humidity_x_innings2",
+    "wx_dew_spread_x_innings2",
+)
+
+
+class WeatherRateLimitError(RuntimeError):
+    """Raised when a weather API asks us to back off for a long time.
+
+    Fetching stops rather than hammering the API; already-cached windows
+    remain usable and the fetch can be resumed later.
+    """
+
+    def __init__(self, source: str, retry_after_seconds: float | None) -> None:
+        self.source = source
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(
+            f"{source} rate limit hit (Retry-After: {retry_after_seconds}s); "
+            "stopping fetch. Cached windows are kept; rerun later to resume, "
+            "or use --source nasa-power."
+        )
+
+
+def load_venue_reference(path: str | Path = "data/reference/venues.csv") -> pl.DataFrame:
+    """Load and validate the committed venue coordinate reference."""
+    venues = pl.read_csv(path)
+    required = {"venue_id", "venue_name", "city", "latitude", "longitude", "timezone"}
+    missing = required - set(venues.columns)
+    if missing:
+        raise ValueError(f"Venue reference missing columns: {sorted(missing)}")
+    if venues["venue_id"].n_unique() != venues.height:
+        raise ValueError("Venue reference has duplicate venue_id values")
+    for row in venues.iter_rows(named=True):
+        if not (-90.0 <= row["latitude"] <= 90.0 and -180.0 <= row["longitude"] <= 180.0):
+            raise ValueError(f"Invalid coordinates for venue {row['venue_id']}")
+        ZoneInfo(row["timezone"])  # raises on an unknown timezone
+    return venues
+
+
+def fetch_windows(
+    matches: pl.DataFrame,
+    max_match_date: date = date(2025, 12, 31),
+    merge_gap_days: int = 21,
+    pad_before_days: int = 4,
+    pad_after_days: int = 1,
+) -> list[dict]:
+    """Contiguous per-venue date windows covering matches up to a cutoff.
+
+    Windows are padded before each match (for 72h precipitation) and
+    merged across small gaps so we make ~10^2 requests, not one per
+    match. Matches after ``max_match_date`` (the sealed 2026 season by
+    default) never generate windows.
+    """
+    eligible = matches.filter(pl.col("match_date") <= max_match_date)
+    windows: list[dict] = []
+    for (venue_id,), group in eligible.group_by(["venue_id"], maintain_order=True):
+        dates = sorted(group["match_date"].to_list())
+        start = dates[0] - timedelta(days=pad_before_days)
+        end = dates[0] + timedelta(days=pad_after_days)
+        for match_date in dates[1:]:
+            window_start = match_date - timedelta(days=pad_before_days)
+            window_end = match_date + timedelta(days=pad_after_days)
+            if (window_start - end).days <= merge_gap_days:
+                end = max(end, window_end)
+            else:
+                windows.append({"venue_id": venue_id, "start": start, "end": end})
+                start, end = window_start, window_end
+        windows.append({"venue_id": venue_id, "start": start, "end": end})
+    return sorted(windows, key=lambda w: (w["venue_id"], w["start"]))
+
+
+def _request_url(source: str, venue: dict, start: date, end: date) -> str:
+    if source == "open-meteo":
+        params = {
+            "latitude": venue["latitude"],
+            "longitude": venue["longitude"],
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "hourly": _OPEN_METEO_HOURLY,
+            "wind_speed_unit": "ms",
+            "timezone": venue["timezone"],
+        }
+        return f"{OPEN_METEO_ARCHIVE_URL}?{urllib.parse.urlencode(params)}"
+    if source == "nasa-power":
+        params = {
+            "parameters": _NASA_POWER_PARAMETERS,
+            "community": "RE",
+            "longitude": venue["longitude"],
+            "latitude": venue["latitude"],
+            "start": start.strftime("%Y%m%d"),
+            "end": end.strftime("%Y%m%d"),
+            "format": "JSON",
+            "time-standard": "UTC",
+        }
+        return f"{NASA_POWER_HOURLY_URL}?{urllib.parse.urlencode(params)}"
+    raise ValueError(f"Unknown weather source: {source!r} (expected one of {SOURCES})")
+
+
+def _http_get_json(
+    url: str,
+    source: str,
+    opener: Callable[..., object] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    max_retries: int = 3,
+) -> dict:
+    """GET JSON with bounded retry/backoff; long 429s stop the fetch."""
+    open_url = opener or urllib.request.urlopen
+    for attempt in range(max_retries + 1):
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "cricket-predictor/0.1 (research; weather ablation)"}
+        )
+        try:
+            with open_url(request, timeout=120) as response:  # noqa: S310 - fixed API hosts
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            if error.code == 429:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                retry_seconds = float(retry_after) if retry_after else None
+                if retry_seconds is None or retry_seconds > 60:
+                    raise WeatherRateLimitError(source, retry_seconds) from error
+                sleep(retry_seconds)
+                continue
+            if error.code >= 500 and attempt < max_retries:
+                sleep(2.0**attempt)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < max_retries:
+                sleep(2.0**attempt)
+                continue
+            raise
+    raise RuntimeError(f"Weather fetch failed after {max_retries} retries: {url}")
+
+
+def parse_open_meteo(payload: dict, venue: dict) -> pl.DataFrame:
+    """Canonical hourly rows from an Open-Meteo archive response.
+
+    Open-Meteo returns local wall-clock timestamps in the requested
+    timezone; they are converted to UTC here.
+    """
+    hourly = payload.get("hourly") or {}
+    times = hourly.get("time") or []
+    timezone = ZoneInfo(venue["timezone"])
+    rows: dict[str, list] = {column: [] for column in HOURLY_COLUMNS}
+    for i, stamp in enumerate(times):
+        local = datetime.fromisoformat(stamp).replace(tzinfo=timezone)
+        rows["venue_id"].append(venue["venue_id"])
+        rows["timestamp_utc"].append(local.astimezone(UTC).replace(tzinfo=None))
+        for api_name, column in _OPEN_METEO_MAP.items():
+            values = hourly.get(api_name) or []
+            rows[column].append(values[i] if i < len(values) else None)
+    return pl.DataFrame(rows, schema=_hourly_schema())
+
+
+def parse_nasa_power(payload: dict, venue: dict) -> pl.DataFrame:
+    """Canonical hourly rows from a NASA POWER hourly response (UTC)."""
+    parameters = (payload.get("properties") or {}).get("parameter") or {}
+    stamps = sorted({stamp for series in parameters.values() for stamp in series})
+    rows: dict[str, list] = {column: [] for column in HOURLY_COLUMNS}
+    for stamp in stamps:
+        rows["venue_id"].append(venue["venue_id"])
+        rows["timestamp_utc"].append(datetime.strptime(stamp, "%Y%m%d%H"))
+        for api_name, column in _NASA_POWER_MAP.items():
+            value = (parameters.get(api_name) or {}).get(stamp)
+            if value is None or value <= _NASA_FILL + 1:
+                rows[column].append(None)
+            elif column == "pressure_hpa":
+                rows[column].append(float(value) * 10.0)  # kPa -> hPa
+            else:
+                rows[column].append(float(value))
+        rows["wind_gusts_ms"].append(None)
+    return pl.DataFrame(rows, schema=_hourly_schema())
+
+
+def _hourly_schema() -> dict:
+    schema = {column: pl.Float64 for column in HOURLY_COLUMNS}
+    schema["venue_id"] = pl.String
+    schema["timestamp_utc"] = pl.Datetime("us")
+    return schema
+
+
+_PARSERS = {"open-meteo": parse_open_meteo, "nasa-power": parse_nasa_power}
+
+
+def fetch_weather(
+    matches: pl.DataFrame,
+    venues: pl.DataFrame,
+    cache_dir: str | Path = "data/raw/weather",
+    source: str = "open-meteo",
+    max_match_date: date = date(2025, 12, 31),
+    opener: Callable[..., object] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    request_delay_seconds: float = 0.25,
+) -> dict:
+    """Fetch (or reuse cached) hourly weather for all match windows.
+
+    Raw JSON responses are cached under ``cache_dir/<source>/`` with a
+    manifest recording URL parameters, fetch time and SHA-256. Nothing
+    under the cache is committed. Returns a summary dict; the canonical
+    hourly table is written to ``cache_dir/hourly_<source>.parquet``.
+    """
+    if source not in SOURCES:
+        raise ValueError(f"Unknown weather source: {source!r} (expected one of {SOURCES})")
+    cache = Path(cache_dir) / source
+    cache.mkdir(parents=True, exist_ok=True)
+    venue_by_id = {row["venue_id"]: row for row in venues.iter_rows(named=True)}
+    windows = fetch_windows(matches, max_match_date=max_match_date)
+    manifest_path = cache / "manifest.json"
+    manifest: list[dict] = []
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text())
+    manifest_keys = {(e["venue_id"], e["start"], e["end"]) for e in manifest}
+
+    frames: list[pl.DataFrame] = []
+    fetched = 0
+    cached = 0
+    started = time.monotonic()
+    for window in windows:
+        venue = venue_by_id.get(window["venue_id"])
+        if venue is None:
+            raise ValueError(f"Match venue {window['venue_id']} missing from venue reference")
+        name = f"{window['venue_id']}_{window['start']}_{window['end']}.json"
+        path = cache / name
+        if path.is_file():
+            payload = json.loads(path.read_text())
+            cached += 1
+        else:
+            url = _request_url(source, venue, window["start"], window["end"])
+            payload = _http_get_json(url, source, opener=opener, sleep=sleep)
+            raw = json.dumps(payload).encode("utf-8")
+            path.write_bytes(raw)
+            fetched += 1
+            key = (window["venue_id"], window["start"].isoformat(), window["end"].isoformat())
+            if key not in manifest_keys:
+                manifest.append(
+                    {
+                        "venue_id": window["venue_id"],
+                        "start": window["start"].isoformat(),
+                        "end": window["end"].isoformat(),
+                        "url": url,
+                        "fetched_at_utc": datetime.now(UTC).isoformat(),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "bytes": len(raw),
+                    }
+                )
+                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            if request_delay_seconds > 0:
+                sleep(request_delay_seconds)
+        frames.append(_PARSERS[source](payload, venue))
+
+    hourly = (
+        pl.concat(frames).unique(subset=["venue_id", "timestamp_utc"], keep="first")
+        if frames
+        else pl.DataFrame(schema=_hourly_schema())
+    ).sort(["venue_id", "timestamp_utc"])
+    output_path = Path(cache_dir) / f"hourly_{source}.parquet"
+    hourly.write_parquet(output_path)
+    return {
+        "source": source,
+        "windows": len(windows),
+        "fetched": fetched,
+        "cached": cached,
+        "hourly_rows": hourly.height,
+        "venues": hourly["venue_id"].n_unique() if hourly.height else 0,
+        "hourly_path": str(output_path),
+        "runtime_seconds": time.monotonic() - started,
+    }
+
+
+def _window_mean(
+    hours: np.ndarray, values: np.ndarray, start_hour: int, end_hour: int
+) -> float | None:
+    mask = (hours >= start_hour) & (hours < end_hour) & ~np.isnan(values)
+    return float(values[mask].mean()) if mask.any() else None
+
+
+def build_match_weather(
+    matches: pl.DataFrame,
+    hourly: pl.DataFrame,
+    venues: pl.DataFrame,
+    max_match_date: date = date(2025, 12, 31),
+) -> pl.DataFrame:
+    """One weather feature row per match (up to the 2025 cutoff).
+
+    All aggregates use local hours at or before the assumed 19:30 start
+    anchor; precipitation sums cover the hours before the anchor.
+    Matches with no hourly coverage get ``wx_available = 0`` and nulls
+    (the model encoder imputes train medians).
+    """
+    venue_by_id = {row["venue_id"]: row for row in venues.iter_rows(named=True)}
+    hourly_by_venue: dict[str, tuple[np.ndarray, dict[str, np.ndarray]]] = {}
+    for (venue_id,), group in hourly.group_by(["venue_id"], maintain_order=True):
+        group = group.sort("timestamp_utc")
+        stamps = group["timestamp_utc"].to_numpy().astype("datetime64[us]")
+        columns = {
+            column: group[column].to_numpy().astype(np.float64) for column in HOURLY_COLUMNS[2:]
+        }
+        hourly_by_venue[venue_id] = (stamps, columns)
+
+    eligible = matches.filter(pl.col("match_date") <= max_match_date).sort(
+        ["match_date", "match_id"]
+    )
+    rows: list[dict] = []
+    for match in eligible.iter_rows(named=True):
+        row: dict = {"match_id": match["match_id"], "venue_id": match["venue_id"]}
+        for column in MATCH_WEATHER_COLUMNS:
+            row[column] = None
+        row["wx_available"] = 0.0
+        venue = venue_by_id.get(match["venue_id"])
+        entry = hourly_by_venue.get(match["venue_id"])
+        if venue is not None and entry is not None:
+            stamps, columns = entry
+            timezone = ZoneInfo(venue["timezone"])
+            anchor_local = datetime(
+                match["match_date"].year,
+                match["match_date"].month,
+                match["match_date"].day,
+                ANCHOR_HOUR,
+                ANCHOR_MINUTE,
+                tzinfo=timezone,
+            )
+            anchor_utc = anchor_local.astimezone(UTC).replace(tzinfo=None)
+            anchor_np = np.datetime64(anchor_utc, "us")
+            # Local calendar day of the match, as UTC bounds.
+            day_start_local = anchor_local.replace(hour=0, minute=0)
+            day_start_utc = np.datetime64(
+                day_start_local.astimezone(UTC).replace(tzinfo=None), "us"
+            )
+            day_mask = (stamps >= day_start_utc) & (stamps < anchor_np)
+            if day_mask.any():
+                local_hours = (
+                    (stamps[day_mask] - day_start_utc).astype("timedelta64[h]").astype(int)
+                )
+                temp = columns["temperature_c"][day_mask]
+                humidity = columns["relative_humidity_pct"][day_mask]
+                dew = columns["dew_point_c"][day_mask]
+                spread = temp - dew
+                wind_dir = np.deg2rad(columns["wind_direction_deg"][day_mask])
+                evening = (local_hours >= 17) & (local_hours < 20)
+                row.update(
+                    {
+                        "wx_available": 1.0,
+                        "wx_temp_afternoon_c": _window_mean(local_hours, temp, 14, 17),
+                        "wx_temp_evening_c": _window_mean(local_hours, temp, 17, 20),
+                        "wx_temp_day_max_c": (
+                            float(np.nanmax(temp)) if not np.all(np.isnan(temp)) else None
+                        ),
+                        "wx_humidity_afternoon_pct": _window_mean(local_hours, humidity, 14, 17),
+                        "wx_humidity_evening_pct": _window_mean(local_hours, humidity, 17, 20),
+                        "wx_dew_point_evening_c": _window_mean(local_hours, dew, 17, 20),
+                        "wx_dew_spread_evening_c": _window_mean(local_hours, spread, 17, 20),
+                        "wx_cloud_evening_pct": _window_mean(
+                            local_hours, columns["cloud_cover_pct"][day_mask], 17, 20
+                        ),
+                        "wx_pressure_evening_hpa": _window_mean(
+                            local_hours, columns["pressure_hpa"][day_mask], 17, 20
+                        ),
+                        "wx_wind_speed_evening_ms": _window_mean(
+                            local_hours, columns["wind_speed_ms"][day_mask], 17, 20
+                        ),
+                    }
+                )
+                if row["wx_humidity_evening_pct"] is not None and (
+                    row["wx_humidity_afternoon_pct"] is not None
+                ):
+                    row["wx_humidity_rise_pct"] = (
+                        row["wx_humidity_evening_pct"] - row["wx_humidity_afternoon_pct"]
+                    )
+                afternoon_spread = _window_mean(local_hours, spread, 14, 17)
+                if row["wx_dew_spread_evening_c"] is not None and afternoon_spread is not None:
+                    row["wx_dew_spread_trend_c"] = row["wx_dew_spread_evening_c"] - afternoon_spread
+                if evening.any() and not np.all(np.isnan(wind_dir[evening])):
+                    row["wx_wind_dir_sin"] = float(np.nanmean(np.sin(wind_dir[evening])))
+                    row["wx_wind_dir_cos"] = float(np.nanmean(np.cos(wind_dir[evening])))
+                precip = columns["precipitation_mm"]
+                for label, hours_back in (("6h", 6), ("24h", 24), ("72h", 72)):
+                    start_np = anchor_np - np.timedelta64(hours_back, "h")
+                    mask = (stamps >= start_np) & (stamps < anchor_np)
+                    values = precip[mask]
+                    row[f"wx_precip_prev_{label}_mm"] = (
+                        float(np.nansum(values)) if mask.any() else None
+                    )
+        rows.append(row)
+
+    schema = {"match_id": pl.String, "venue_id": pl.String}
+    schema.update({column: pl.Float64 for column in MATCH_WEATHER_COLUMNS})
+    return pl.DataFrame(rows, schema=schema)
+
+
+def attach_weather_features(features: pl.DataFrame, match_weather: pl.DataFrame) -> pl.DataFrame:
+    """Join match weather onto delivery feature rows + innings interactions.
+
+    Rows whose match has no weather row (e.g. sealed 2026 rows if a
+    caller passes them) get null weather features and ``wx_available``
+    0; training code filters those seasons out before this point.
+    """
+    joined = features.join(match_weather.drop("venue_id"), on="match_id", how="left").with_columns(
+        pl.col("wx_available").fill_null(0.0)
+    )
+    second = (pl.col("innings_number") >= 2).cast(pl.Float64)
+    return joined.with_columns(
+        (pl.col("wx_humidity_evening_pct") * second).alias("wx_humidity_x_innings2"),
+        (pl.col("wx_dew_spread_evening_c") * second).alias("wx_dew_spread_x_innings2"),
+    )
+
+
+def weather_coverage(match_weather: pl.DataFrame) -> dict:
+    """Coverage summary for the report."""
+    available = match_weather.filter(pl.col("wx_available") > 0)
+    return {
+        "matches": match_weather.height,
+        "matches_with_weather": available.height,
+        "coverage": (available.height / match_weather.height if match_weather.height else math.nan),
+        "venues_with_weather": available["venue_id"].n_unique(),
+    }
