@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from cricket_predictor.features.build import build_features_from_parquet
 from cricket_predictor.ingest.cricsheet import (
     IPL_ARCHIVE_NAME,
     build_ipl_tables,
@@ -31,6 +32,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     all_parser.add_argument("--raw-dir", default="data/raw")
     all_parser.add_argument("--output-dir", default="data/processed")
+
+    features = subparsers.add_parser(
+        "build-features", help="Build point-in-time features from canonical Parquet tables"
+    )
+    features.add_argument("--input-dir", default="data/processed")
+    features.add_argument("--output-dir", default="data/processed")
     return parser
 
 
@@ -38,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "download-ipl":
         print(json.dumps(download_ipl_archive(args.raw_dir), indent=2, sort_keys=True))
+        return 0
+    if args.command == "build-features":
+        report = build_features_from_parquet(args.input_dir, args.output_dir)
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "download-and-build-ipl":
         manifest = download_ipl_archive(args.raw_dir)

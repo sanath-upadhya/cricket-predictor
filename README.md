@@ -13,7 +13,8 @@ protocol and milestone gates.
 
 ## Status
 
-Milestone 1 (data foundation) is complete. No production model yet.
+Milestones 1 (data foundation) and 2 (point-in-time features) are complete.
+No production model yet.
 
 The Cricsheet IPL archive currently builds to:
 
@@ -85,6 +86,59 @@ Each delivery row includes competition, format, gender, season and rules-era
 fields for future expansion, plus score, wickets and legal balls **before** the
 delivery. Schema and reconciliation validation runs during every build,
 including score/wicket/legal-ball progression for every innings.
+
+## Build point-in-time features
+
+```bash
+cricket-predictor build-features
+```
+
+This reads `matches.parquet` and `deliveries.parquet` from `data/processed/`
+and writes `data/processed/features.parquet` (one row per delivery attempt,
+295,732 rows on the current archive) plus `features_build_report.json`.
+Neither output is committed. `--input-dir` / `--output-dir` override the
+locations.
+
+Every feature is computable **before** the delivery it describes:
+
+- **Match state** — season/era, innings, over, ball in over, phase, score,
+  wickets, legal balls bowled/remaining, current run rate, and chase state
+  (target, runs required, required run rate; null with `is_chase = false` in
+  the first innings), plus toss winner/decision.
+- **Current-match state** — batter balls/runs/boundaries/dots this innings,
+  batting position, previous 6/12 balls faced, partnership runs/balls,
+  non-striker figures, and bowler attempts/legal balls/runs/wickets/dots/
+  boundaries/wides/no-balls this match, current spell, overs since last
+  bowled, and previous 6/12 attempts. This updates ball by ball.
+- **Career and recent form** — batter and bowler shrunk rates (runs,
+  dismissal/wicket, dot, four, six; plus bowler wide/no-ball rates), exposure
+  counts, matches played, days since previous match, and previous
+  30/100/300-ball form rates with counts. These are **prior-match only**:
+  snapshotted as of the match date, so the current match never contaminates
+  them, and matches on the same date share one snapshot. Shrinkage priors
+  are global means over prior dates only (a fixed neutral T20 prior before
+  any data exists), so unseen players get the prior mean with zero exposure.
+- **Matchup, venue and team** — batter-vs-bowler prior balls/runs/dismissals
+  (shrunk), venue prior matches, scoring/wicket rates and first-innings par,
+  and batting/bowling team prior scoring strength, all prior matches only.
+
+Exposure semantics: a ball faced excludes wides but includes no-balls; a
+legal ball bowled excludes both. Bowler career rates are per legal ball
+(runs conceded include wide/no-ball penalties, exclude byes/leg-byes);
+wide/no-ball rates and bowler recent form are per delivery attempt. Batter
+recent form is per ball faced. Super-over deliveries get feature rows but
+are excluded from career/form/venue/team aggregates.
+
+Labels are kept strictly separate in `label_*` columns (delivery type,
+wicket/bowler-wicket/striker-dismissed flags, dismissal kind, runs, and the
+simplified outcome class `0`–`6`, `wicket`, `wide`, `no_ball`). Model code
+should use `FEATURE_COLUMNS` from `cricket_predictor.features`, which
+excludes labels and the `KEY_COLUMNS` join keys (`delivery_id`, `match_id`,
+date, innings/delivery indices, striker/non-striker/bowler/venue IDs).
+
+The leakage gate is tested in `tests/test_features_no_leakage.py`: adding or
+altering a future match cannot change any earlier feature row, and flipping
+the current delivery's outcome changes its label but not its features.
 
 ## Tests and lint
 

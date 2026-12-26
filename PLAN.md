@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestone 1 complete, 2026-12-26  
+Status: Milestones 1–2 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -312,12 +312,21 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
 - Gate passed: schema tests pass; score, wicket and legal-ball state reconcile
   delivery by delivery for every innings
 
-### Milestone 2 — Point-in-time features
+### Milestone 2 — Point-in-time features ✅
 
 - Match-state features
 - Career and recent-form features with shrinkage
 - Leakage tests using synthetic future matches
-- Gate: changing a future match cannot change any earlier feature row
+- Gate passed: changing a future match cannot change any earlier feature row
+- Implemented in `src/cricket_predictor/features/` with a `build-features`
+  CLI writing `data/processed/features.parquet`: 128 feature columns plus
+  separated `label_*` columns and join keys, one row per delivery
+  (295,732 rows on the current archive). Career, recent-form (previous
+  30/100/300 balls), matchup, venue and team aggregates are prior-match
+  only, snapshotted by match date with shrinkage toward prior-date global
+  means; current-match state updates ball by ball. Context-adjusted
+  residual form, phase/pace-spin splits and weather/tracking features from
+  Section 6 remain later ablations, not Milestone 2 scope.
 
 ### Milestone 3 — Baselines and LightGBM
 
