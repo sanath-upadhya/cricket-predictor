@@ -1,0 +1,544 @@
+"""Prediction service behind the FastAPI app (Milestone 7).
+
+Loads a serving bundle (see ``api.bundle``) once at startup: the
+Milestone 4 neural ensemble, prior-match snapshot provider as of the
+end of 2025, the simulator event table and picker metadata. The 2026
+season is sealed and absent from the bundle by construction.
+
+Concurrency: the feature assembler inside each predictor is mutable,
+so predictions are serialised per predictor. Next-ball and simulation
+use separate predictor instances (sharing model weights) so a long
+simulation never blocks a next-ball request; simulations themselves
+run one at a time. Small bounded caches keyed by the exact request
+make repeated identical calls cheap.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from collections import OrderedDict
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from cricket_predictor.api.bundle import check_bundle
+from cricket_predictor.api.report_data import MODEL_REPORT, MODEL_VERSION
+from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.simulator.engine import (
+    EventTable,
+    InitialState,
+    InningsContext,
+    SimulationState,
+    batter_summary,
+    bowler_summary,
+    innings_summary,
+    simulate,
+    summarise_distribution,
+)
+from cricket_predictor.simulator.predictors import NeuralEnsemblePredictor
+from cricket_predictor.simulator.snapshots import SnapshotBundle
+
+SNAPSHOT_AS_OF = date(2026, 1, 1)  # snapshots include all of 2025, nothing later
+DEFAULT_SIMS = 2000
+MAX_SIMS = 5000
+MIN_SIMS = 100
+
+_OUTCOME_RUNS = {
+    "0": 0,
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "wicket": 0,
+    "wide": 1,
+    "no_ball": 1,
+}
+
+
+def _cache_key(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+class _BoundedCache:
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self._store: OrderedDict[str, Any] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> Any | None:
+        with self._lock:
+            value = self._store.get(key)
+            if value is not None:
+                self._store.move_to_end(key)
+            return value
+
+    def put(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._store[key] = value
+            self._store.move_to_end(key)
+            while len(self._store) > self.capacity:
+                self._store.popitem(last=False)
+
+
+class SerializedSnapshots:
+    """Prior-match snapshots loaded from the bundle's npz state."""
+
+    def __init__(self, bundle_dir: Path) -> None:
+        index = json.loads((bundle_dir / "state" / "snapshots_index.json").read_text())
+        arrays = np.load(bundle_dir / "state" / "snapshots.npz")
+        self._unknown = index["unknown_key"]
+        self._batter = (
+            index["batter_columns"],
+            arrays["batter"],
+            {k: i for i, k in enumerate(index["batter_keys"])},
+        )
+        self._bowler = (
+            index["bowler_columns"],
+            arrays["bowler"],
+            {k: i for i, k in enumerate(index["bowler_keys"])},
+        )
+        self._matchup = (
+            index["matchup_columns"],
+            arrays["matchup"],
+            {(b, w): i + 1 for i, (b, w) in enumerate(index["matchup_keys"])},
+        )
+        self._venue_team = (
+            index["venue_team_columns"],
+            arrays["venue_team"],
+            {tuple(k): i for i, k in enumerate(index["venue_team_keys"])},
+        )
+
+    @staticmethod
+    def _row(spec: Any, key: Any, default_row: int = 0) -> dict[str, Any]:
+        columns, matrix, index = spec
+        row = matrix[index.get(key, default_row)]
+        return {column: float(row[j]) for j, column in enumerate(columns)}
+
+    def bundle_for(self, batting_order, bowling_pool, venue_id, batting_team, bowling_team):
+        return SnapshotBundle(
+            batter={p: self._row(self._batter, p) for p in batting_order},
+            bowler={p: self._row(self._bowler, p) for p in bowling_pool},
+            matchup={
+                (b, w): self._row(self._matchup, (b, w))
+                for b in batting_order
+                for w in bowling_pool
+            },
+            venue_team=self._row(
+                self._venue_team,
+                (venue_id or self._unknown, batting_team, bowling_team),
+            ),
+        )
+
+
+def _load_event_table(bundle_dir: Path) -> EventTable:
+    from cricket_predictor.simulator.engine import EVENT_FIELDS
+
+    arrays = np.load(bundle_dir / "state" / "event_table.npz")
+    events = {
+        class_index: {field: arrays[f"{class_index}:{field}"] for field in EVENT_FIELDS}
+        for class_index in range(len(OUTCOME_CLASSES))
+    }
+    return EventTable(events)
+
+
+def _load_predictor(bundle_dir: Path, threads: int) -> NeuralEnsemblePredictor:
+    """Neural ensemble from serialised encoder/vocabs + checkpoints."""
+    from cricket_predictor.models.neural import NEURAL_CONFIG, _build_model, _require_torch
+    from cricket_predictor.models.train import OneHotFeatureEncoder
+
+    torch = _require_torch()
+    torch.set_num_threads(threads)
+    model_dir = bundle_dir / "model"
+    metrics = json.loads((model_dir / "metrics.json").read_text())
+    encoder_data = json.loads((model_dir / "encoder.json").read_text())
+    encoder = OneHotFeatureEncoder(encoder_data["columns"])
+    encoder.numeric_columns = encoder_data["numeric_columns"]
+    encoder.categorical_columns = encoder_data["categorical_columns"]
+    encoder.medians_ = encoder_data["medians"]
+    encoder.means_ = encoder_data["means"]
+    encoder.stds_ = encoder_data["stds"]
+    encoder.categories_ = encoder_data["categories"]
+    encoder.feature_names_ = encoder_data["feature_names"]
+    if len(encoder.feature_names_) != metrics["tabular_dim"]:
+        raise ValueError("Bundle encoder width does not match the neural artifact")
+    vocabs = json.loads((model_dir / "vocabs.json").read_text())
+    vocab_sizes = {column: len(vocab) for column, vocab in vocabs.items()}
+    if vocab_sizes != metrics["vocab_sizes"]:
+        raise ValueError("Bundle vocabularies do not match the neural artifact")
+    config = {**NEURAL_CONFIG, **metrics["config"]}
+    config["hidden_dims"] = tuple(config["hidden_dims"])
+    models, temperatures = [], []
+    for run in metrics["variants"]["full"]["final_runs"]:
+        checkpoint = model_dir / f"full_seed{run['seed']}.pt"
+        model = _build_model(
+            metrics["tabular_dim"],
+            vocab_sizes,
+            "full",
+            config,
+            np.zeros(len(OUTCOME_CLASSES)),
+        )
+        model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+        model.eval()
+        models.append(model)
+        temperatures.append(float(run["temperature"]))
+    return NeuralEnsemblePredictor(models, temperatures, encoder, vocabs)
+
+
+class PredictorService:
+    """Bundle-backed next-ball prediction and innings simulation."""
+
+    def __init__(
+        self,
+        bundle_dir: str | Path,
+        *,
+        threads: int | None = None,
+        predictor: Any | None = None,
+        snapshot_provider: Any | None = None,
+        event_table: EventTable | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Load from ``bundle_dir``; injected parts are for tests."""
+        self.bundle_dir = Path(bundle_dir)
+        self.manifest = check_bundle(self.bundle_dir) if predictor is None else {}
+        if threads is None:
+            threads = int(os.environ.get("CRICKET_TORCH_THREADS", "2"))
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ.setdefault(var, str(threads))
+
+        if predictor is None:
+            predictor = _load_predictor(self.bundle_dir, threads)
+        self.sim_predictor = predictor
+        # Separate assembler state for next-ball so simulations (which
+        # hold their lock for seconds) never block it.
+        if isinstance(predictor, NeuralEnsemblePredictor):
+            self.ball_predictor = NeuralEnsemblePredictor(
+                predictor.models,
+                predictor.temperatures,
+                predictor.encoder,
+                predictor.vocabs,
+                chunk_size=predictor.chunk_size,
+            )
+        else:
+            self.ball_predictor = predictor
+
+        if snapshot_provider is None:
+            snapshot_provider = SerializedSnapshots(self.bundle_dir)
+        if event_table is None:
+            event_table = _load_event_table(self.bundle_dir)
+        if metadata is None:
+            metadata = json.loads((self.bundle_dir / "data" / "metadata.json").read_text())
+        self.snapshot_provider = snapshot_provider
+        self.event_table = event_table
+        self.metadata = metadata
+
+        self._ball_lock = threading.Lock()
+        self._sim_lock = threading.Lock()
+        self._ball_cache = _BoundedCache(512)
+        self._sim_cache = _BoundedCache(32)
+
+    def _squad_ids(self, team: str) -> list[str]:
+        for entry in self.metadata["teams"]:
+            if entry["name"] == team:
+                return [p["player_id"] for p in entry["squad"]]
+        return []
+
+    def _player_name(self, player_id: str) -> str:
+        return self._names().get(player_id, player_id)
+
+    def _names(self) -> dict[str, str]:
+        cached = getattr(self, "_name_map", None)
+        if cached is None:
+            cached = {p["player_id"]: p["name"] for p in self.metadata["players"]}
+            self._name_map = cached
+        return cached
+
+    # -- context construction ------------------------------------------
+
+    def _context(
+        self,
+        *,
+        batting_team: str,
+        bowling_team: str,
+        batting_order: list[str],
+        bowling_pool: list[str],
+        venue_id: str | None,
+        innings_number: int,
+        target_runs: int | None,
+        season_start_year: int = 2025,
+        bowling_plan: tuple[str | None, ...] | None = None,
+    ) -> InningsContext:
+        bundle = self.snapshot_provider.bundle_for(
+            batting_order, bowling_pool, venue_id, batting_team, bowling_team
+        )
+        return InningsContext(
+            batting_team=batting_team,
+            bowling_team=bowling_team,
+            batting_order=tuple(batting_order),
+            bowling_pool=tuple(bowling_pool),
+            venue_id=venue_id,
+            season_start_year=season_start_year,
+            innings_number=innings_number,
+            target_runs=target_runs,
+            bowling_plan=bowling_plan,
+            snapshot=bundle,
+        )
+
+    def _order_with(self, team: str, first: list[str], size: int = 11) -> list[str]:
+        order = list(dict.fromkeys(first))
+        for player_id in self._squad_ids(team):
+            if player_id not in order:
+                order.append(player_id)
+        filler = 0
+        while len(order) < size:
+            order.append(f"unknown-batter-{filler}")
+            filler += 1
+        return order[:size]
+
+    def _pool_with(self, team: str, first: list[str], size: int = 6) -> list[str]:
+        pool = list(dict.fromkeys(first))
+        for player_id in self._squad_ids(team):
+            if player_id not in pool:
+                pool.append(player_id)
+        filler = 0
+        while len(pool) < 5:  # allocation rules need at least five bowlers
+            pool.append(f"unknown-bowler-{filler}")
+            filler += 1
+        return pool[: max(size, len(first))]
+
+    # -- next ball -------------------------------------------------------
+
+    def next_ball(self, request: dict[str, Any]) -> dict[str, Any]:
+        key = _cache_key(request)
+        cached = self._ball_cache.get(key)
+        if cached is not None:
+            return cached
+        batting_order = self._order_with(
+            request["batting_team"], [request["striker_id"], request["non_striker_id"]]
+        )
+        bowling_pool = self._pool_with(request["bowling_team"], [request["bowler_id"]])
+        legal_balls = request["over"] * 6 + request["ball_in_over"]
+        plan = None
+        if legal_balls % 6 == 0:
+            plan = tuple(
+                request["bowler_id"] if over == request["over"] else None for over in range(20)
+            )
+        context = self._context(
+            batting_team=request["batting_team"],
+            bowling_team=request["bowling_team"],
+            batting_order=batting_order,
+            bowling_pool=bowling_pool,
+            venue_id=request.get("venue_id"),
+            innings_number=request["innings_number"],
+            target_runs=request.get("target_runs"),
+            bowling_plan=plan,
+        )
+        initial = InitialState(
+            score=request["score"],
+            wickets=request["wickets"],
+            legal_balls=legal_balls,
+            striker_pos=0,
+            non_striker_pos=1,
+            next_batter_pos=min(2 + request["wickets"], 10),
+            batter_figures={
+                0: {
+                    "balls": request.get("striker_balls", 0),
+                    "runs": request.get("striker_runs", 0),
+                },
+                1: {
+                    "balls": request.get("non_striker_balls", 0),
+                    "runs": request.get("non_striker_runs", 0),
+                },
+            },
+            partnership_runs=request.get("partnership_runs", 0),
+            partnership_balls=request.get("partnership_balls", 0),
+            current_bowler_id=request["bowler_id"] if legal_balls % 6 else None,
+            bowler_figures={
+                request["bowler_id"]: {
+                    "legal": request.get("bowler_legal_balls", 0),
+                    "attempts": request.get("bowler_legal_balls", 0),
+                    "conceded": request.get("bowler_runs_conceded", 0),
+                    "wickets": request.get("bowler_wickets", 0),
+                }
+            },
+        )
+        state = SimulationState([context], [1], [initial])
+        with self._ball_lock:
+            prepare = getattr(self.ball_predictor, "prepare", None)
+            if callable(prepare):
+                prepare([context])
+            state.ensure_bowler(np.array([0]))
+            probabilities = np.asarray(
+                self.ball_predictor.predict(state, np.array([0])), dtype=np.float64
+            )[0]
+        probabilities = probabilities / probabilities.sum()
+        distribution = [
+            {"outcome": outcome, "probability": float(probabilities[i])}
+            for i, outcome in enumerate(OUTCOME_CLASSES)
+        ]
+        expected_runs = float(
+            sum(p * _OUTCOME_RUNS[o] for p, o in zip(probabilities, OUTCOME_CLASSES, strict=True))
+        )
+        warnings = []
+        known = self._names()
+        for label, player_id in (
+            ("striker", request["striker_id"]),
+            ("bowler", request["bowler_id"]),
+        ):
+            if player_id not in known:
+                warnings.append(
+                    f"Unknown {label} id; treated as a debutant with league-average priors."
+                )
+        result = {
+            "model_version": MODEL_VERSION,
+            "distribution": distribution,
+            "expected_runs": expected_runs,
+            "wicket_probability": float(probabilities[OUTCOME_CLASSES.index("wicket")]),
+            "boundary_probability": float(
+                probabilities[OUTCOME_CLASSES.index("4")]
+                + probabilities[OUTCOME_CLASSES.index("6")]
+            ),
+            "warnings": warnings,
+            "state": request,
+        }
+        self._ball_cache.put(key, result)
+        return result
+
+    # -- simulation ------------------------------------------------------
+
+    def simulate_innings(self, request: dict[str, Any]) -> dict[str, Any]:
+        key = _cache_key(request)
+        cached = self._sim_cache.get(key)
+        if cached is not None:
+            return cached
+        n_sims = int(request.get("n_sims", DEFAULT_SIMS))
+        seed = int(request.get("seed", 42))
+        batting_order = self._order_with(request["batting_team"], list(request["batting_order"]))
+        # Respect the caller's pool exactly: it is the attack being modelled.
+        bowling_pool = list(dict.fromkeys(request["bowling_pool"]))
+        legal_balls = request["over"] * 6 + request["ball_in_over"]
+        plan = None
+        if legal_balls % 6 == 0 and request.get("current_bowler_id"):
+            plan = tuple(
+                request["current_bowler_id"] if over == request["over"] else None
+                for over in range(20)
+            )
+        context = self._context(
+            batting_team=request["batting_team"],
+            bowling_team=request["bowling_team"],
+            batting_order=batting_order,
+            bowling_pool=bowling_pool,
+            venue_id=request.get("venue_id"),
+            innings_number=request["innings_number"],
+            target_runs=request.get("target_runs"),
+            bowling_plan=plan,
+        )
+        striker_id = request.get("striker_id") or batting_order[0]
+        non_striker_id = request.get("non_striker_id") or batting_order[1]
+        striker_pos = batting_order.index(striker_id)
+        non_striker_pos = batting_order.index(non_striker_id)
+        figures: dict[int, dict[str, int]] = {}
+        for entry in request.get("batter_figures", []):
+            if entry["player_id"] in batting_order:
+                figures[batting_order.index(entry["player_id"])] = {
+                    "balls": entry.get("balls", 0),
+                    "runs": entry.get("runs", 0),
+                }
+        bowler_figures = {
+            entry["player_id"]: {
+                "legal": entry.get("legal_balls", 0),
+                "attempts": entry.get("legal_balls", 0),
+                "conceded": entry.get("runs_conceded", 0),
+                "wickets": entry.get("wickets", 0),
+            }
+            for entry in request.get("bowler_figures", [])
+            if entry["player_id"] in bowling_pool
+        }
+        current_bowler = request.get("current_bowler_id")
+        initial = InitialState(
+            score=request["score"],
+            wickets=request["wickets"],
+            legal_balls=legal_balls,
+            striker_pos=striker_pos,
+            non_striker_pos=non_striker_pos,
+            next_batter_pos=min(max(striker_pos, non_striker_pos) + 1, len(batting_order) - 1),
+            batter_figures=figures,
+            bowler_figures=bowler_figures,
+            current_bowler_id=current_bowler if legal_balls % 6 else None,
+            previous_bowler_id=request.get("previous_bowler_id"),
+        )
+        with self._sim_lock:
+            result = simulate(
+                [context],
+                self.sim_predictor,
+                self.event_table,
+                n_sims=n_sims,
+                seed=seed,
+                initial_states=[initial],
+            )
+            over_result = simulate(
+                [context],
+                self.sim_predictor,
+                self.event_table,
+                n_sims=n_sims,
+                seed=seed,
+                initial_states=[initial],
+                stop_after_over=True,
+            )
+        rows = result.rows_for_context(0)
+        over_rows = over_result.rows_for_context(0)
+        over_runs = over_result.final_score[over_rows] - over_result.initial_score[over_rows]
+        over_wickets = over_result.final_wickets[over_rows] - over_result.initial_wickets[over_rows]
+        summary = innings_summary(result, 0)
+        response = {
+            "model_version": MODEL_VERSION,
+            "n_sims": n_sims,
+            "seed": seed,
+            "innings": summary,
+            "final_score_histogram": _histogram(result.final_score[rows], bin_width=10),
+            "next_over": {
+                "runs": summarise_distribution(over_runs),
+                "wickets": summarise_distribution(over_wickets),
+                "runs_histogram": _histogram(over_runs, bin_width=2),
+                "prob_wicket": float(np.mean(over_wickets >= 1)),
+            },
+            "batters": [
+                {
+                    **batter_summary(result, 0, position),
+                    "name": self._player_name(batting_order[position - 1]),
+                }
+                for position in range(1, len(batting_order) + 1)
+            ],
+            "bowlers": [
+                {**bowler_summary(result, 0, bowler_id), "name": self._player_name(bowler_id)}
+                for bowler_id in bowling_pool
+            ],
+            "state": request,
+        }
+        self._sim_cache.put(key, response)
+        return response
+
+    def model_report(self) -> dict[str, Any]:
+        return MODEL_REPORT
+
+
+def _histogram(values: np.ndarray, bin_width: int) -> list[dict[str, Any]]:
+    values = np.asarray(values, dtype=np.float64)
+    low = int(np.floor(values.min() / bin_width) * bin_width)
+    high = int(np.ceil((values.max() + 1) / bin_width) * bin_width)
+    edges = np.arange(low, high + bin_width, bin_width)
+    counts, _ = np.histogram(values, bins=edges)
+    return [
+        {
+            "bin_start": int(edges[i]),
+            "bin_end": int(edges[i + 1]),
+            "probability": float(counts[i] / len(values)),
+        }
+        for i in range(len(counts))
+    ]

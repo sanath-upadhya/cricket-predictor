@@ -8,6 +8,7 @@ from pathlib import Path
 
 import polars as pl
 
+from cricket_predictor.api.bundle import build_bundle
 from cricket_predictor.enrichment.ablation import train_enrichment_ablation_from_parquet
 from cricket_predictor.enrichment.tracking import audit_tracking, load_tracking
 from cricket_predictor.enrichment.weather import (
@@ -153,6 +154,22 @@ def _parser() -> argparse.ArgumentParser:
     ablation.add_argument("--output-dir", default="artifacts/milestone-6")
     ablation.add_argument("--report-path", default="reports/milestone-6-weather-tracking.md")
     ablation.add_argument("--threads", type=int, default=2)
+
+    bundle = subparsers.add_parser(
+        "build-bundle",
+        help="Build the Milestone 7 serving bundle from pipeline artifacts",
+    )
+    bundle.add_argument("--data-dir", default="data/processed")
+    bundle.add_argument("--artifact-dir", default="artifacts/milestone-4")
+    bundle.add_argument("--output-dir", default="artifacts/serving-bundle")
+
+    serve = subparsers.add_parser(
+        "serve", help="Serve the web app API (requires the 'api' and 'neural' extras)"
+    )
+    serve.add_argument("--bundle-dir", default="artifacts/serving-bundle")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=3400)
+    serve.add_argument("--static-dir", default="frontend/dist")
     return parser
 
 
@@ -298,6 +315,24 @@ def main(argv: list[str] | None = None) -> int:
             "runtime_seconds": summary["runtime_seconds"],
         }
         print(json.dumps(headline, indent=2, sort_keys=True))
+        return 0
+    if args.command == "build-bundle":
+        summary = build_bundle(args.data_dir, args.artifact_dir, args.output_dir)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.command == "serve":
+        import os
+
+        try:
+            import uvicorn
+        except ImportError as exc:
+            raise SystemExit(
+                "uvicorn is not installed; install the api extra: "
+                "pip install 'cricket-predictor[api,neural]'"
+            ) from exc
+        os.environ["CRICKET_BUNDLE_DIR"] = args.bundle_dir
+        os.environ["CRICKET_STATIC_DIR"] = args.static_dir
+        uvicorn.run("cricket_predictor.api.app:app", host=args.host, port=args.port, workers=1)
         return 0
     if args.command == "download-and-build-ipl":
         manifest = download_ipl_archive(args.raw_dir)

@@ -14,8 +14,12 @@ protocol and milestone gates.
 ## Status
 
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
-and LightGBM), 4 (neural model), 5 (Monte Carlo simulator) and 6
-(weather/tracking ablations) are complete. Neither enrichment passed
+and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
+(weather/tracking ablations) and 7 (web app) are complete. The app
+(FastAPI + React: Matchup Lab, Match Simulator, Model Report) serves the
+Milestone 4 ensemble from a locally built bundle; see
+[reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
+[DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
 its gate, so both stay off by default; see
 [reports/milestone-6-weather-tracking.md](reports/milestone-6-weather-tracking.md). The neural model is the production candidate, subject to the
 sealed 2026 final test; see
@@ -330,6 +334,28 @@ artifacts/milestone-6/metrics.json       # local only, gitignored
 artifacts/milestone-6/validation_predictions.parquet
 data/raw/weather/                        # local cache, gitignored
 ```
+
+## Web app (Milestone 7)
+
+Build the serving bundle from existing artifacts (model checkpoints,
+serialised encoder/vocabularies, end-of-2025 snapshots; ~3.7 MB, never
+committed, no 2026 data), then serve API + built frontend:
+
+```bash
+cricket-predictor build-bundle
+cd frontend && npm ci && npm run build && cd ..
+python -m pip install -e ".[api,neural]"   # CPU torch: see below
+cricket-predictor serve --port 3400        # http://127.0.0.1:3400
+```
+
+For frontend development, `npm run dev` in `frontend/` proxies `/api` to
+port 3400. Production deployment (Docker behind Caddy on the VPS,
+`cricket.sanathupadhya.com`) is documented step by step in
+[DEPLOYMENT.md](DEPLOYMENT.md); the Caddy site file lives in the
+`server-edge` repo, with a copy in `deploy/cricket.caddy` for reference.
+Simulations default to 2,000 and cap at 5,000: 10,000 neural simulations
+take ~33 s on the development VM, so the plan's 5-second gate is not met
+and the app does not pretend otherwise (see the Milestone 7 report).
 
 ## Tests and lint
 

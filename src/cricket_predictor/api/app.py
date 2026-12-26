@@ -1,0 +1,257 @@
+"""FastAPI application (Milestone 7).
+
+Endpoints (all under /api, same origin as the frontend):
+
+- GET  /api/healthz            liveness + model version
+- GET  /api/metadata           teams/players/venues/seasons for pickers
+- POST /api/predict/next-ball  next-ball outcome distribution
+- POST /api/simulate           innings + next-over Monte Carlo distributions
+- GET  /api/model-report       validation metrics, calibration, limitations
+
+No auth in v1: rate limiting lives at Caddy (server-edge), simulation
+count is capped, and simulations run one at a time in-process. The
+built frontend is served from CRICKET_STATIC_DIR when present, with
+SPA fallback; /api/* never falls back to HTML.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, model_validator
+
+from cricket_predictor.api.bundle import BundleError
+from cricket_predictor.api.report_data import MODEL_VERSION
+from cricket_predictor.api.service import MAX_SIMS, MIN_SIMS, PredictorService
+
+logger = logging.getLogger("cricket_predictor.api")
+
+SIM_TIMEOUT_SECONDS = float(os.environ.get("CRICKET_SIM_TIMEOUT_SECONDS", "120"))
+
+
+class NextBallRequest(BaseModel):
+    batting_team: str
+    bowling_team: str
+    striker_id: str
+    non_striker_id: str
+    bowler_id: str
+    venue_id: str | None = None
+    innings_number: int = Field(default=1, ge=1, le=2)
+    over: int = Field(default=0, ge=0, le=19)
+    ball_in_over: int = Field(default=0, ge=0, le=5)
+    score: int = Field(default=0, ge=0, le=400)
+    wickets: int = Field(default=0, ge=0, le=9)
+    target_runs: int | None = Field(default=None, ge=1, le=450)
+    striker_runs: int = Field(default=0, ge=0, le=300)
+    striker_balls: int = Field(default=0, ge=0, le=140)
+    non_striker_runs: int = Field(default=0, ge=0, le=300)
+    non_striker_balls: int = Field(default=0, ge=0, le=140)
+    partnership_runs: int = Field(default=0, ge=0, le=400)
+    partnership_balls: int = Field(default=0, ge=0, le=140)
+    bowler_legal_balls: int = Field(default=0, ge=0, le=23)
+    bowler_runs_conceded: int = Field(default=0, ge=0, le=200)
+    bowler_wickets: int = Field(default=0, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def _check_state(self) -> NextBallRequest:
+        if self.striker_id == self.non_striker_id:
+            raise ValueError("striker and non-striker must differ")
+        if self.innings_number == 2 and self.target_runs is None:
+            raise ValueError("target_runs is required for a chase (innings 2)")
+        if self.target_runs is not None and self.score >= self.target_runs:
+            raise ValueError("score has already reached the target")
+        return self
+
+
+class BatterFigures(BaseModel):
+    player_id: str
+    runs: int = Field(default=0, ge=0, le=300)
+    balls: int = Field(default=0, ge=0, le=140)
+
+
+class BowlerFigures(BaseModel):
+    player_id: str
+    legal_balls: int = Field(default=0, ge=0, le=24)
+    runs_conceded: int = Field(default=0, ge=0, le=200)
+    wickets: int = Field(default=0, ge=0, le=10)
+
+
+class SimulateRequest(BaseModel):
+    batting_team: str
+    bowling_team: str
+    batting_order: list[str] = Field(min_length=2, max_length=11)
+    bowling_pool: list[str] = Field(min_length=5, max_length=11)
+    venue_id: str | None = None
+    innings_number: int = Field(default=1, ge=1, le=2)
+    over: int = Field(default=0, ge=0, le=19)
+    ball_in_over: int = Field(default=0, ge=0, le=5)
+    score: int = Field(default=0, ge=0, le=400)
+    wickets: int = Field(default=0, ge=0, le=9)
+    target_runs: int | None = Field(default=None, ge=1, le=450)
+    striker_id: str | None = None
+    non_striker_id: str | None = None
+    current_bowler_id: str | None = None
+    previous_bowler_id: str | None = None
+    batter_figures: list[BatterFigures] = Field(default_factory=list)
+    bowler_figures: list[BowlerFigures] = Field(default_factory=list)
+    n_sims: int = Field(default=2000, ge=MIN_SIMS, le=MAX_SIMS)
+    seed: int = Field(default=42, ge=0, le=2**31 - 1)
+
+    @model_validator(mode="after")
+    def _check_state(self) -> SimulateRequest:
+        if len(set(self.batting_order)) != len(self.batting_order):
+            raise ValueError("batting_order contains duplicates")
+        if len(set(self.bowling_pool)) != len(self.bowling_pool):
+            raise ValueError("bowling_pool contains duplicates")
+        if self.innings_number == 2 and self.target_runs is None:
+            raise ValueError("target_runs is required for a chase (innings 2)")
+        if self.target_runs is not None and self.score >= self.target_runs:
+            raise ValueError("score has already reached the target")
+        for label, player_id in (
+            ("striker_id", self.striker_id),
+            ("non_striker_id", self.non_striker_id),
+        ):
+            if player_id is not None and player_id not in self.batting_order:
+                raise ValueError(f"{label} must be in batting_order")
+        if self.striker_id and self.striker_id == self.non_striker_id:
+            raise ValueError("striker and non-striker must differ")
+        for label, bowler_id in (
+            ("current_bowler_id", self.current_bowler_id),
+            ("previous_bowler_id", self.previous_bowler_id),
+        ):
+            if bowler_id is not None and bowler_id not in self.bowling_pool:
+                raise ValueError(f"{label} must be in bowling_pool")
+        return self
+
+
+def create_app(
+    service: PredictorService | None = None,
+    static_dir: str | Path | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # In production CRICKET_BUNDLE_DIR is set: load eagerly so the
+        # container healthcheck only passes once predictions can be
+        # served. A bad bundle fails startup loudly instead of 503s.
+        if service is None and os.environ.get("CRICKET_BUNDLE_DIR"):
+            await asyncio.to_thread(get_service)
+        yield
+
+    app = FastAPI(title="Cricket Predictor", version=MODEL_VERSION, lifespan=lifespan)
+    # Same-origin in production (Caddy -> this container). CORS is only
+    # for local frontend development against a separately-run API.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
+    state: dict[str, Any] = {"service": service, "load_error": None}
+
+    def get_service() -> PredictorService:
+        if state["service"] is None:
+            if state["load_error"] is not None:
+                raise HTTPException(status_code=503, detail=str(state["load_error"]))
+            bundle_dir = os.environ.get("CRICKET_BUNDLE_DIR", "artifacts/serving-bundle")
+            try:
+                state["service"] = PredictorService(bundle_dir)
+            except (BundleError, FileNotFoundError, ValueError) as exc:
+                state["load_error"] = exc
+                logger.error("bundle load failed: %s", exc)
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return state["service"]
+
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next: Any) -> Any:
+        started = time.perf_counter()
+        response = await call_next(request)
+        logger.info(
+            "%s %s %s %.1fms",
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000,
+        )
+        return response
+
+    @app.get("/api/healthz")
+    async def healthz() -> dict[str, Any]:
+        loaded = state["service"] is not None
+        return {
+            "status": "ok" if loaded or state["load_error"] is None else "degraded",
+            "model_version": MODEL_VERSION,
+            "bundle_loaded": loaded,
+        }
+
+    @app.get("/api/metadata")
+    async def metadata() -> dict[str, Any]:
+        return await asyncio.to_thread(lambda: get_service().metadata)
+
+    @app.post("/api/predict/next-ball")
+    async def next_ball(request: NextBallRequest) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.to_thread(service.next_ball, request.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/simulate")
+    async def simulate(request: SimulateRequest) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(service.simulate_innings, request.model_dump()),
+                timeout=SIM_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Simulation timed out; try fewer simulations.",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/model-report")
+    async def model_report() -> dict[str, Any]:
+        return get_service().model_report() if service else _report_without_bundle()
+
+    @app.exception_handler(404)
+    async def not_found(request: Request, exc: Any) -> JSONResponse:
+        return JSONResponse(
+            status_code=404, content={"detail": f"No such route: {request.url.path}"}
+        )
+
+    static = Path(static_dir or os.environ.get("CRICKET_STATIC_DIR", "frontend/dist"))
+    if static.is_dir():
+        index = static / "index.html"
+
+        @app.get("/{path:path}")
+        async def spa(path: str) -> FileResponse:
+            if path.startswith("api/"):
+                raise HTTPException(status_code=404, detail=f"No such route: /{path}")
+            candidate = (static / path).resolve()
+            if candidate.is_file() and static.resolve() in candidate.parents:
+                return FileResponse(candidate)
+            return FileResponse(index)
+
+    return app
+
+
+def _report_without_bundle() -> dict[str, Any]:
+    from cricket_predictor.api.report_data import MODEL_REPORT
+
+    return MODEL_REPORT
+
+
+# ASGI entry point for uvicorn: cricket_predictor.api.app:app
+app = create_app()
