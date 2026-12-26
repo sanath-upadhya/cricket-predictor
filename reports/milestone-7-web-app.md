@@ -42,8 +42,11 @@ one Docker container behind the existing Caddy on the VPS at
   reverse proxy to `127.0.0.1:3400` — 3000/3200/3300 are taken), plus a
   `cricket_rate_limits` snippet: simulations 20/minute per visitor,
   other API 100/5 s, pages 200/5 s, with the same 429 answer shape as the
-  other apps. README and smoke test updated (stand-in on 3400, forwarding/
-  HSTS/header checks, simulation-limit check). The app itself is its own
+  other apps. README updated. Smoke-test coverage for cricket was
+  verified locally against Caddy with the ratelimit plugin but is not in
+  the PR: the GitHub integration's snapshot push cannot preserve file
+  modes and stripped `smoke-test.sh`'s executable bit (server-edge #14,
+  closed; replacement #15). The app itself is its own
   Compose project (`name: cricket`, `/opt/cricket`), `127.0.0.1`-only port,
   restart unless-stopped, log rotation and a 1.5 GB / 2 CPU limit matching
   server-edge conventions.
