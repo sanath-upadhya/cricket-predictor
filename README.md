@@ -13,8 +13,10 @@ protocol and milestone gates.
 
 ## Status
 
-Milestones 1 (data foundation) and 2 (point-in-time features) are complete.
-No production model yet.
+Milestones 1 (data foundation), 2 (point-in-time features) and 3 (baselines
+and LightGBM) are complete. No production model yet; see
+[reports/milestone-3-baselines.md](reports/milestone-3-baselines.md) for the
+2025-validation results.
 
 The Cricsheet IPL archive currently builds to:
 
@@ -33,8 +35,9 @@ variants sharing one registry ID, giving 36 canonical venues.
 Initial model benchmark from the audit:
 
 - Phase-only baseline log loss: 1.656 on 2025–26 held-out deliveries
-- Player skill, recent form, matchup, venue and weather features must beat that
-  baseline on chronological held-out data to be kept
+- Milestone 3 on 2025-only validation (2026 sealed): phase-only 1.6431,
+  logistic regression 1.6060, LightGBM 1.6315 — see
+  [reports/milestone-3-baselines.md](reports/milestone-3-baselines.md)
 
 ## Setup
 
@@ -139,6 +142,36 @@ date, innings/delivery indices, striker/non-striker/bowler/venue IDs).
 The leakage gate is tested in `tests/test_features_no_leakage.py`: adding or
 altering a future match cannot change any earlier feature row, and flipping
 the current delivery's outcome changes its label but not its features.
+
+## Train baselines and LightGBM (Milestone 3)
+
+```bash
+cricket-predictor train-baselines
+```
+
+This reads `data/processed/features.parquet`, trains on seasons before 2025
+and validates on the 2025 season only. The 2026 season is the sealed final
+test set: the command filters `season_start_year <= 2025` in the lazy scan,
+so 2026 rows are never loaded. Super-over deliveries are excluded. Models:
+M0 global distribution, M1 phase-only distribution, M2 multinomial logistic
+regression, M3 LightGBM, plus cumulative LightGBM feature-group ablations
+(state → +career → +recent form → +matchup → +venue/team). Hyperparameters
+are fixed a priori; nothing is tuned on validation.
+
+Outputs:
+
+```text
+reports/milestone-3-baselines.md          # committed report; read this first
+artifacts/milestone-3/metrics.json        # local only, gitignored
+artifacts/milestone-3/validation_predictions.parquet
+artifacts/milestone-3/models.pkl
+```
+
+The report contains log loss (primary), wicket/boundary Brier scores,
+calibration by outcome class, expected-runs RMSE, match-level bootstrap
+intervals vs the phase-only baseline, and the ablation table. Note the
+audit's 1.656 phase-only log loss was measured on 2025–26 combined and is
+not directly comparable to the 2025-only validation in the report.
 
 ## Tests and lint
 

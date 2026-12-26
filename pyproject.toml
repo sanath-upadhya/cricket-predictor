@@ -11,6 +11,9 @@ requires-python = ">=3.11"
 dependencies = [
     "polars>=1.0",
     "pyarrow>=17",
+    "numpy>=1.26",
+    "scikit-learn>=1.5",
+    "lightgbm>=4.5",
 ]
 
 [project.optional-dependencies]
