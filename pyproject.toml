@@ -17,6 +17,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# PyTorch is optional: the PyPI Linux wheel pulls multi-GB CUDA deps, so it
+# must stay out of the base install and CI. See README for install commands.
+neural = [
+    "torch>=2.2",
+]
 dev = [
     "pytest>=8",
     "ruff>=0.8",

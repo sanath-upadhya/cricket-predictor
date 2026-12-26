@@ -1,4 +1,9 @@
-"""Next-ball outcome models (Milestone 3 baselines and LightGBM)."""
+"""Next-ball outcome models.
+
+Milestone 3 baselines/LightGBM live in ``train``; the Milestone 4 neural
+model lives in ``neural`` and imports PyTorch lazily (optional ``neural``
+extra), so it is intentionally not re-exported here.
+"""
 
 from cricket_predictor.models.train import (
     ABLATION_LADDER,
