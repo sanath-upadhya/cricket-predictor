@@ -16,6 +16,10 @@ from cricket_predictor.ingest.cricsheet import (
 )
 from cricket_predictor.models.neural import train_neural_from_parquet
 from cricket_predictor.models.train import train_baselines_from_parquet
+from cricket_predictor.simulator.replay import (
+    evaluate_simulator_from_parquet,
+    simulate_match_from_parquet,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -75,6 +79,31 @@ def _parser() -> argparse.ArgumentParser:
         default="artifacts/milestone-3/validation_predictions.parquet",
         help="Milestone 3 validation predictions for the logistic comparison",
     )
+    evaluate = subparsers.add_parser(
+        "evaluate-simulator",
+        help="Replay eligible 2025 innings through the simulator (Milestone 5)",
+    )
+    evaluate.add_argument("--data-dir", default="data/processed")
+    evaluate.add_argument("--output-dir", default="artifacts/milestone-5")
+    evaluate.add_argument("--report-path", default="reports/milestone-5-simulator.md")
+    evaluate.add_argument("--sims-per-innings", type=int, default=1000)
+    evaluate.add_argument("--seed", type=int, default=42)
+    evaluate.add_argument("--threads", type=int, default=2)
+    evaluate.add_argument("--timing-sims", type=int, default=10_000)
+
+    simulate_parser = subparsers.add_parser(
+        "simulate",
+        help="Simulate one historical innings (seasons up to 2025) from its start",
+    )
+    simulate_parser.add_argument("--match-id", required=True)
+    simulate_parser.add_argument("--innings", type=int, default=1)
+    simulate_parser.add_argument(
+        "--predictor", choices=("phase", "logistic", "neural"), default="phase"
+    )
+    simulate_parser.add_argument("--sims", type=int, default=10_000)
+    simulate_parser.add_argument("--seed", type=int, default=42)
+    simulate_parser.add_argument("--data-dir", default="data/processed")
+    simulate_parser.add_argument("--threads", type=int, default=2)
     return parser
 
 
@@ -125,6 +154,41 @@ def main(argv: list[str] | None = None) -> int:
             "runtime_seconds": summary["runtime_seconds"],
         }
         print(json.dumps(headline, indent=2, sort_keys=True))
+        return 0
+    if args.command == "evaluate-simulator":
+        summary = evaluate_simulator_from_parquet(
+            args.data_dir,
+            args.output_dir,
+            args.report_path,
+            sims_per_innings=args.sims_per_innings,
+            seed=args.seed,
+            threads=args.threads,
+            timing_sims=args.timing_sims,
+        )
+        headline = {
+            "n_eligible_innings": summary["n_eligible_innings"],
+            "sims_per_innings": summary["sims_per_innings"],
+            "neural_coverage_80": summary["neural"]["metrics"]["coverage_80"],
+            "phase_coverage_80": summary["phase"]["metrics"]["coverage_80"],
+            "assembler_max_abs_diff": summary["assembler_validation"]["max_numeric_abs_diff"],
+            "timings_seconds": summary["timings_seconds"],
+            "report_path": summary["report_path"],
+            "output_dir": summary["output_dir"],
+            "runtime_seconds": summary["runtime_seconds"],
+        }
+        print(json.dumps(headline, indent=2, sort_keys=True))
+        return 0
+    if args.command == "simulate":
+        summary = simulate_match_from_parquet(
+            args.match_id,
+            innings_number=args.innings,
+            predictor_name=args.predictor,
+            n_sims=args.sims,
+            seed=args.seed,
+            data_dir=args.data_dir,
+            threads=args.threads,
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
     if args.command == "download-and-build-ipl":
         manifest = download_ipl_archive(args.raw_dir)

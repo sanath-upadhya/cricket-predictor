@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–4 complete, 2026-12-26  
+Status: Milestones 1–5 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -367,11 +367,26 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   extra so CI and the base package stay light; conditional heads
   (Section 5) remain deferred.
 
-### Milestone 5 — Simulator
+### Milestone 5 — Simulator ✅
 
 - Rules engine, bowling/batting policies, 10,000-run Monte Carlo
 - Historical replay evaluation
 - Gate: rule tests pass; 80% innings-total intervals cover roughly 80% of held-out innings
+- Gate passed on 2025 replay (2026 still sealed): vectorised NumPy state
+  machine in `src/cricket_predictor/simulator/` with phase/logistic/neural
+  predictors behind one batch protocol; detailed events sampled from the
+  pre-2025 class-conditional distribution. Feature assembler reproduces
+  `features.parquet` exactly on replayed real innings (max diff ~7e-15
+  over 1,462 deliveries). Replaying 142 eligible 2025 innings (rain-
+  truncated excluded) at 1,000 sims each with oracle bowling allocation,
+  the neural ensemble's innings-total intervals covered 51.4% / 81.7% /
+  94.4% at nominal 50/80/95% (80% Wilson CI [0.745, 0.872]), bias
+  +0.5 runs; chase win log loss 0.545 at innings start. The era-naive
+  phase baseline under-covers (43.0% at 80%, bias −21 runs), mostly
+  scoring-environment drift. 10,000 full-innings sims take ~33s with the
+  neural ensemble on the development VM (phase 2.8s, logistic 17.6s).
+  Full report: `reports/milestone-5-simulator.md`. Retired hurt, Impact
+  Player substitutions and super overs remain deferred.
 
 ### Milestone 6 — Weather/tracking ablations
 

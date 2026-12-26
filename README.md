@@ -14,10 +14,13 @@ protocol and milestone gates.
 ## Status
 
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
-and LightGBM) and 4 (neural model) are complete. The neural model is the
-production candidate, subject to the sealed 2026 final test; see
+and LightGBM), 4 (neural model) and 5 (Monte Carlo simulator) are
+complete. The neural model is the production candidate, subject to the
+sealed 2026 final test; see
 [reports/milestone-4-neural.md](reports/milestone-4-neural.md) for the
-2025-validation results.
+2025-validation results and
+[reports/milestone-5-simulator.md](reports/milestone-5-simulator.md) for
+simulator replay coverage on held-out 2025 innings.
 
 The Cricsheet IPL archive currently builds to:
 
@@ -224,6 +227,63 @@ Useful flags: `--seeds 42,43,44`, `--max-epochs`, `--patience`,
 `--batch-size`, `--threads` (cap PyTorch CPU threads on quota-limited
 machines). Without PyTorch installed the command fails with install
 instructions, and the neural tests skip.
+
+## Monte Carlo simulator (Milestone 5)
+
+The simulator (`src/cricket_predictor/simulator/`) is a vectorised NumPy
+state machine: a batch of simulations, across one or many innings
+contexts, is stepped delivery by delivery, deterministic for a fixed
+seed. Each delivery is generated in two stages — a predictor returns
+probabilities over the 10 simplified outcome classes, then a detailed
+event (runs breakdown, extras, dismissal, strike crossing) is sampled
+from that class's empirical conditional distribution in pre-2025
+deliveries, so co-occurring events such as a wide that stumps the batter
+or a no-ball hit for four occur at historical rates.
+
+Predictors behind one batch protocol: the phase baseline (M1), logistic
+regression (M2, from `artifacts/milestone-3/models.pkl`) and the neural
+ensemble (M4, from `artifacts/milestone-4/` checkpoints; requires the
+`neural` extra). Model predictors rebuild the 128 Milestone 2 features
+for every simulated state — match/current-match columns from the
+simulated state, career/form/matchup/venue/team columns from the
+prior-match snapshot bundle as of the match date. The assembler is
+validated to reproduce `features.parquet` rows exactly when real innings
+are replayed through the state machine (see the Milestone 5 report).
+
+Entry points: innings from the start, arbitrary mid-innings state, and
+next-over-only. Outputs are distributions (raw arrays plus
+mean/median/quantile summaries): innings total, wickets, win/tie/loss
+probability, next-over runs/wickets, per-batter additional runs with
+dismissal and 50/100 probabilities, and per-bowler additional
+wickets/runs. Bowling can follow a supplied over-by-over plan
+(validated: 4-over allocation, no consecutive overs) or the default
+rotation policy.
+
+```bash
+# Replay eligible 2025 innings and regenerate the coverage report
+cricket-predictor evaluate-simulator
+
+# Simulate one historical innings from its start
+cricket-predictor simulate --match-id 1473438 --innings 1 --predictor neural
+```
+
+Replay protocol: eligible 2025 innings (rain-truncated innings excluded)
+from the innings start with the actual batting order and actual bowler
+per over (oracle bowling allocation; overs beyond the actual innings
+end are filled by the default policy from the rest of the bowling
+squad). The gate is 80% innings-total interval coverage of roughly 80%
+of held-out innings. Outputs:
+
+```text
+reports/milestone-5-simulator.md         # committed report; read this first
+artifacts/milestone-5/metrics.json       # local only, gitignored
+artifacts/milestone-5/replay_innings.parquet
+```
+
+Limitations: retired hurt, Impact Player substitutions, super overs and
+rain-shortened allocations are not modelled; pre-match form stays fixed
+during a simulated match; detailed events are sampled from the
+class-conditional historical distribution (conditional heads deferred).
 
 ## Tests and lint
 
