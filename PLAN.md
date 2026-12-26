@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–3 complete, 2026-12-26  
+Status: Milestones 1–4 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -212,7 +212,7 @@ Each model is evaluated on the same chronological split before moving to the nex
 - **M5:** M3/M4 plus weather features
 - **M6:** M3/M4 plus Cricinfo tracking tendencies and previous-ball descriptive sequence
 
-The neural network ships only if it beats LightGBM on held-out log loss and calibration. Otherwise LightGBM is the production model and the neural net remains an experiment.
+The neural network ships only if it beats the best Milestone 3 model on held-out log loss and calibration. Milestone 3 showed that is logistic regression (2025 log loss 1.6060), ahead of LightGBM (1.6315), so logistic regression is the bar and the current production candidate; otherwise the neural net remains an experiment and the negative result is documented.
 
 ### Evaluation protocol
 
@@ -347,11 +347,25 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   validation season. The Milestone 4 neural model must beat logistic
   regression, not just LightGBM, to ship.
 
-### Milestone 4 — Neural model
+### Milestone 4 — Neural model ✅
 
 - Embeddings + tabular MLP + previous-ball GRU
-- Compare against LightGBM on identical splits
-- Gate: ship only if it improves log loss/calibration; otherwise document the negative result
+- Compare against the best Milestone 3 model on identical splits
+- Gate: ship only if it beats logistic regression (2025 log loss 1.6060,
+  the strongest Milestone 3 model) on log loss with comparable
+  calibration; otherwise document the negative result
+- Gate passed on 2025 validation (2026 still sealed): the predeclared
+  primary model — batter/bowler/venue/team embeddings + tabular MLP +
+  previous-12-delivery GRU, 3-seed ensemble, temperature-scaled from a
+  2024 inner-validation season — scored 1.5955 log loss vs logistic
+  1.6060 (Δ −0.0105, match-level bootstrap 95% CI [−0.0129, −0.0082]),
+  with better calibration (binned ECE 0.0024 vs 0.0049). The no-GRU
+  ablation scored 1.5966, so the GRU contributes a small gain. The
+  neural model is the production candidate, subject to the sealed 2026
+  final test at design freeze. Full report:
+  `reports/milestone-4-neural.md`. PyTorch is an optional `neural`
+  extra so CI and the base package stay light; conditional heads
+  (Section 5) remain deferred.
 
 ### Milestone 5 — Simulator
 

@@ -13,9 +13,10 @@ protocol and milestone gates.
 
 ## Status
 
-Milestones 1 (data foundation), 2 (point-in-time features) and 3 (baselines
-and LightGBM) are complete. No production model yet; see
-[reports/milestone-3-baselines.md](reports/milestone-3-baselines.md) for the
+Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
+and LightGBM) and 4 (neural model) are complete. The neural model is the
+production candidate, subject to the sealed 2026 final test; see
+[reports/milestone-4-neural.md](reports/milestone-4-neural.md) for the
 2025-validation results.
 
 The Cricsheet IPL archive currently builds to:
@@ -38,6 +39,9 @@ Initial model benchmark from the audit:
 - Milestone 3 on 2025-only validation (2026 sealed): phase-only 1.6431,
   logistic regression 1.6060, LightGBM 1.6315 — see
   [reports/milestone-3-baselines.md](reports/milestone-3-baselines.md)
+- Milestone 4 neural ensemble on the same split: 1.5955 log loss, binned
+  ECE 0.0024 — beats logistic regression; see
+  [reports/milestone-4-neural.md](reports/milestone-4-neural.md)
 
 ## Setup
 
@@ -172,6 +176,54 @@ calibration by outcome class, expected-runs RMSE, match-level bootstrap
 intervals vs the phase-only baseline, and the ablation table. Note the
 audit's 1.656 phase-only log loss was measured on 2025–26 combined and is
 not directly comparable to the 2025-only validation in the report.
+
+## Train the neural model (Milestone 4)
+
+PyTorch is an optional extra, deliberately kept out of the base install and
+CI: the PyPI Linux wheel pulls multi-GB CUDA dependencies. Install it
+explicitly:
+
+```bash
+# macOS (Apple Silicon wheel is CPU/MPS only, no CUDA bloat)
+python -m pip install -e ".[neural]"
+
+# Linux CPU-only
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e ".[neural]" --no-deps
+```
+
+Then:
+
+```bash
+cricket-predictor train-neural
+```
+
+Model: batter/bowler/venue/team embeddings (unknown index + embedding
+dropout for rare/unseen entities), a tabular MLP over the Milestone 2
+features, and a small GRU over the previous 12 deliveries of the same
+innings, with a single 10-class outcome head (conditional heads deferred).
+Protocol: early stopping and temperature scaling on a 2024 inner-validation
+season (training on seasons before 2024), final models retrained on all
+pre-2025 data for the selected epoch count, evaluated once on 2025. The
+2026 season is never loaded. The predeclared primary model is a 3-seed
+temperature-scaled ensemble of the full model; a no-GRU ablation is
+reported descriptively. Gate: it ships only if it beats logistic
+regression (2025 log loss 1.6060 from Milestone 3), not just LightGBM,
+with comparable calibration.
+
+Outputs:
+
+```text
+reports/milestone-4-neural.md            # committed report; read this first
+artifacts/milestone-4/metrics.json       # local only, gitignored
+artifacts/milestone-4/validation_predictions.parquet
+artifacts/milestone-4/*.pt               # per-seed checkpoints
+```
+
+Useful flags: `--seeds 42,43,44`, `--max-epochs`, `--patience`,
+`--batch-size`, `--threads` (cap PyTorch CPU threads on quota-limited
+machines). Without PyTorch installed the command fails with install
+instructions, and the neural tests skip.
 
 ## Tests and lint
 
