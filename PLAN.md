@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–6 complete, 2026-12-26  
+Status: Milestones 1–7 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -418,11 +418,25 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   previous-delivery indicators; current-ball descriptors never inputs.
   No tracking data or row-level derivatives are committed.
 
-### Milestone 7 — Web app
+### Milestone 7 — Web app ✅ (one gate not met, documented)
 
 - FastAPI service, React Matchup Lab, Simulator and Model Report
 - Docker deployment behind Caddy on the VPS
 - Gate: API p95 under 300 ms for next-ball prediction; 10,000 simulations under 5 seconds on the VPS; Playwright happy-path tests pass
+- Implemented: FastAPI + React/TypeScript/Vite in one container
+  (multi-stage Dockerfile, CPU-only torch, non-root, healthcheck),
+  serving the Milestone 4 ensemble from a 3.7 MB serialised bundle
+  (`build-bundle`; no weights/data in the repo, 2026 excluded by
+  construction) at `cricket.sanathupadhya.com` via a `server-edge`
+  site file (127.0.0.1:3400, simulation rate limit 20/minute/visitor).
+  Next-ball p95 measured 5.9 ms on the throttled dev VM (gate passed
+  with ~50× margin). The 10,000-simulations-under-5-seconds gate is
+  **not met** (~33 s on the dev VM; unmeasured on the VPS), so the app
+  defaults to 2,000 simulations and caps at 5,000. Playwright was not
+  run (no browser in the dev environment); API pytest + frontend
+  typecheck/build + end-to-end curl verification instead, and the
+  frontend build is not in CI. Full report:
+  `reports/milestone-7-web-app.md`; deployment: `DEPLOYMENT.md`.
 
 ## 12. Decisions already made in this plan
 
