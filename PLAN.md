@@ -1,6 +1,6 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–2 complete, 2026-12-26  
+Status: Milestones 1–3 complete, 2026-12-26  
 Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
@@ -328,11 +328,24 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   residual form, phase/pace-spin splits and weather/tracking features from
   Section 6 remain later ablations, not Milestone 2 scope.
 
-### Milestone 3 — Baselines and LightGBM
+### Milestone 3 — Baselines and LightGBM ✅
 
 - Reproduce M0/M1
 - Train M2 and M3
-- Gate: beat 1.656 phase-only log loss on validation, with calibration reported
+- Gate: beat phase-only log loss on validation, with calibration reported.
+  (The audit's 1.656 was measured on 2025–26 combined; Milestone 3
+  validates on 2025 only with 2026 sealed as final test, so M0/M1 were
+  reproduced on the exact split and the gate applied there.)
+- Gate passed on 2025 validation (17,275 deliveries, 74 matches; train
+  260,759 deliveries pre-2025): M0 global 1.6657, M1 phase-only 1.6431,
+  M2 logistic 1.6060, M3 LightGBM 1.6315 log loss. Logistic regression is
+  currently the strongest model; fixed-hyperparameter LightGBM passes the
+  gate but overfits relative to it, and its form/matchup/venue-team
+  ablations add nothing. Full report:
+  `reports/milestone-3-baselines.md`. Tuning/calibration, if pursued, must
+  use inner rolling-origin folds within training seasons, never the 2025
+  validation season. The Milestone 4 neural model must beat logistic
+  regression, not just LightGBM, to ship.
 
 ### Milestone 4 — Neural model
 

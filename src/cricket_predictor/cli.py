@@ -14,6 +14,7 @@ from cricket_predictor.ingest.cricsheet import (
     source_archive_sha256,
     write_tables,
 )
+from cricket_predictor.models.train import train_baselines_from_parquet
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -38,6 +39,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     features.add_argument("--input-dir", default="data/processed")
     features.add_argument("--output-dir", default="data/processed")
+
+    train = subparsers.add_parser(
+        "train-baselines",
+        help="Train M0-M3 baselines/LightGBM on pre-2025 data, validate on 2025",
+    )
+    train.add_argument("--input", default="data/processed/features.parquet")
+    train.add_argument("--output-dir", default="artifacts/milestone-3")
+    train.add_argument("--report-path", default="reports/milestone-3-baselines.md")
     return parser
 
 
@@ -49,6 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "build-features":
         report = build_features_from_parquet(args.input_dir, args.output_dir)
         print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.command == "train-baselines":
+        summary = train_baselines_from_parquet(args.input, args.output_dir, args.report_path)
+        headline = {
+            "train_rows": summary["train_rows"],
+            "validation_rows": summary["validation_rows"],
+            "log_loss": {name: metrics["log_loss"] for name, metrics in summary["results"].items()},
+            "report_path": summary["report_path"],
+            "output_dir": summary["output_dir"],
+            "runtime_seconds": summary["runtime_seconds"],
+        }
+        print(json.dumps(headline, indent=2, sort_keys=True))
         return 0
     if args.command == "download-and-build-ipl":
         manifest = download_ipl_archive(args.raw_dir)
