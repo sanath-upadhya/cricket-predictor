@@ -1,0 +1,1167 @@
+"""Point-in-time feature construction (Milestone 2).
+
+One output row per delivery attempt. Every feature is computable before the
+delivery it describes:
+
+* **Match / innings state** (score, wickets, current batter and bowler
+  figures, partnership, recent balls today) updates ball by ball within a
+  match, using only earlier deliveries of that match.
+* **Career, recent-form, matchup, venue and team aggregates** are
+  *prior-match only*: they are snapshotted as of the start of the match
+  date and never include the current match. Matches played on the same
+  date share one snapshot, so an earlier same-day match cannot leak into a
+  later one either (the intra-day order is not known from the data).
+  Shrinkage priors are global means over prior dates only; before any data
+  exists a fixed neutral T20 prior (below) is used, so unseen players get
+  the prior mean with zero exposure.
+* Super-over deliveries get rows (flagged ``is_super_over``) but are
+  excluded from career/form/venue/team aggregates, which describe normal
+  innings play.
+
+Exposure semantics:
+
+* A **ball faced** is any delivery attempt except a wide; a no-ball counts
+  as a ball faced. Batter dismissal/dot/four/six rates use balls faced.
+* A **legal ball bowled** excludes wides and no-balls. Bowler career rates
+  (runs conceded, wickets, dots, fours, sixes) are per legal ball, with
+  runs conceded including wide/no-ball penalty runs but excluding byes,
+  leg-byes and penalty runs. Wide/no-ball rates are per delivery attempt.
+* Bowler recent form is over delivery *attempts* (the unit being
+  predicted, extras included); batter recent form is over balls faced.
+* A batter dot is a ball faced with no batter runs and no dismissal; a
+  bowler dot is a legal ball with no runs scored. A bowler wicket excludes
+  run outs, retired hurt/out and obstructing the field.
+
+Labels live in ``label_*`` columns and are never features. Use
+``FEATURE_COLUMNS`` for model inputs; ``KEY_COLUMNS`` join back to the
+canonical tables.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict, deque
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+KEY_COLUMNS: list[str] = [
+    "delivery_id",
+    "match_id",
+    "match_date",
+    "innings_index",
+    "delivery_index_in_innings",
+    "delivery_index_in_over",
+    "striker_id",
+    "non_striker_id",
+    "bowler_id",
+    "venue_id",
+]
+
+LABEL_COLUMNS: list[str] = [
+    "label_delivery_type",
+    "label_is_wide",
+    "label_is_no_ball",
+    "label_is_legal",
+    "label_wicket",
+    "label_bowler_wicket",
+    "label_striker_dismissed",
+    "label_dismissal_kind",
+    "label_runs_total",
+    "label_runs_batter",
+    "label_runs_extras",
+    "label_outcome_class",
+]
+
+_FORM_WINDOWS = (30, 100, 300)
+
+FEATURE_COLUMNS: list[str] = [
+    # Match state
+    "season_start_year",
+    "rules_version",
+    "is_super_over",
+    "innings_number",
+    "over_number",
+    "ball_in_over",
+    "phase",
+    "batting_team",
+    "bowling_team",
+    "toss_decision",
+    "batting_team_won_toss",
+    "score_before",
+    "wickets_before",
+    "wickets_remaining",
+    "legal_balls_before",
+    "legal_balls_remaining",
+    "current_run_rate",
+    "is_chase",
+    "target_runs",
+    "runs_required",
+    "required_run_rate",
+    # Batter / partnership current-innings state
+    "batter_batting_position",
+    "batter_balls_faced_innings",
+    "batter_runs_innings",
+    "batter_fours_innings",
+    "batter_sixes_innings",
+    "batter_dots_innings",
+    "batter_runs_per_ball_innings",
+    "batter_prev6_balls",
+    "batter_prev6_runs",
+    "batter_prev6_boundaries",
+    "batter_prev6_dots",
+    "batter_prev12_balls",
+    "batter_prev12_runs",
+    "batter_prev12_boundaries",
+    "batter_prev12_dots",
+    "non_striker_batting_position",
+    "non_striker_balls_faced_innings",
+    "non_striker_runs_innings",
+    "partnership_runs",
+    "partnership_balls",
+    # Bowler current-match state
+    "bowler_attempts_match",
+    "bowler_legal_balls_match",
+    "bowler_overs_bowled_match",
+    "bowler_runs_conceded_match",
+    "bowler_wickets_match",
+    "bowler_dots_match",
+    "bowler_fours_conceded_match",
+    "bowler_sixes_conceded_match",
+    "bowler_wides_match",
+    "bowler_no_balls_match",
+    "bowler_legal_balls_current_spell",
+    "bowler_overs_since_last_bowled",
+    "bowler_prev6_attempts",
+    "bowler_prev6_runs_conceded",
+    "bowler_prev6_wickets",
+    "bowler_prev6_dots",
+    "bowler_prev12_attempts",
+    "bowler_prev12_runs_conceded",
+    "bowler_prev12_wickets",
+    "bowler_prev12_dots",
+    # Batter career (prior matches only, shrunk)
+    "batter_career_matches",
+    "batter_days_since_prev_match",
+    "batter_matches_prev_30_days",
+    "batter_career_balls_faced",
+    "batter_career_runs_per_ball",
+    "batter_career_dismissal_rate",
+    "batter_career_dot_rate",
+    "batter_career_four_rate",
+    "batter_career_six_rate",
+    # Bowler career (prior matches only, shrunk)
+    "bowler_career_matches",
+    "bowler_days_since_prev_match",
+    "bowler_matches_prev_30_days",
+    "bowler_career_attempts",
+    "bowler_career_legal_balls",
+    "bowler_career_runs_conceded_per_legal_ball",
+    "bowler_career_wicket_rate_per_legal_ball",
+    "bowler_career_dot_rate",
+    "bowler_career_four_rate",
+    "bowler_career_six_rate",
+    "bowler_career_wide_rate",
+    "bowler_career_no_ball_rate",
+    # Batter-vs-bowler matchup (prior matches only, shrunk)
+    "matchup_balls_faced",
+    "matchup_runs_per_ball",
+    "matchup_dismissal_rate",
+    # Venue (prior matches only, shrunk)
+    "venue_prior_matches",
+    "venue_prior_runs_per_legal_ball",
+    "venue_prior_wicket_rate_per_legal_ball",
+    "venue_prior_first_innings_runs",
+    # Team strength (prior matches only, shrunk)
+    "batting_team_prior_matches",
+    "batting_team_prior_runs_per_legal_ball",
+    "batting_team_prior_wicket_rate_per_legal_ball",
+    "bowling_team_prior_matches",
+    "bowling_team_prior_runs_conceded_per_legal_ball",
+    "bowling_team_prior_wicket_rate_per_legal_ball",
+]
+
+# Recent-form windows are generated to keep the three windows consistent.
+for _window in _FORM_WINDOWS:
+    FEATURE_COLUMNS += [
+        f"batter_form_{_window}_balls",
+        f"batter_form_{_window}_runs_per_ball",
+        f"batter_form_{_window}_dismissal_rate",
+        f"batter_form_{_window}_dot_rate",
+        f"batter_form_{_window}_boundary_rate",
+        f"bowler_form_{_window}_attempts",
+        f"bowler_form_{_window}_runs_conceded_per_attempt",
+        f"bowler_form_{_window}_wicket_rate",
+        f"bowler_form_{_window}_dot_rate",
+        f"bowler_form_{_window}_boundary_rate",
+        f"bowler_form_{_window}_wide_rate",
+    ]
+
+# Neutral T20 priors used only until prior-date data exists to estimate a
+# global mean. They are hyperparameters, not statistics of the full dataset.
+_FALLBACK_PRIOR = {
+    "batter_runs_per_ball": 1.30,
+    "batter_dismissal_rate": 0.045,
+    "batter_dot_rate": 0.38,
+    "batter_four_rate": 0.11,
+    "batter_six_rate": 0.055,
+    "bowler_runs_conceded_per_legal_ball": 1.35,
+    "bowler_wicket_rate": 0.040,
+    "bowler_dot_rate": 0.38,
+    "bowler_four_rate": 0.11,
+    "bowler_six_rate": 0.055,
+    "bowler_wide_rate": 0.033,
+    "bowler_no_ball_rate": 0.004,
+    "runs_per_legal_ball": 1.35,
+    "wicket_rate_per_legal_ball": 0.040,
+    "first_innings_runs": 165.0,
+}
+
+# Shrinkage strengths, in units of the exposure denominator.
+_BATTER_SHRINKAGE_BALLS = 120.0
+_BOWLER_SHRINKAGE_LEGAL_BALLS = 120.0
+_BOWLER_SHRINKAGE_ATTEMPTS = 120.0
+_MATCHUP_SHRINKAGE_BALLS = 60.0
+_VENUE_SHRINKAGE_LEGAL_BALLS = 600.0
+_VENUE_SHRINKAGE_MATCHES = 8.0
+_TEAM_SHRINKAGE_LEGAL_BALLS = 1200.0
+# First-innings totals only count toward venue par once the innings is
+# substantially complete, so rain-shortened innings do not distort it.
+_MIN_LEGAL_BALLS_FOR_PAR = 90
+
+_BOWLER_WICKET_KINDS = {
+    "bowled",
+    "caught",
+    "caught and bowled",
+    "lbw",
+    "stumped",
+    "hit wicket",
+}
+
+_REQUIRED_MATCH_COLUMNS = {
+    "match_id",
+    "match_date",
+    "season",
+    "rules_version",
+    "venue_id",
+    "toss_winner",
+    "toss_decision",
+    "overs_per_innings",
+    "balls_per_over",
+}
+
+_REQUIRED_DELIVERY_COLUMNS = {
+    "delivery_id",
+    "match_id",
+    "innings_index",
+    "innings_team",
+    "bowling_team",
+    "is_super_over",
+    "target_runs",
+    "target_overs",
+    "over_index",
+    "delivery_index_in_innings",
+    "delivery_index_in_over",
+    "legal_balls_before_in_innings",
+    "legal_balls_before_in_over",
+    "score_before",
+    "wickets_before",
+    "striker_id",
+    "non_striker_id",
+    "bowler_id",
+    "runs_batter",
+    "runs_extras",
+    "runs_total",
+    "extras_byes",
+    "extras_leg_byes",
+    "extras_penalty",
+    "is_wide",
+    "is_no_ball",
+    "is_legal_delivery",
+    "wicket_count",
+    "dismissal_kinds",
+    "players_out_ids",
+}
+
+
+class FeatureValidationError(ValueError):
+    """Raised when feature inputs or outputs fail validation."""
+
+
+def _shrunk(numerator: float, exposure: float, prior_mean: float, strength: float) -> float:
+    return (numerator + strength * prior_mean) / (exposure + strength)
+
+
+def _rate(numerator: float, exposure: float, fallback: float) -> float:
+    return numerator / exposure if exposure > 0 else fallback
+
+
+class _RecentWindow:
+    """Rolling sums over a player's last 300 balls/attempts.
+
+    Each entry is a tuple of metric values; window sums for 30/100/300 are
+    maintained incrementally so a snapshot is O(1) per window.
+    """
+
+    __slots__ = ("buffer", "count", "position", "sums", "width")
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self.buffer: list[tuple[float, ...] | None] = [None] * max(_FORM_WINDOWS)
+        self.count = 0
+        self.position = 0
+        self.sums = {window: [0.0] * width for window in _FORM_WINDOWS}
+
+    def append(self, values: tuple[float, ...]) -> None:
+        size = len(self.buffer)
+        for window in _FORM_WINDOWS:
+            window_sums = self.sums[window]
+            if self.count >= window:
+                old = self.buffer[(self.position - window) % size]
+                assert old is not None
+                for i in range(self.width):
+                    window_sums[i] -= old[i]
+            for i in range(self.width):
+                window_sums[i] += values[i]
+        self.buffer[self.position] = values
+        self.position = (self.position + 1) % size
+        self.count += 1
+
+    def snapshot(self, window: int) -> tuple[int, list[float]]:
+        return min(self.count, window), self.sums[window]
+
+
+class _CurrentRecent:
+    """Rolling prev-6 / prev-12 sums for current-match state."""
+
+    __slots__ = ("entries", "sums12", "sums6", "width")
+
+    def __init__(self, width: int = 3) -> None:
+        self.width = width
+        self.entries: list[tuple[float, ...]] = []
+        self.sums6 = [0] * width
+        self.sums12 = [0] * width
+
+    def append(self, values: tuple[float, ...]) -> None:
+        entries = self.entries
+        if len(entries) >= 6:
+            old = entries[-6]
+            for i in range(self.width):
+                self.sums6[i] -= old[i]
+        if len(entries) >= 12:
+            old = entries[-12]
+            for i in range(self.width):
+                self.sums12[i] -= old[i]
+        for i in range(self.width):
+            self.sums6[i] += values[i]
+            self.sums12[i] += values[i]
+        entries.append(values)
+        if len(entries) > 12:
+            entries.pop(0)
+
+    def summary(self, window: int) -> tuple[int, float, float, float]:
+        sums = self.sums6 if window == 6 else self.sums12
+        return min(len(self.entries), window), sums[0], sums[1], sums[2]
+
+
+def _new_batter_agg() -> dict[str, float]:
+    return {"balls": 0, "runs": 0, "dismissals": 0, "dots": 0, "fours": 0, "sixes": 0}
+
+
+def _new_bowler_agg() -> dict[str, float]:
+    return {
+        "attempts": 0,
+        "legal": 0,
+        "conceded": 0,
+        "wickets": 0,
+        "dots": 0,
+        "fours": 0,
+        "sixes": 0,
+        "wides": 0,
+        "no_balls": 0,
+    }
+
+
+def _new_scoring_agg() -> dict[str, float]:
+    return {"legal": 0, "runs": 0, "wickets": 0}
+
+
+def _delivery_facts(delivery: dict[str, Any]) -> dict[str, Any]:
+    """Derived per-delivery facts shared by features, labels and updates."""
+    kinds = delivery["dismissal_kinds"] or []
+    players_out = delivery["players_out_ids"] or []
+    striker_dismissed = delivery["striker_id"] in players_out and "retired hurt" not in kinds
+    bowler_wicket = any(kind in _BOWLER_WICKET_KINDS for kind in kinds)
+    wicket = any(kind != "retired hurt" for kind in kinds)
+    conceded = (
+        delivery["runs_total"]
+        - (delivery["extras_byes"] or 0)
+        - (delivery["extras_leg_byes"] or 0)
+        - (delivery["extras_penalty"] or 0)
+    )
+    return {
+        "kinds": kinds,
+        "players_out": players_out,
+        "striker_dismissed": striker_dismissed,
+        "bowler_wicket": bowler_wicket,
+        "wicket": wicket,
+        "conceded": conceded,
+        "ball_faced": not delivery["is_wide"],
+        "batter_dot": (
+            not delivery["is_wide"] and delivery["runs_batter"] == 0 and not striker_dismissed
+        ),
+        "bowler_dot": bool(delivery["is_legal_delivery"]) and delivery["runs_total"] == 0,
+        "four": delivery["runs_batter"] == 4,
+        "six": delivery["runs_batter"] == 6,
+    }
+
+
+class _PriorState:
+    """Aggregates over matches with a date strictly before the current one."""
+
+    def __init__(self) -> None:
+        self.batter: dict[str, dict[str, float]] = defaultdict(_new_batter_agg)
+        self.bowler: dict[str, dict[str, float]] = defaultdict(_new_bowler_agg)
+        self.global_batter = _new_batter_agg()
+        self.global_bowler = _new_bowler_agg()
+        self.batter_form: dict[str, _RecentWindow] = {}
+        # (runs, dismissal, dot, boundary)
+        self.bowler_form: dict[str, _RecentWindow] = {}
+        # (conceded, bowler wicket, dot, boundary, wide)
+        self.matchup: dict[tuple[str, str], dict[str, float]] = defaultdict(
+            lambda: {"balls": 0, "runs": 0, "dismissals": 0}
+        )
+        self.venue_scoring: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.venue_matches: dict[str, int] = defaultdict(int)
+        self.venue_par: dict[str, dict[str, float]] = defaultdict(lambda: {"matches": 0, "runs": 0})
+        self.global_scoring = _new_scoring_agg()
+        self.global_par = {"matches": 0, "runs": 0}
+        self.team_batting: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.team_bowling: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.team_matches: dict[str, int] = defaultdict(int)
+        self.player_matches: dict[str, int] = defaultdict(int)
+        self.player_last_match: dict[str, date] = {}
+        self.player_recent_matches: dict[str, deque[date]] = defaultdict(deque)
+
+    # -- prior means (prior dates only) ------------------------------------
+    def prior(self, name: str) -> float:
+        gb, gw, gs = self.global_batter, self.global_bowler, self.global_scoring
+        fallback = _FALLBACK_PRIOR[name]
+        if name == "batter_runs_per_ball":
+            return _rate(gb["runs"], gb["balls"], fallback)
+        if name == "batter_dismissal_rate":
+            return _rate(gb["dismissals"], gb["balls"], fallback)
+        if name == "batter_dot_rate":
+            return _rate(gb["dots"], gb["balls"], fallback)
+        if name == "batter_four_rate":
+            return _rate(gb["fours"], gb["balls"], fallback)
+        if name == "batter_six_rate":
+            return _rate(gb["sixes"], gb["balls"], fallback)
+        if name == "bowler_runs_conceded_per_legal_ball":
+            return _rate(gw["conceded"], gw["legal"], fallback)
+        if name == "bowler_wicket_rate":
+            return _rate(gw["wickets"], gw["legal"], fallback)
+        if name == "bowler_dot_rate":
+            return _rate(gw["dots"], gw["legal"], fallback)
+        if name == "bowler_four_rate":
+            return _rate(gw["fours"], gw["legal"], fallback)
+        if name == "bowler_six_rate":
+            return _rate(gw["sixes"], gw["legal"], fallback)
+        if name == "bowler_wide_rate":
+            return _rate(gw["wides"], gw["attempts"], fallback)
+        if name == "bowler_no_ball_rate":
+            return _rate(gw["no_balls"], gw["attempts"], fallback)
+        if name == "runs_per_legal_ball":
+            return _rate(gs["runs"], gs["legal"], fallback)
+        if name == "wicket_rate_per_legal_ball":
+            return _rate(gs["wickets"], gs["legal"], fallback)
+        if name == "first_innings_runs":
+            # Shrink the global mean itself: early on it rests on very few
+            # matches (the first IPL innings totalled 222).
+            return _shrunk(
+                self.global_par["runs"],
+                self.global_par["matches"],
+                fallback,
+                _VENUE_SHRINKAGE_MATCHES,
+            )
+        raise KeyError(name)
+
+    # -- snapshots ----------------------------------------------------------
+    def _appearance(self, player_id: str, match_date: date, prefix: str) -> dict[str, Any]:
+        last = self.player_last_match.get(player_id)
+        recent = self.player_recent_matches.get(player_id)
+        cutoff = match_date - timedelta(days=30)
+        recent_count = sum(1 for played in recent if played >= cutoff) if recent else 0
+        return {
+            f"{prefix}_career_matches": self.player_matches.get(player_id, 0),
+            f"{prefix}_days_since_prev_match": (match_date - last).days if last else None,
+            f"{prefix}_matches_prev_30_days": recent_count,
+        }
+
+    def batter_snapshot(self, player_id: str, match_date: date) -> dict[str, Any]:
+        agg = self.batter.get(player_id) or _new_batter_agg()
+        balls = agg["balls"]
+        strength = _BATTER_SHRINKAGE_BALLS
+        snapshot = self._appearance(player_id, match_date, "batter")
+        snapshot.update(
+            {
+                "batter_career_balls_faced": int(balls),
+                "batter_career_runs_per_ball": _shrunk(
+                    agg["runs"], balls, self.prior("batter_runs_per_ball"), strength
+                ),
+                "batter_career_dismissal_rate": _shrunk(
+                    agg["dismissals"], balls, self.prior("batter_dismissal_rate"), strength
+                ),
+                "batter_career_dot_rate": _shrunk(
+                    agg["dots"], balls, self.prior("batter_dot_rate"), strength
+                ),
+                "batter_career_four_rate": _shrunk(
+                    agg["fours"], balls, self.prior("batter_four_rate"), strength
+                ),
+                "batter_career_six_rate": _shrunk(
+                    agg["sixes"], balls, self.prior("batter_six_rate"), strength
+                ),
+            }
+        )
+        form = self.batter_form.get(player_id)
+        for window in _FORM_WINDOWS:
+            count, sums = form.snapshot(window) if form else (0, [0.0] * 4)
+            snapshot[f"batter_form_{window}_balls"] = count
+            snapshot[f"batter_form_{window}_runs_per_ball"] = sums[0] / count if count else None
+            snapshot[f"batter_form_{window}_dismissal_rate"] = sums[1] / count if count else None
+            snapshot[f"batter_form_{window}_dot_rate"] = sums[2] / count if count else None
+            snapshot[f"batter_form_{window}_boundary_rate"] = sums[3] / count if count else None
+        return snapshot
+
+    def bowler_snapshot(self, player_id: str, match_date: date) -> dict[str, Any]:
+        agg = self.bowler.get(player_id) or _new_bowler_agg()
+        legal, attempts = agg["legal"], agg["attempts"]
+        snapshot = self._appearance(player_id, match_date, "bowler")
+        snapshot.update(
+            {
+                "bowler_career_attempts": int(attempts),
+                "bowler_career_legal_balls": int(legal),
+                "bowler_career_runs_conceded_per_legal_ball": _shrunk(
+                    agg["conceded"],
+                    legal,
+                    self.prior("bowler_runs_conceded_per_legal_ball"),
+                    _BOWLER_SHRINKAGE_LEGAL_BALLS,
+                ),
+                "bowler_career_wicket_rate_per_legal_ball": _shrunk(
+                    agg["wickets"],
+                    legal,
+                    self.prior("bowler_wicket_rate"),
+                    _BOWLER_SHRINKAGE_LEGAL_BALLS,
+                ),
+                "bowler_career_dot_rate": _shrunk(
+                    agg["dots"],
+                    legal,
+                    self.prior("bowler_dot_rate"),
+                    _BOWLER_SHRINKAGE_LEGAL_BALLS,
+                ),
+                "bowler_career_four_rate": _shrunk(
+                    agg["fours"],
+                    legal,
+                    self.prior("bowler_four_rate"),
+                    _BOWLER_SHRINKAGE_LEGAL_BALLS,
+                ),
+                "bowler_career_six_rate": _shrunk(
+                    agg["sixes"],
+                    legal,
+                    self.prior("bowler_six_rate"),
+                    _BOWLER_SHRINKAGE_LEGAL_BALLS,
+                ),
+                "bowler_career_wide_rate": _shrunk(
+                    agg["wides"],
+                    attempts,
+                    self.prior("bowler_wide_rate"),
+                    _BOWLER_SHRINKAGE_ATTEMPTS,
+                ),
+                "bowler_career_no_ball_rate": _shrunk(
+                    agg["no_balls"],
+                    attempts,
+                    self.prior("bowler_no_ball_rate"),
+                    _BOWLER_SHRINKAGE_ATTEMPTS,
+                ),
+            }
+        )
+        form = self.bowler_form.get(player_id)
+        for window in _FORM_WINDOWS:
+            count, sums = form.snapshot(window) if form else (0, [0.0] * 5)
+            snapshot[f"bowler_form_{window}_attempts"] = count
+            snapshot[f"bowler_form_{window}_runs_conceded_per_attempt"] = (
+                sums[0] / count if count else None
+            )
+            snapshot[f"bowler_form_{window}_wicket_rate"] = sums[1] / count if count else None
+            snapshot[f"bowler_form_{window}_dot_rate"] = sums[2] / count if count else None
+            snapshot[f"bowler_form_{window}_boundary_rate"] = sums[3] / count if count else None
+            snapshot[f"bowler_form_{window}_wide_rate"] = sums[4] / count if count else None
+        return snapshot
+
+    def matchup_snapshot(self, batter_id: str, bowler_id: str) -> dict[str, Any]:
+        agg = self.matchup.get((batter_id, bowler_id)) or {"balls": 0, "runs": 0, "dismissals": 0}
+        return {
+            "matchup_balls_faced": int(agg["balls"]),
+            "matchup_runs_per_ball": _shrunk(
+                agg["runs"],
+                agg["balls"],
+                self.prior("batter_runs_per_ball"),
+                _MATCHUP_SHRINKAGE_BALLS,
+            ),
+            "matchup_dismissal_rate": _shrunk(
+                agg["dismissals"],
+                agg["balls"],
+                self.prior("batter_dismissal_rate"),
+                _MATCHUP_SHRINKAGE_BALLS,
+            ),
+        }
+
+    def venue_snapshot(self, venue_id: str | None) -> dict[str, Any]:
+        scoring = self.venue_scoring.get(venue_id) or _new_scoring_agg()  # type: ignore[arg-type]
+        par = self.venue_par.get(venue_id) or {"matches": 0, "runs": 0}  # type: ignore[arg-type]
+        return {
+            "venue_prior_matches": self.venue_matches.get(venue_id, 0),  # type: ignore[arg-type]
+            "venue_prior_runs_per_legal_ball": _shrunk(
+                scoring["runs"],
+                scoring["legal"],
+                self.prior("runs_per_legal_ball"),
+                _VENUE_SHRINKAGE_LEGAL_BALLS,
+            ),
+            "venue_prior_wicket_rate_per_legal_ball": _shrunk(
+                scoring["wickets"],
+                scoring["legal"],
+                self.prior("wicket_rate_per_legal_ball"),
+                _VENUE_SHRINKAGE_LEGAL_BALLS,
+            ),
+            "venue_prior_first_innings_runs": _shrunk(
+                par["runs"],
+                par["matches"],
+                self.prior("first_innings_runs"),
+                _VENUE_SHRINKAGE_MATCHES,
+            ),
+        }
+
+    def team_snapshot(self, batting_team: str, bowling_team: str) -> dict[str, Any]:
+        batting = self.team_batting.get(batting_team) or _new_scoring_agg()
+        bowling = self.team_bowling.get(bowling_team) or _new_scoring_agg()
+        return {
+            "batting_team_prior_matches": self.team_matches.get(batting_team, 0),
+            "batting_team_prior_runs_per_legal_ball": _shrunk(
+                batting["runs"],
+                batting["legal"],
+                self.prior("runs_per_legal_ball"),
+                _TEAM_SHRINKAGE_LEGAL_BALLS,
+            ),
+            "batting_team_prior_wicket_rate_per_legal_ball": _shrunk(
+                batting["wickets"],
+                batting["legal"],
+                self.prior("wicket_rate_per_legal_ball"),
+                _TEAM_SHRINKAGE_LEGAL_BALLS,
+            ),
+            "bowling_team_prior_matches": self.team_matches.get(bowling_team, 0),
+            "bowling_team_prior_runs_conceded_per_legal_ball": _shrunk(
+                bowling["runs"],
+                bowling["legal"],
+                self.prior("runs_per_legal_ball"),
+                _TEAM_SHRINKAGE_LEGAL_BALLS,
+            ),
+            "bowling_team_prior_wicket_rate_per_legal_ball": _shrunk(
+                bowling["wickets"],
+                bowling["legal"],
+                self.prior("wicket_rate_per_legal_ball"),
+                _TEAM_SHRINKAGE_LEGAL_BALLS,
+            ),
+        }
+
+    # -- updates (applied only after a whole date batch is featurised) -----
+    def apply_match(
+        self,
+        match: dict[str, Any],
+        deliveries: list[dict[str, Any]],
+        facts_list: list[dict[str, Any]],
+    ) -> None:
+        match_date = match["match_date"]
+        players: set[str] = set()
+        first_innings_runs = 0
+        first_innings_legal = 0
+        teams: set[str] = set()
+        for delivery, facts in zip(deliveries, facts_list, strict=True):
+            players.update(
+                [delivery["striker_id"], delivery["non_striker_id"], delivery["bowler_id"]]
+            )
+            players.update(delivery["players_out_ids"] or [])
+            teams.update([delivery["innings_team"], delivery["bowling_team"]])
+            if delivery["is_super_over"]:
+                continue
+            if delivery["innings_index"] == 1:
+                first_innings_runs += delivery["runs_total"]
+                first_innings_legal += int(bool(delivery["is_legal_delivery"]))
+            self._apply_delivery(delivery, facts)
+            venue = self.venue_scoring[match["venue_id"]]
+            self._apply_scoring(venue, delivery, facts)
+            self._apply_scoring(self.global_scoring, delivery, facts)
+            self._apply_scoring(self.team_batting[delivery["innings_team"]], delivery, facts)
+            self._apply_scoring(self.team_bowling[delivery["bowling_team"]], delivery, facts)
+        for player_id in players:
+            self.player_matches[player_id] += 1
+            self.player_last_match[player_id] = match_date
+            recent = self.player_recent_matches[player_id]
+            recent.append(match_date)
+            cutoff = match_date - timedelta(days=30)
+            while recent and recent[0] < cutoff:
+                recent.popleft()
+        for team in teams:
+            self.team_matches[team] += 1
+        self.venue_matches[match["venue_id"]] += 1
+        if first_innings_legal >= _MIN_LEGAL_BALLS_FOR_PAR:
+            par = self.venue_par[match["venue_id"]]
+            par["matches"] += 1
+            par["runs"] += first_innings_runs
+            self.global_par["matches"] += 1
+            self.global_par["runs"] += first_innings_runs
+
+    @staticmethod
+    def _apply_scoring(
+        agg: dict[str, float], delivery: dict[str, Any], facts: dict[str, Any]
+    ) -> None:
+        agg["legal"] += int(bool(delivery["is_legal_delivery"]))
+        agg["runs"] += delivery["runs_total"]
+        agg["wickets"] += int(facts["wicket"])
+
+    def _apply_delivery(self, delivery: dict[str, Any], facts: dict[str, Any]) -> None:
+        if facts["ball_faced"]:
+            for agg in (self.batter[delivery["striker_id"]], self.global_batter):
+                agg["balls"] += 1
+                agg["runs"] += delivery["runs_batter"]
+                agg["dismissals"] += int(facts["striker_dismissed"])
+                agg["dots"] += int(facts["batter_dot"])
+                agg["fours"] += int(facts["four"])
+                agg["sixes"] += int(facts["six"])
+            form = self.batter_form.setdefault(delivery["striker_id"], _RecentWindow(4))
+            form.append(
+                (
+                    float(delivery["runs_batter"]),
+                    float(facts["striker_dismissed"]),
+                    float(facts["batter_dot"]),
+                    float(facts["four"] or facts["six"]),
+                )
+            )
+            matchup = self.matchup[(delivery["striker_id"], delivery["bowler_id"])]
+            matchup["balls"] += 1
+            matchup["runs"] += delivery["runs_batter"]
+            matchup["dismissals"] += int(facts["striker_dismissed"])
+        for agg in (self.bowler[delivery["bowler_id"]], self.global_bowler):
+            agg["attempts"] += 1
+            agg["legal"] += int(bool(delivery["is_legal_delivery"]))
+            agg["conceded"] += facts["conceded"]
+            agg["wickets"] += int(facts["bowler_wicket"])
+            agg["dots"] += int(facts["bowler_dot"])
+            agg["fours"] += int(facts["four"])
+            agg["sixes"] += int(facts["six"])
+            agg["wides"] += int(bool(delivery["is_wide"]))
+            agg["no_balls"] += int(bool(delivery["is_no_ball"]))
+        bowler_form = self.bowler_form.setdefault(delivery["bowler_id"], _RecentWindow(5))
+        bowler_form.append(
+            (
+                float(facts["conceded"]),
+                float(facts["bowler_wicket"]),
+                float(facts["bowler_dot"]),
+                float(facts["four"] or facts["six"]),
+                float(bool(delivery["is_wide"])),
+            )
+        )
+
+
+class _MatchState:
+    """Ball-by-ball current-match state; reset for every match."""
+
+    def __init__(self) -> None:
+        self.positions: dict[int, dict[str, int]] = defaultdict(dict)
+        self.batter_innings: dict[tuple[int, str], dict[str, Any]] = {}
+        self.partnership: dict[int, dict[str, int]] = defaultdict(lambda: {"runs": 0, "balls": 0})
+        self.bowler_match: dict[str, dict[str, Any]] = {}
+        self.spell: dict[tuple[int, str], dict[str, Any]] = {}
+
+    def _position(self, innings: int, player_id: str) -> int:
+        positions = self.positions[innings]
+        if player_id not in positions:
+            positions[player_id] = len(positions) + 1
+        return positions[player_id]
+
+    def _batter(self, innings: int, player_id: str) -> dict[str, Any]:
+        return self.batter_innings.setdefault(
+            (innings, player_id),
+            {
+                "balls": 0,
+                "runs": 0,
+                "fours": 0,
+                "sixes": 0,
+                "dots": 0,
+                "recent": _CurrentRecent(),
+            },
+        )
+
+    def _bowler(self, player_id: str) -> dict[str, Any]:
+        return self.bowler_match.setdefault(
+            player_id,
+            {
+                "attempts": 0,
+                "legal": 0,
+                "conceded": 0,
+                "wickets": 0,
+                "dots": 0,
+                "fours": 0,
+                "sixes": 0,
+                "wides": 0,
+                "no_balls": 0,
+                "recent": _CurrentRecent(),
+            },
+        )
+
+    def snapshot(self, delivery: dict[str, Any]) -> dict[str, Any]:
+        innings = delivery["innings_index"]
+        striker = self._batter(innings, delivery["striker_id"])
+        non_striker = self._batter(innings, delivery["non_striker_id"])
+        bowler = self._bowler(delivery["bowler_id"])
+        partnership = self.partnership[innings]
+
+        spell = self.spell.setdefault(
+            (innings, delivery["bowler_id"]),
+            {"legal": 0, "last_over": None, "overs_since": None},
+        )
+        over = delivery["over_index"]
+        if spell["last_over"] != over:
+            if spell["last_over"] is None:
+                spell["overs_since"] = None
+                spell["legal"] = 0
+            else:
+                spell["overs_since"] = over - spell["last_over"] - 1
+                # A spell continues across the single rest over imposed by
+                # the no-consecutive-overs rule; a longer gap starts a new one.
+                if over - spell["last_over"] > 2:
+                    spell["legal"] = 0
+            spell["last_over"] = over
+
+        batter_prev6 = striker["recent"].summary(6)
+        batter_prev12 = striker["recent"].summary(12)
+        bowler_prev6 = bowler["recent"].summary(6)
+        bowler_prev12 = bowler["recent"].summary(12)
+        return {
+            "batter_batting_position": self._position(innings, delivery["striker_id"]),
+            "batter_balls_faced_innings": striker["balls"],
+            "batter_runs_innings": striker["runs"],
+            "batter_fours_innings": striker["fours"],
+            "batter_sixes_innings": striker["sixes"],
+            "batter_dots_innings": striker["dots"],
+            "batter_runs_per_ball_innings": (
+                striker["runs"] / striker["balls"] if striker["balls"] else None
+            ),
+            "batter_prev6_balls": batter_prev6[0],
+            "batter_prev6_runs": batter_prev6[1],
+            "batter_prev6_boundaries": batter_prev6[2],
+            "batter_prev6_dots": batter_prev6[3],
+            "batter_prev12_balls": batter_prev12[0],
+            "batter_prev12_runs": batter_prev12[1],
+            "batter_prev12_boundaries": batter_prev12[2],
+            "batter_prev12_dots": batter_prev12[3],
+            "non_striker_batting_position": self._position(innings, delivery["non_striker_id"]),
+            "non_striker_balls_faced_innings": non_striker["balls"],
+            "non_striker_runs_innings": non_striker["runs"],
+            "partnership_runs": partnership["runs"],
+            "partnership_balls": partnership["balls"],
+            "bowler_attempts_match": bowler["attempts"],
+            "bowler_legal_balls_match": bowler["legal"],
+            "bowler_overs_bowled_match": bowler["legal"] / 6,
+            "bowler_runs_conceded_match": bowler["conceded"],
+            "bowler_wickets_match": bowler["wickets"],
+            "bowler_dots_match": bowler["dots"],
+            "bowler_fours_conceded_match": bowler["fours"],
+            "bowler_sixes_conceded_match": bowler["sixes"],
+            "bowler_wides_match": bowler["wides"],
+            "bowler_no_balls_match": bowler["no_balls"],
+            "bowler_legal_balls_current_spell": spell["legal"],
+            "bowler_overs_since_last_bowled": spell["overs_since"],
+            "bowler_prev6_attempts": bowler_prev6[0],
+            "bowler_prev6_runs_conceded": bowler_prev6[1],
+            "bowler_prev6_wickets": bowler_prev6[2],
+            "bowler_prev6_dots": bowler_prev6[3],
+            "bowler_prev12_attempts": bowler_prev12[0],
+            "bowler_prev12_runs_conceded": bowler_prev12[1],
+            "bowler_prev12_wickets": bowler_prev12[2],
+            "bowler_prev12_dots": bowler_prev12[3],
+        }
+
+    def apply(self, delivery: dict[str, Any], facts: dict[str, Any]) -> None:
+        innings = delivery["innings_index"]
+        striker = self._batter(innings, delivery["striker_id"])
+        if facts["ball_faced"]:
+            striker["balls"] += 1
+            striker["runs"] += delivery["runs_batter"]
+            striker["fours"] += int(facts["four"])
+            striker["sixes"] += int(facts["six"])
+            striker["dots"] += int(facts["batter_dot"])
+            striker["recent"].append(
+                (
+                    delivery["runs_batter"],
+                    int(facts["four"] or facts["six"]),
+                    int(facts["batter_dot"]),
+                )
+            )
+        bowler = self._bowler(delivery["bowler_id"])
+        bowler["attempts"] += 1
+        bowler["legal"] += int(bool(delivery["is_legal_delivery"]))
+        bowler["conceded"] += facts["conceded"]
+        bowler["wickets"] += int(facts["bowler_wicket"])
+        bowler["dots"] += int(facts["bowler_dot"])
+        bowler["fours"] += int(facts["four"])
+        bowler["sixes"] += int(facts["six"])
+        bowler["wides"] += int(bool(delivery["is_wide"]))
+        bowler["no_balls"] += int(bool(delivery["is_no_ball"]))
+        bowler["recent"].append(
+            (facts["conceded"], int(facts["bowler_wicket"]), int(facts["bowler_dot"]))
+        )
+        spell = self.spell[(innings, delivery["bowler_id"])]
+        spell["legal"] += int(bool(delivery["is_legal_delivery"]))
+        partnership = self.partnership[innings]
+        if delivery["wicket_count"]:
+            partnership["runs"] = 0
+            partnership["balls"] = 0
+        else:
+            partnership["runs"] += delivery["runs_total"]
+            partnership["balls"] += int(facts["ball_faced"])
+
+
+def _season_start_year(season: Any) -> int | None:
+    text = str(season)[:4]
+    return int(text) if text.isdigit() else None
+
+
+def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> dict[str, Any]:
+    balls_per_over = match["balls_per_over"] or 6
+    if delivery["is_super_over"]:
+        total_legal_balls = balls_per_over
+        phase = "super_over"
+    else:
+        overs = delivery["target_overs"] or match["overs_per_innings"] or 20
+        total_legal_balls = int(round(overs * balls_per_over))
+        over = delivery["over_index"]
+        phase = "powerplay" if over < 6 else "middle" if over < 15 else "death"
+    legal_before = delivery["legal_balls_before_in_innings"]
+    legal_remaining = max(total_legal_balls - legal_before, 0)
+    score = delivery["score_before"]
+    wickets = delivery["wickets_before"]
+    max_wickets = 2 if delivery["is_super_over"] else 10
+    is_chase = delivery["target_runs"] is not None
+    runs_required = max(delivery["target_runs"] - score, 0) if is_chase else None
+    return {
+        "season_start_year": _season_start_year(match["season"]),
+        "rules_version": match["rules_version"],
+        "is_super_over": bool(delivery["is_super_over"]),
+        "innings_number": delivery["innings_index"],
+        "over_number": delivery["over_index"] + 1,
+        "ball_in_over": delivery["legal_balls_before_in_over"] + 1,
+        "phase": phase,
+        "batting_team": delivery["innings_team"],
+        "bowling_team": delivery["bowling_team"],
+        "toss_decision": match["toss_decision"],
+        "batting_team_won_toss": match["toss_winner"] == delivery["innings_team"],
+        "score_before": score,
+        "wickets_before": wickets,
+        "wickets_remaining": max(max_wickets - wickets, 0),
+        "legal_balls_before": legal_before,
+        "legal_balls_remaining": legal_remaining,
+        "current_run_rate": (score / (legal_before / balls_per_over) if legal_before > 0 else None),
+        "is_chase": is_chase,
+        "target_runs": delivery["target_runs"],
+        "runs_required": runs_required,
+        "required_run_rate": (
+            runs_required / (legal_remaining / balls_per_over)
+            if is_chase and legal_remaining > 0
+            else None
+        ),
+    }
+
+
+def _labels(delivery: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    if delivery["is_wide"]:
+        delivery_type = "wide"
+        outcome_class = "wide"
+    elif delivery["is_no_ball"]:
+        delivery_type = "no_ball"
+        outcome_class = "no_ball"
+    else:
+        delivery_type = "legal"
+        if facts["wicket"]:
+            outcome_class = "wicket"
+        elif delivery["runs_total"] > 6:
+            outcome_class = "7+"
+        else:
+            outcome_class = str(delivery["runs_total"])
+    return {
+        "label_delivery_type": delivery_type,
+        "label_is_wide": bool(delivery["is_wide"]),
+        "label_is_no_ball": bool(delivery["is_no_ball"]),
+        "label_is_legal": bool(delivery["is_legal_delivery"]),
+        "label_wicket": bool(facts["wicket"]),
+        "label_bowler_wicket": bool(facts["bowler_wicket"]),
+        "label_striker_dismissed": bool(facts["striker_dismissed"]),
+        "label_dismissal_kind": facts["kinds"][0] if facts["kinds"] else None,
+        "label_runs_total": delivery["runs_total"],
+        "label_runs_batter": delivery["runs_batter"],
+        "label_runs_extras": delivery["runs_extras"],
+        "label_outcome_class": outcome_class,
+    }
+
+
+def _validate_inputs(matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
+    missing_matches = _REQUIRED_MATCH_COLUMNS - set(matches.columns)
+    missing_deliveries = _REQUIRED_DELIVERY_COLUMNS - set(deliveries.columns)
+    if missing_matches:
+        raise FeatureValidationError(f"matches is missing columns: {sorted(missing_matches)}")
+    if missing_deliveries:
+        raise FeatureValidationError(f"deliveries is missing columns: {sorted(missing_deliveries)}")
+    if matches["match_id"].n_unique() != matches.height:
+        raise FeatureValidationError("matches contains duplicate match_id values")
+    if deliveries["delivery_id"].n_unique() != deliveries.height:
+        raise FeatureValidationError("deliveries contains duplicate delivery_id values")
+    unknown = set(deliveries["match_id"].to_list()) - set(matches["match_id"].to_list())
+    if unknown:
+        raise FeatureValidationError(f"deliveries reference unknown matches: {sorted(unknown)}")
+
+
+def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFrame:
+    """Build one point-in-time feature row per delivery, chronologically."""
+    _validate_inputs(matches, deliveries)
+    match_rows = (
+        matches.select(sorted(_REQUIRED_MATCH_COLUMNS)).sort(["match_date", "match_id"]).to_dicts()
+    )
+    deliveries_by_match: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    ordered_deliveries = (
+        deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS))
+        .sort(["match_id", "innings_index", "delivery_index_in_innings"])
+        .to_dicts()
+    )
+    for delivery in ordered_deliveries:
+        deliveries_by_match[delivery["match_id"]].append(delivery)
+
+    prior = _PriorState()
+    output: list[dict[str, Any]] = []
+    index = 0
+    while index < len(match_rows):
+        match_date = match_rows[index]["match_date"]
+        batch = []
+        while index < len(match_rows) and match_rows[index]["match_date"] == match_date:
+            batch.append(match_rows[index])
+            index += 1
+        # Snapshot caches: prior state does not change inside a date batch.
+        batter_cache: dict[str, dict[str, Any]] = {}
+        bowler_cache: dict[str, dict[str, Any]] = {}
+        matchup_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        venue_cache: dict[str, dict[str, Any]] = {}
+        team_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        batch_facts: dict[str, list[dict[str, Any]]] = {}
+        for match in batch:
+            state = _MatchState()
+            match_facts: list[dict[str, Any]] = []
+            batch_facts[match["match_id"]] = match_facts
+            for delivery in deliveries_by_match.get(match["match_id"], []):
+                facts = _delivery_facts(delivery)
+                match_facts.append(facts)
+                row: dict[str, Any] = {
+                    "delivery_id": delivery["delivery_id"],
+                    "match_id": delivery["match_id"],
+                    "match_date": match_date,
+                    "innings_index": delivery["innings_index"],
+                    "delivery_index_in_innings": delivery["delivery_index_in_innings"],
+                    "delivery_index_in_over": delivery["delivery_index_in_over"],
+                    "striker_id": delivery["striker_id"],
+                    "non_striker_id": delivery["non_striker_id"],
+                    "bowler_id": delivery["bowler_id"],
+                    "venue_id": match["venue_id"],
+                }
+                row.update(_match_state_features(match, delivery))
+                row.update(state.snapshot(delivery))
+                striker_id, bowler_id = delivery["striker_id"], delivery["bowler_id"]
+                if striker_id not in batter_cache:
+                    batter_cache[striker_id] = prior.batter_snapshot(striker_id, match_date)
+                if bowler_id not in bowler_cache:
+                    bowler_cache[bowler_id] = prior.bowler_snapshot(bowler_id, match_date)
+                matchup_key = (striker_id, bowler_id)
+                if matchup_key not in matchup_cache:
+                    matchup_cache[matchup_key] = prior.matchup_snapshot(striker_id, bowler_id)
+                if match["venue_id"] not in venue_cache:
+                    venue_cache[match["venue_id"]] = prior.venue_snapshot(match["venue_id"])
+                team_key = (delivery["innings_team"], delivery["bowling_team"])
+                if team_key not in team_cache:
+                    team_cache[team_key] = prior.team_snapshot(*team_key)
+                row.update(batter_cache[striker_id])
+                row.update(bowler_cache[bowler_id])
+                row.update(matchup_cache[matchup_key])
+                row.update(venue_cache[match["venue_id"]])
+                row.update(team_cache[team_key])
+                row.update(_labels(delivery, facts))
+                output.append(row)
+                state.apply(delivery, facts)
+        for match in batch:
+            prior.apply_match(
+                match,
+                deliveries_by_match.get(match["match_id"], []),
+                batch_facts[match["match_id"]],
+            )
+
+    columns = KEY_COLUMNS + FEATURE_COLUMNS + LABEL_COLUMNS
+    if output:
+        # Pin string/date types so a column that is all-null in a small
+        # input (e.g. no dismissals yet) does not become Null-typed.
+        frame = pl.DataFrame(
+            output,
+            infer_schema_length=None,
+            schema_overrides={
+                "match_date": pl.Date,
+                "label_dismissal_kind": pl.String,
+                "label_delivery_type": pl.String,
+                "label_outcome_class": pl.String,
+                "phase": pl.String,
+                "rules_version": pl.String,
+                "toss_decision": pl.String,
+            },
+        ).select(columns)
+    else:
+        frame = pl.DataFrame({column: [] for column in columns})
+    if frame.height != deliveries.height:
+        raise FeatureValidationError(
+            f"feature rows {frame.height} != deliveries {deliveries.height}"
+        )
+    if frame["delivery_id"].n_unique() != frame.height:
+        raise FeatureValidationError("features contain duplicate delivery_id values")
+    return frame
+
+
+def build_features_from_parquet(
+    input_dir: str | Path = "data/processed",
+    output_dir: str | Path = "data/processed",
+) -> dict[str, Any]:
+    """Read canonical Parquet tables and write features plus a build report."""
+    input_path, output_path = Path(input_dir), Path(output_dir)
+    matches = pl.read_parquet(input_path / "matches.parquet")
+    deliveries = pl.read_parquet(input_path / "deliveries.parquet")
+    features = build_features(matches, deliveries)
+    output_path.mkdir(parents=True, exist_ok=True)
+    features.write_parquet(output_path / "features.parquet")
+    null_counts = features.select(FEATURE_COLUMNS).null_count().row(0, named=True)
+    report: dict[str, Any] = {
+        "rows": features.height,
+        "matches": matches.height,
+        "feature_columns": len(FEATURE_COLUMNS),
+        "label_columns": len(LABEL_COLUMNS),
+        "date_min": str(features["match_date"].min()) if features.height else None,
+        "date_max": str(features["match_date"].max()) if features.height else None,
+        "feature_null_counts": {column: count for column, count in null_counts.items() if count},
+        "output": str(output_path / "features.parquet"),
+    }
+    (output_path / "features_build_report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n"
+    )
+    return report
