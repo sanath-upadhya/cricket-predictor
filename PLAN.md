@@ -1,7 +1,7 @@
 # Cricket Predictor — Build Plan
 
-Status: proposed v1 plan, 2026-12-26  
-Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself.
+Status: Milestone 1 complete, 2026-12-26  
+Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
 
@@ -74,12 +74,15 @@ Training runs locally on the M6 MacBook Pro. No GPU or paid inference API is req
 
 ### Core v1 source: Cricsheet IPL JSON
 
-Already audited:
+Already audited and built in Milestone 1:
 
 - 1,243 IPL matches, 2007/08–2026
-- 295,732 deliveries
-- 806 players
-- 41 venues
+- 295,732 delivery attempts
+- 816 canonical players by stable registry ID. The audit's 806 was distinct
+  batter/bowler display names; the canonical table also includes squad,
+  non-striker and fielder-only players.
+- 36 canonical venues by stable registry ID, covering 41 venue-name variants.
+- Source archive SHA-256 recorded in `data/raw/source_manifest.json`
 - Licence: Open Data Commons Attribution License; credit Cricsheet in the app and repository
 
 Cricsheet supplies match state, batter, bowler, runs, extras, wickets, venue and date. It does not supply delivery timestamps or line/length/shot labels.
@@ -101,7 +104,7 @@ Current-ball line/length/shot must never be inputs for predicting that same ball
 
 ### Enrichment source B: Open-Meteo historical weather
 
-- Map each of the 41 venues to latitude, longitude and timezone in a manually reviewed `venues.csv`
+- Map each of the 36 canonical venues to latitude, longitude and timezone in a manually reviewed `venues.csv`
 - Fetch hourly ERA5/ERA5-Land data for match windows
 - Variables: temperature, relative humidity, dew point, precipitation, cloud cover, pressure, wind speed/direction/gusts and soil moisture where available
 - Derive temperature–dew-point spread, humidity change since innings start, rain in previous 6/24/72 hours and local start hour
@@ -261,7 +264,7 @@ Every prediction response includes:
 
 ## 10. Repository structure
 
-Proposed new repository name: `cricket-predictor`
+Repository: `sanath-upadhya/cricket-predictor` (public)
 
 ```text
 cricket-predictor/
@@ -300,12 +303,14 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
 
 ## 11. Build order and acceptance gates
 
-### Milestone 1 — Data foundation
+### Milestone 1 — Data foundation ✅
 
 - Download Cricsheet IPL archive with checksum manifest
 - Flatten matches/deliveries/players/venues to Parquet
-- Reproduce audit: 1,243 matches and 295,732 deliveries
-- Gate: schema tests pass; score/wicket totals reconcile match by match
+- Reproduced audit: 1,243 matches and 295,732 deliveries; canonical dimensions
+  are 816 players and 36 venues by stable registry ID (see Section 3)
+- Gate passed: schema tests pass; score, wicket and legal-ball state reconcile
+  delivery by delivery for every innings
 
 ### Milestone 2 — Point-in-time features
 
@@ -353,10 +358,10 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
 - Form means context-adjusted recent residuals, separate from career skill
 - No live feed, accounts or betting features in v1
 - Train on the Mac; serve a small API/frontend from the VPS
-- New repository, because none of the existing repositories is a cricket project
+- New public repository named `cricket-predictor`, because none of the existing
+  repositories is a cricket project
 
 ## 13. Decisions still needing owner approval
 
-1. Repository name and whether it starts public or private
-2. Whether v1 is a public portfolio app or local-only until the model report is strong
-3. Whether to include Ari/Cricinfo-derived fields at all in a public version, given licensing restrictions
+1. Whether v1 is a public portfolio app or local-only until the model report is strong
+2. Whether to include Ari/Cricinfo-derived fields at all in a public version, given licensing restrictions

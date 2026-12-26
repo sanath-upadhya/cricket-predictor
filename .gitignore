@@ -6,13 +6,18 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Data and model artifacts are built locally, not committed
+# Data and model artifacts are built locally, not committed.
+# The checksum manifest is metadata only and is committed intentionally.
 data/raw/*
 !data/raw/.gitkeep
+!data/raw/source_manifest.json
 data/processed/*
 !data/processed/.gitkeep
 artifacts/*
 !artifacts/.gitkeep
+*.egg-info/
+build/
+dist/
 
 # Frontend
 frontend/node_modules/
