@@ -1,0 +1,362 @@
+# Cricket Predictor — Build Plan
+
+Status: proposed v1 plan, 2026-12-26  
+Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself.
+
+## 1. Product definition
+
+Build an app that answers four questions from any valid IPL match state:
+
+1. **Next ball:** probability of dot, 1, 2, 3, 4, 6, wicket, wide and no-ball outcomes.
+2. **Next over:** distribution of runs and wickets over the next six legal balls.
+3. **Batter:** distribution of additional runs, dismissal probability, and probabilities of reaching 50/100 from the current state.
+4. **Bowler:** distribution of additional wickets and runs conceded over a specified remaining allocation.
+
+The app will show distributions, medians and intervals — not a single “predicted score” presented as certainty.
+
+### V1 user experience
+
+Three screens:
+
+- **Matchup Lab:** choose batter, bowler, venue, innings, over, wickets, score/target and batter’s current score; see next-ball probabilities and expected runs.
+- **Match Simulator:** enter or replay a match state, choose batting order and bowling allocation policy, run 10,000 simulations, and see innings total, win probability, batter-run and bowler-wicket distributions.
+- **Model Report:** held-out log loss, calibration, feature ablations, data coverage and known limitations. This is part of the product, not an afterthought.
+
+Deferred until after v1: live score ingestion, all-format support, user accounts, betting features, ball-tracking visualisations and automated team selection.
+
+### Expansion path after IPL v1
+
+IPL is the first dataset, not an architectural limit. From day one, every match and delivery carries `competition`, `format`, `gender`, `season` and `rules_version`, and ingestion is built as source adapters that emit the same canonical tables. That lets later versions add data without rewriting the feature, model or simulator layers:
+
+- **V2 — other T20 competitions:** T20 internationals, BBL, PSL, CPL, SA20, WPL and other Cricsheet leagues. Add competition embeddings/effects and competition-specific calibration; test whether pooled training improves IPL predictions or whether separate T20 models are better.
+- **V3 — ODI:** add 50-over phases, two-new-ball context, bowling allocation up to 10 overs and ODI-specific calibration. Player form can transfer across formats only through explicitly tested cross-format features.
+- **V4 — Test/first-class:** separate model and simulator rules for sessions/days, declarations, follow-on, draw probability, pitch deterioration and unlimited bowler overs. Test cricket should not be forced through the limited-overs simulator.
+- **Other sources:** Ari/Cricinfo tracking, weather, player profiles and any future licensed feed plug in as optional enrichment tables keyed to canonical match/delivery IDs, with source and licence recorded per field.
+
+Expansion gate: a new competition or format ships only with its own chronological held-out evaluation and calibration report. More data is useful only if it improves the target competition; pooled data can otherwise hurt through scoring-environment and player-pool shift.
+
+## 2. Exact stack
+
+### Data and modelling
+
+- **Python 3.13**
+- **uv** for environment and dependency locking
+- **Polars + PyArrow** for dataframes and Parquet files
+- **DuckDB** for local analytical queries over Parquet
+- **scikit-learn** for logistic-regression baselines and evaluation utilities
+- **LightGBM** for the first serious tabular model
+- **PyTorch** for the neural model with player/venue embeddings and a short delivery-sequence encoder
+- **NumPy** for vectorised Monte Carlo simulation
+- **pytest** for unit, leakage and simulator-rule tests
+- **Ruff** for linting/formatting; **mypy** for the API and simulator packages
+
+Training runs locally on the M6 MacBook Pro. No GPU or paid inference API is required.
+
+### Application
+
+- **FastAPI + Pydantic** for the prediction API
+- **React + TypeScript + Vite** for the web app
+- **TanStack Query** for API state
+- **Recharts** for probability and distribution charts
+- **Vitest** for frontend unit tests; **Playwright** for end-to-end tests
+- **Docker** for the API container
+- Existing **Caddy** reverse proxy on the VPS for HTTPS and static frontend hosting
+
+### Storage
+
+- Raw downloads: immutable files under `data/raw/`, never edited by hand
+- Processed tables: Parquet under `data/processed/`
+- Model artifacts: versioned files under `artifacts/<model-version>/`
+- No database in v1. DuckDB reads Parquet directly.
+- PostgreSQL only later if we add saved scenarios, user accounts or live-match state.
+
+## 3. Data sources
+
+### Core v1 source: Cricsheet IPL JSON
+
+Already audited:
+
+- 1,243 IPL matches, 2007/08–2026
+- 295,732 deliveries
+- 806 players
+- 41 venues
+- Licence: Open Data Commons Attribution License; credit Cricsheet in the app and repository
+
+Cricsheet supplies match state, batter, bowler, runs, extras, wickets, venue and date. It does not supply delivery timestamps or line/length/shot labels.
+
+### Enrichment source A: Ari Adaikalam dataset
+
+Use only after the Cricsheet-only model works:
+
+- `cricinfo_tracking.csv` for delivery timestamp, line, length, shot, shot direction and wagon-wheel data where available
+- Join on `match_id + innings + delivery_number`
+- Audit non-null coverage specifically for IPL by season before using any field
+- Treat Cricinfo-derived fields as non-commercial/restricted unless rights are clarified; do not redistribute them in a public repository
+
+Current-ball line/length/shot must never be inputs for predicting that same ball. Their permitted uses are:
+
+- historical batter/bowler tendencies before the match
+- previous-delivery sequence context
+- auxiliary targets in a causal model: delivery type → shot → outcome
+
+### Enrichment source B: Open-Meteo historical weather
+
+- Map each of the 41 venues to latitude, longitude and timezone in a manually reviewed `venues.csv`
+- Fetch hourly ERA5/ERA5-Land data for match windows
+- Variables: temperature, relative humidity, dew point, precipitation, cloud cover, pressure, wind speed/direction/gusts and soil moisture where available
+- Derive temperature–dew-point spread, humidity change since innings start, rain in previous 6/24/72 hours and local start hour
+- Cache weather by venue and date; never call the weather API per delivery
+- Weather enters only as an ablation: it stays only if held-out log loss/calibration improves
+
+## 4. Canonical data model
+
+Build these tables:
+
+- `matches.parquet` — one row per match: date, season, teams, venue, toss, result, target and playing XIs where available
+- `deliveries.parquet` — one row per delivery attempt, including wides/no-balls, with innings, over, ball, striker, non-striker, bowler, runs breakdown, extras, wicket details and score state before the ball
+- `players.parquet` — stable player ID, display name, batting hand, bowling arm/style where known
+- `venues.parquet` — stable venue ID, name variants, city, coordinates and timezone
+- `weather_hourly.parquet` — venue-hour weather observations/reanalysis
+- `tracking.parquet` — optional Cricinfo-derived fields, kept separate from the open Cricsheet tables
+- `features.parquet` — point-in-time model features, one row per delivery
+- `predictions.parquet` — held-out predictions for every model version, enabling exact comparison
+
+Every processed table gets a schema test: required columns, types, uniqueness keys, allowed values and row-count reconciliation against raw data.
+
+## 5. Prediction target
+
+A delivery is not just “runs”: wides, no-balls, wickets and runs can co-occur. The model will therefore predict a coherent event distribution through conditional heads:
+
+1. **Delivery type:** legal, wide, no-ball
+2. **Wicket:** yes/no, conditional on delivery type
+3. **Runs:** total runs added, conditional on delivery type and wicket status
+4. **Dismissal type:** bowled, caught, LBW, stumped, run out, hit wicket, other — used for analysis and simulator detail
+
+For comparison with the initial audit, also derive the simplified outcome distribution: 0, 1, 2, 3, 4, 5, 6, wicket, wide, no-ball. The phase-only benchmark to beat on 2025–26 is **1.656 log loss**.
+
+## 6. Feature set
+
+All features must be computable before the delivery. Training features are generated in chronological order; no future match or later ball may contribute.
+
+### Match state
+
+- Season/era, innings, over, ball in over, phase
+- Score, wickets lost, balls remaining, wickets remaining
+- Current run rate; target, runs required and required run rate in a chase
+- Batting/bowling team strength ratings as of the match
+- Venue scoring par from prior matches only
+- Toss winner and decision, where known before play
+
+### Batter state
+
+- Batting position and balls/runs in current innings
+- Balls since arrival; runs, boundaries and dots in previous 6/12 balls faced
+- Partnership runs and balls
+- Career balls faced and shrunk rates for runs, dismissal, dot, four and six
+- Recent-form windows: previous 30, 100 and 300 balls faced
+- Exponentially decayed form with several half-lives
+- Phase-specific and pace/spin-specific history
+- Days since previous match and matches played in previous 14/30 days
+
+### Bowler state
+
+- Overs/balls bowled in match and current spell
+- Runs, wickets, dots and boundaries in match and previous 6/12 balls
+- Career balls bowled and shrunk rates for runs conceded, wickets, dots, fours and sixes
+- Recent-form windows: previous 30, 100 and 300 balls bowled
+- Exponentially decayed form with several half-lives
+- Phase-specific and left/right-handed batter splits
+- Days since previous match and balls bowled in previous 7/14 days
+
+### Form definition
+
+Form is not raw recent average. For each player we compute:
+
+- expected outcome from match context and long-term player level
+- residual: actual performance minus expected performance
+- exponentially weighted residual over recent balls
+- effective sample size and shrinkage weight
+
+This separates:
+
+- **long-term skill** — career/player effect
+- **recent form** — context-adjusted residual trend
+- **current-match state** — score, spell, partnership and recent balls today
+
+### Matchup and context
+
+- Batter-vs-bowler prior balls, runs and dismissals, heavily shrunk toward model expectation
+- Batter hand vs bowler arm/style
+- Venue effects and venue phase scoring rates from prior matches
+- Remaining batting resources: quality of batters still to come
+- Remaining bowling resources: quality/overs remaining for likely bowlers
+- Optional weather and tracking-tendency features in later ablations
+
+## 7. Model ladder
+
+Each model is evaluated on the same chronological split before moving to the next:
+
+- **M0:** global outcome distribution — audit log loss 1.677
+- **M1:** phase-only distribution — audit log loss 1.656
+- **M2:** multinomial logistic regression with match-state features and regularised player effects
+- **M3:** LightGBM with match state, career rates, recent form, matchup and venue features
+- **M4:** PyTorch neural network:
+  - embeddings for batter, bowler, venue and teams
+  - MLP for tabular state/form features
+  - small GRU over previous 12 deliveries
+  - conditional heads for delivery type, wicket, runs and dismissal type
+  - embedding dropout/weight decay so rare players shrink toward average
+- **M5:** M3/M4 plus weather features
+- **M6:** M3/M4 plus Cricinfo tracking tendencies and previous-ball descriptive sequence
+
+The neural network ships only if it beats LightGBM on held-out log loss and calibration. Otherwise LightGBM is the production model and the neural net remains an experiment.
+
+### Evaluation protocol
+
+- Train: matches before 2025
+- Validation: 2025 season for model/feature selection
+- Final test: 2026 season, touched only after design freeze
+- Also report rolling-origin results by season to check era drift
+- Primary metric: delivery-event log loss
+- Secondary metrics: Brier score for wicket/boundary, calibration error by outcome, expected-runs RMSE
+- Simulator metrics: innings-total interval coverage, batter-run interval coverage, bowler-wicket distribution calibration and win-probability log loss
+- Bootstrap uncertainty by whole matches, never by individual balls
+- Every feature group gets an ablation: state only; +career; +recent form; +matchup; +venue; +weather; +tracking
+
+## 8. Monte Carlo simulator
+
+The simulator is a deterministic cricket state machine plus sampled delivery events:
+
+- Tracks score, wickets, legal balls, striker/non-striker, batting order, bowler overs and target
+- Rotates strike on odd runs and at over end
+- Handles wides, no-balls, run outs, innings end, chase completion and tied scores
+- Default bowling policy: choose next bowler from remaining allocation using historical phase usage and captain-like constraints; user can override the next over’s bowler
+- Default batting policy: supplied batting order; optional Impact Player substitution only after core rules pass tests
+- Runs 10,000 simulations by default with a fixed seed option for reproducibility
+- Updates batter/bowler current-match state inside each simulation; pre-match form stays fixed during a simulated match in v1
+- Outputs distributions and intervals, not just means
+
+Simulator rule tests come before model integration: strike rotation, extras, last-ball chase, all-out innings, bowler over limits and target reached mid-over.
+
+## 9. API design
+
+FastAPI endpoints:
+
+- `GET /health`
+- `GET /metadata` — model version, training window, data sources and limitations
+- `GET /players?query=` — player search
+- `GET /venues`
+- `POST /predict/next-ball`
+- `POST /simulate/over`
+- `POST /simulate/innings`
+- `GET /model-report` — metrics, calibration and ablations
+
+Every prediction response includes:
+
+- model version
+- input state echoed back
+- full probability distribution
+- expected runs and wicket probability
+- warnings for unseen players, missing weather or extrapolated match states
+
+## 10. Repository structure
+
+Proposed new repository name: `cricket-predictor`
+
+```text
+cricket-predictor/
+  README.md
+  PLAN.md
+  pyproject.toml
+  uv.lock
+  data/
+    raw/                 # gitignored except source manifest
+    processed/           # gitignored Parquet outputs
+    reference/venues.csv
+  src/cricket_predictor/
+    ingest/
+    features/
+    models/
+    simulator/
+    api/
+    evaluation/
+  frontend/
+    src/
+    tests/
+  tests/
+    test_ingest.py
+    test_features_no_leakage.py
+    test_simulator_rules.py
+    test_api.py
+  artifacts/             # gitignored; release artifacts published separately
+  reports/
+    model-card.md
+    ablations.md
+  docker-compose.yml
+  .github/workflows/ci.yml
+```
+
+Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The repository contains download/build scripts, schemas, tests, model code and reports.
+
+## 11. Build order and acceptance gates
+
+### Milestone 1 — Data foundation
+
+- Download Cricsheet IPL archive with checksum manifest
+- Flatten matches/deliveries/players/venues to Parquet
+- Reproduce audit: 1,243 matches and 295,732 deliveries
+- Gate: schema tests pass; score/wicket totals reconcile match by match
+
+### Milestone 2 — Point-in-time features
+
+- Match-state features
+- Career and recent-form features with shrinkage
+- Leakage tests using synthetic future matches
+- Gate: changing a future match cannot change any earlier feature row
+
+### Milestone 3 — Baselines and LightGBM
+
+- Reproduce M0/M1
+- Train M2 and M3
+- Gate: beat 1.656 phase-only log loss on validation, with calibration reported
+
+### Milestone 4 — Neural model
+
+- Embeddings + tabular MLP + previous-ball GRU
+- Compare against LightGBM on identical splits
+- Gate: ship only if it improves log loss/calibration; otherwise document the negative result
+
+### Milestone 5 — Simulator
+
+- Rules engine, bowling/batting policies, 10,000-run Monte Carlo
+- Historical replay evaluation
+- Gate: rule tests pass; 80% innings-total intervals cover roughly 80% of held-out innings
+
+### Milestone 6 — Weather/tracking ablations
+
+- Venue coordinates and Open-Meteo cache
+- Ari dataset coverage audit, then tracking-tendency features
+- Gate: each enrichment must improve held-out metrics to remain enabled
+
+### Milestone 7 — Web app
+
+- FastAPI service, React Matchup Lab, Simulator and Model Report
+- Docker deployment behind Caddy on the VPS
+- Gate: API p95 under 300 ms for next-ball prediction; 10,000 simulations under 5 seconds on the VPS; Playwright happy-path tests pass
+
+## 12. Decisions already made in this plan
+
+- IPL first, not all formats
+- Probabilities and distributions, not point predictions
+- Cricsheet-only core; weather/tracking as measured enrichments
+- LightGBM before neural network; neural network must earn its place
+- Form means context-adjusted recent residuals, separate from career skill
+- No live feed, accounts or betting features in v1
+- Train on the Mac; serve a small API/frontend from the VPS
+- New repository, because none of the existing repositories is a cricket project
+
+## 13. Decisions still needing owner approval
+
+1. Repository name and whether it starts public or private
+2. Whether v1 is a public portfolio app or local-only until the model report is strong
+3. Whether to include Ari/Cricinfo-derived fields at all in a public version, given licensing restrictions
