@@ -14,8 +14,10 @@ protocol and milestone gates.
 ## Status
 
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
-and LightGBM), 4 (neural model) and 5 (Monte Carlo simulator) are
-complete. The neural model is the production candidate, subject to the
+and LightGBM), 4 (neural model), 5 (Monte Carlo simulator) and 6
+(weather/tracking ablations) are complete. Neither enrichment passed
+its gate, so both stay off by default; see
+[reports/milestone-6-weather-tracking.md](reports/milestone-6-weather-tracking.md). The neural model is the production candidate, subject to the
 sealed 2026 final test; see
 [reports/milestone-4-neural.md](reports/milestone-4-neural.md) for the
 2025-validation results and
@@ -285,6 +287,50 @@ rain-shortened allocations are not modelled; pre-match form stays fixed
 during a simulated match; detailed events are sampled from the
 class-conditional historical distribution (conditional heads deferred).
 
+## Weather/tracking enrichments (Milestone 6)
+
+Both enrichments are **off by default**: each was appended separately
+to the Milestone 4 neural protocol and neither improved 2025 log loss
+(weather 1.5961, tracking 1.5958, vs Milestone 4's 1.5955; bootstrap
+CIs include zero). The code and audit remain for future seasons, when
+more validation data may distinguish small effects.
+
+```bash
+# Historical hourly weather, batched by venue/date window and cached
+# locally with a manifest (raw cache is gitignored). Primary source is
+# Open-Meteo ERA5; NASA POWER MERRA-2 is the documented fallback when
+# the Open-Meteo free-tier daily limit is exhausted.
+cricket-predictor fetch-weather --source open-meteo
+cricket-predictor build-weather-features \
+  --hourly data/raw/weather/hourly_open-meteo.parquet
+
+# Audit Ari Adaikalam's cricinfo_tracking.csv (place it under data/raw/;
+# never commit it) against canonical IPL deliveries
+cricket-predictor audit-tracking
+
+# Rerun the predeclared ablations (requires the neural extra)
+cricket-predictor train-enrichment-ablation \
+  --weather-hourly data/raw/weather/hourly_open-meteo.parquet
+```
+
+Venue coordinates/timezones for all 36 canonical venues are committed
+in `data/reference/venues.csv` (city-level centroids; reanalysis grids
+are coarse). Cricsheet has match dates but no start times, so weather
+features anchor at/before an assumed 19:30 local start and use no
+post-start actuals. Tracking features are prior-match-only shrunk
+tendencies plus previous-delivery indicators; current-ball
+line/length/shot are never inputs. The app is personal-use and
+non-commercial; Cricinfo-derived data is not redistributed here.
+
+Outputs:
+
+```text
+reports/milestone-6-weather-tracking.md  # committed report
+artifacts/milestone-6/metrics.json       # local only, gitignored
+artifacts/milestone-6/validation_predictions.parquet
+data/raw/weather/                        # local cache, gitignored
+```
+
 ## Tests and lint
 
 Tests use a synthetic Cricsheet fixture and do not require network access:
@@ -300,3 +346,11 @@ ruff format --check .
 Core ball-by-ball data comes from [Cricsheet](https://cricsheet.org/) under
 the Open Data Commons Attribution License. Raw downloads and processed Parquet
 files are built locally and are not redistributed in this repository.
+
+Weather data: [Open-Meteo](https://open-meteo.com/) historical archive
+(ERA5/ERA5-Land, CC BY 4.0) as primary source, with
+[NASA POWER](https://power.larc.nasa.gov/) hourly MERRA-2 reanalysis
+(courtesy of the NASA Langley Research Center POWER Project) as
+fallback. Tracking audit source: Ari Adaikalam, *The Ultimate
+Ball-by-Ball Cricket Dataset* (Kaggle), whose Cricinfo-derived fields
+are used locally only and are not redistributed here.

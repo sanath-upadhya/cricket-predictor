@@ -6,6 +6,16 @@ import argparse
 import json
 from pathlib import Path
 
+import polars as pl
+
+from cricket_predictor.enrichment.ablation import train_enrichment_ablation_from_parquet
+from cricket_predictor.enrichment.tracking import audit_tracking, load_tracking
+from cricket_predictor.enrichment.weather import (
+    build_match_weather,
+    fetch_weather,
+    load_venue_reference,
+    weather_coverage,
+)
 from cricket_predictor.features.build import build_features_from_parquet
 from cricket_predictor.ingest.cricsheet import (
     IPL_ARCHIVE_NAME,
@@ -104,6 +114,45 @@ def _parser() -> argparse.ArgumentParser:
     simulate_parser.add_argument("--seed", type=int, default=42)
     simulate_parser.add_argument("--data-dir", default="data/processed")
     simulate_parser.add_argument("--threads", type=int, default=2)
+
+    fetch_weather_parser = subparsers.add_parser(
+        "fetch-weather",
+        help="Fetch historical hourly weather for match venues (Milestone 6)",
+    )
+    fetch_weather_parser.add_argument(
+        "--source", choices=("open-meteo", "nasa-power"), default="open-meteo"
+    )
+    fetch_weather_parser.add_argument("--data-dir", default="data/processed")
+    fetch_weather_parser.add_argument("--cache-dir", default="data/raw/weather")
+    fetch_weather_parser.add_argument("--venue-reference", default="data/reference/venues.csv")
+
+    build_weather = subparsers.add_parser(
+        "build-weather-features",
+        help="Build per-match weather features from cached hourly weather",
+    )
+    build_weather.add_argument("--data-dir", default="data/processed")
+    build_weather.add_argument("--hourly", default="data/raw/weather/hourly_open-meteo.parquet")
+    build_weather.add_argument("--output", default="artifacts/milestone-6/match_weather.parquet")
+    build_weather.add_argument("--venue-reference", default="data/reference/venues.csv")
+
+    audit = subparsers.add_parser(
+        "audit-tracking",
+        help="Audit cricinfo_tracking.csv coverage against IPL deliveries",
+    )
+    audit.add_argument("--data-dir", default="data/processed")
+    audit.add_argument("--tracking", default="data/raw/ari/cricinfo_tracking.csv")
+
+    ablation = subparsers.add_parser(
+        "train-enrichment-ablation",
+        help="Run Milestone 6 weather/tracking neural ablations (2026 sealed)",
+    )
+    ablation.add_argument("--data-dir", default="data/processed")
+    ablation.add_argument("--weather-hourly", default="data/raw/weather/hourly_open-meteo.parquet")
+    ablation.add_argument("--weather-source-note", default="")
+    ablation.add_argument("--tracking", default="data/raw/ari/cricinfo_tracking.csv")
+    ablation.add_argument("--output-dir", default="artifacts/milestone-6")
+    ablation.add_argument("--report-path", default="reports/milestone-6-weather-tracking.md")
+    ablation.add_argument("--threads", type=int, default=2)
     return parser
 
 
@@ -189,6 +238,66 @@ def main(argv: list[str] | None = None) -> int:
             threads=args.threads,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.command == "fetch-weather":
+        matches = pl.read_parquet(Path(args.data_dir) / "matches.parquet")
+        venues = load_venue_reference(args.venue_reference)
+        summary = fetch_weather(matches, venues, cache_dir=args.cache_dir, source=args.source)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.command == "build-weather-features":
+        matches = pl.read_parquet(Path(args.data_dir) / "matches.parquet")
+        venues = load_venue_reference(args.venue_reference)
+        hourly = pl.read_parquet(args.hourly)
+        match_weather = build_match_weather(matches, hourly, venues)
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        match_weather.write_parquet(output)
+        summary = weather_coverage(match_weather)
+        summary["output"] = str(output)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.command == "audit-tracking":
+        features = (
+            pl.scan_parquet(Path(args.data_dir) / "features.parquet")
+            .filter((pl.col("season_start_year") <= 2025) & (~pl.col("is_super_over")))
+            .collect()
+        )
+        tracking = load_tracking(args.tracking, match_ids=features["match_id"].unique().to_list())
+        print(json.dumps(audit_tracking(features, tracking), indent=2, sort_keys=True, default=str))
+        return 0
+    if args.command == "train-enrichment-ablation":
+        summary = train_enrichment_ablation_from_parquet(
+            data_dir=args.data_dir,
+            weather_hourly_path=args.weather_hourly,
+            weather_source_note=args.weather_source_note,
+            tracking_path=args.tracking,
+            output_dir=args.output_dir,
+            report_path=args.report_path,
+            threads=args.threads,
+        )
+        headline = {
+            "reference_log_loss": summary["reference_metrics"]["log_loss"],
+            "variants": {
+                name: {
+                    "neural_log_loss": entry["neural"]["metrics"]["log_loss"],
+                    "gate_enabled": entry["gate"]["enabled"],
+                }
+                for name, entry in summary["variants"].items()
+            },
+            "combined": (
+                {
+                    "neural_log_loss": summary["combined"]["neural"]["metrics"]["log_loss"],
+                    "gate_enabled": summary["combined"]["gate"]["enabled"],
+                }
+                if summary["combined"]
+                else None
+            ),
+            "report_path": summary["report_path"],
+            "output_dir": summary["output_dir"],
+            "runtime_seconds": summary["runtime_seconds"],
+        }
+        print(json.dumps(headline, indent=2, sort_keys=True))
         return 0
     if args.command == "download-and-build-ipl":
         manifest = download_ipl_archive(args.raw_dir)
