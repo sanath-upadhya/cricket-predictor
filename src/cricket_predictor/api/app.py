@@ -33,6 +33,12 @@ from pydantic import BaseModel, Field, model_validator
 from cricket_predictor.api.bundle import BundleError
 from cricket_predictor.api.report_data import MODEL_VERSION
 from cricket_predictor.api.service import MAX_SIMS, MIN_SIMS, PredictorService
+from cricket_predictor.live import (
+    LiveFeedService,
+    live_enabled,
+    live_predictions,
+    make_live_service,
+)
 
 logger = logging.getLogger("cricket_predictor.api")
 
@@ -137,6 +143,7 @@ class SimulateRequest(BaseModel):
 def create_app(
     service: PredictorService | None = None,
     static_dir: str | Path | None = None,
+    live_service: LiveFeedService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -157,6 +164,7 @@ def create_app(
         allow_headers=["Content-Type"],
     )
     state: dict[str, Any] = {"service": service, "load_error": None}
+    live = live_service if live_service is not None else make_live_service()
 
     def get_service() -> PredictorService:
         if state["service"] is None:
@@ -220,6 +228,39 @@ def create_app(
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/live/matches")
+    async def live_matches() -> dict[str, Any]:
+        if not live_enabled():
+            return {"available": False, "error": "Live feed disabled.", "data": None}
+        return await asyncio.to_thread(live.list_matches)
+
+    @app.get("/api/live/matches/{match_id}")
+    async def live_match(match_id: str) -> dict[str, Any]:
+        if not live_enabled():
+            return {"available": False, "error": "Live feed disabled.", "data": None}
+        payload = await asyncio.to_thread(live.get_match, match_id)
+        match = payload.get("data")
+        if payload.get("available") and match and match.get("predictions_available"):
+            # Predictions reuse the predictor/simulator caches keyed by
+            # exact state, so visitors viewing the same state share the
+            # compute; next-ball uses its own predictor instance and
+            # never blocks behind the simulation lock.
+            try:
+                predictor = get_service()
+                payload["predictions"] = await asyncio.wait_for(
+                    asyncio.to_thread(live_predictions, predictor, match),
+                    timeout=SIM_TIMEOUT_SECONDS,
+                )
+            except (HTTPException, TimeoutError, ValueError) as exc:
+                detail = getattr(exc, "detail", None) or str(exc) or "prediction failed"
+                payload["predictions"] = {"available": False, "reason": str(detail)}
+        elif match:
+            payload["predictions"] = {
+                "available": False,
+                "reason": match.get("predictions_reason", ""),
+            }
+        return payload
 
     @app.get("/api/model-report")
     async def model_report() -> dict[str, Any]:

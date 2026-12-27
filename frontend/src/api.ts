@@ -157,3 +157,78 @@ export const simulate = (body: Record<string, unknown>) =>
 export const pct = (value: number, digits = 1) =>
   `${(value * 100).toFixed(digits)}%`;
 export const num = (value: number, digits = 1) => value.toFixed(digits);
+
+export interface LiveTeam {
+  name: string;
+  abbreviation: string;
+  score: string;
+}
+
+export interface LiveMatchSummary {
+  id: string;
+  competition: string;
+  description: string;
+  name: string;
+  venue: string;
+  start_time: string;
+  state: string;
+  status_text: string;
+  format: string;
+  is_ipl: boolean;
+  teams: LiveTeam[];
+  predictions_available: boolean;
+  predictions_reason: string;
+}
+
+export interface LivePlayer {
+  feed_id: string;
+  name: string;
+  team: string;
+  runs: number;
+  balls_faced: number;
+  bowling_legal_balls: number;
+  bowling_runs_conceded: number;
+  bowling_wickets: number;
+}
+
+export interface LiveMatchDetail extends LiveMatchSummary {
+  innings: {
+    number: number;
+    batting_team: string;
+    bowling_team: string;
+    score: number;
+    wickets: number;
+    overs: number | null;
+    legal_balls: number;
+    target_runs: number | null;
+  } | null;
+  striker: LivePlayer | null;
+  non_striker: LivePlayer | null;
+  current_bowler: LivePlayer | null;
+  partnership: { runs: number; balls: number };
+}
+
+export interface LiveFeedPayload<T> {
+  available: boolean;
+  feed_delayed?: boolean;
+  age_seconds?: number | null;
+  source?: string;
+  note?: string;
+  error?: string;
+  data: T | null;
+  predictions?: {
+    available: boolean;
+    reason?: string;
+    n_sims?: number;
+    next_ball?: NextBallResult;
+    simulation?: SimulateResult;
+    mapping?: Record<string, string | boolean>;
+  };
+}
+
+export const fetchLiveMatches = () =>
+  request<LiveFeedPayload<LiveMatchSummary[]>>("/api/live/matches");
+export const fetchLiveMatch = (id: string) =>
+  request<LiveFeedPayload<LiveMatchDetail>>(
+    `/api/live/matches/${encodeURIComponent(id)}`,
+  );
