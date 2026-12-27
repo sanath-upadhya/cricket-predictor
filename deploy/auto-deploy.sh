@@ -92,8 +92,20 @@ fi
 
 log "new release image $pulled_id (running: ${running_id:-none}); deploying"
 
+# Tag the running image for rollback. This can fail when the running
+# container's image is no longer in the local store (observed on the first
+# real run: the old locally-built image ID had been pruned, docker tag
+# errored "No such image", and the script silently continued with no
+# rollback tag). Deploying anyway is better than staying on the old
+# version forever, but say so loudly and remember that rollback is
+# unavailable for this deploy.
+rollback_available=0
 if [ -n "$running_id" ]; then
-  docker tag "$running_id" "$ROLLBACK_IMAGE"
+  if docker tag "$running_id" "$ROLLBACK_IMAGE" 2>/dev/null; then
+    rollback_available=1
+  else
+    log "WARNING: could not tag running image $running_id as $ROLLBACK_IMAGE (image no longer in local store?); rollback will NOT be available for this deploy"
+  fi
 fi
 
 if compose_up "$IMAGE" && check_health; then
@@ -105,13 +117,15 @@ fi
 log "ERROR: deploy of $pulled_id failed health check; recording it as failed"
 printf '%s\nfailed %s\n' "$pulled_id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_FILE"
 
-if [ -n "$running_id" ]; then
+if [ "$rollback_available" -eq 1 ]; then
   log "rolling back to previous image $running_id ($ROLLBACK_IMAGE)"
   if compose_up "$ROLLBACK_IMAGE" && check_health; then
     log "rollback OK: previous version restored and healthy"
   else
     log "ERROR: rollback also failed health check; manual intervention needed (see DEPLOYMENT.md)"
   fi
+elif [ -n "$running_id" ]; then
+  log "ERROR: no rollback image available (tagging the previous image failed earlier); manual intervention needed (see DEPLOYMENT.md)"
 else
   log "no previous container to roll back to; manual intervention needed"
 fi
