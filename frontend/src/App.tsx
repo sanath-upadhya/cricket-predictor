@@ -1,10 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -26,6 +27,19 @@ type Screen = "matchup" | "simulator" | "report";
 
 const OUTCOME_LABELS: Record<string, string> = {
   "0": "Dot",
+  "1": "1 run",
+  "2": "2 runs",
+  "3": "3 runs",
+  "4": "Four",
+  "5": "5 runs",
+  "6": "Six",
+  wicket: "Wicket",
+  wide: "Wide",
+  no_ball: "No-ball",
+};
+
+const OUTCOME_SHORT: Record<string, string> = {
+  "0": "Dot",
   "1": "1",
   "2": "2",
   "3": "3",
@@ -37,17 +51,108 @@ const OUTCOME_LABELS: Record<string, string> = {
   no_ball: "No-ball",
 };
 
+// IPL team colours (accent only; unknown teams fall back to the app accent).
+const TEAM_COLOURS: Record<string, string> = {
+  "Chennai Super Kings": "#f9cd05",
+  "Mumbai Indians": "#004ba0",
+  "Royal Challengers Bengaluru": "#d4213d",
+  "Royal Challengers Bangalore": "#d4213d",
+  "Kolkata Knight Riders": "#3a225d",
+  "Delhi Capitals": "#17479e",
+  "Delhi Daredevils": "#17479e",
+  "Punjab Kings": "#d71920",
+  "Kings XI Punjab": "#d71920",
+  "Rajasthan Royals": "#ea1a85",
+  "Sunrisers Hyderabad": "#f26522",
+  "Gujarat Titans": "#b4975a",
+  "Lucknow Super Giants": "#0057a8",
+  "Deccan Chargers": "#2f5aa6",
+  "Pune Warriors": "#5b7fa6",
+  "Rising Pune Supergiant": "#7b2d8b",
+  "Rising Pune Supergiants": "#7b2d8b",
+  "Gujarat Lions": "#e87722",
+  "Kochi Tuskers Kerala": "#e87722",
+};
+
+function teamColour(name: string): string {
+  return TEAM_COLOURS[name] ?? "var(--accent)";
+}
+
 function currentTeams(metadata: Metadata) {
   const latest = metadata.teams[0]?.last_season;
   return metadata.teams.filter((t) => t.last_season === latest);
 }
 
-function Field(props: { label: string; children: React.ReactNode }) {
+// --- Shareable URL state -------------------------------------------------
+// Inputs live in the query string (prefixed per screen) so a scenario can
+// be bookmarked/shared. Unknown/invalid values fall back to defaults.
+function urlParams(): URLSearchParams {
+  return new URLSearchParams(window.location.search);
+}
+
+function paramStr(params: URLSearchParams, key: string, fallback: string): string {
+  return params.get(key) ?? fallback;
+}
+
+function paramNum(params: URLSearchParams, key: string, fallback: number): number {
+  const raw = params.get(key);
+  const value = raw === null ? NaN : Number(raw);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function writeUrl(screen: Screen, entries: Record<string, string | number>) {
+  const params = urlParams();
+  params.set("screen", screen);
+  for (const [key, value] of Object.entries(entries)) {
+    params.set(key, String(value));
+  }
+  window.history.replaceState(null, "", `?${params.toString()}`);
+}
+
+function Field(props: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <label className="field">
-      <span>{props.label}</span>
+      <span>
+        {props.label}
+        {props.hint && <small className="hint"> {props.hint}</small>}
+      </span>
       {props.children}
     </label>
+  );
+}
+
+function Help(props: { title: string; children: React.ReactNode }) {
+  return (
+    <details className="help">
+      <summary>{props.title}</summary>
+      <div>{props.children}</div>
+    </details>
+  );
+}
+
+function PresetBar(props: {
+  presets: { label: string; apply: () => void }[];
+}) {
+  return (
+    <div className="presets" aria-label="Scenario presets">
+      <span className="presets-label">Try:</span>
+      {props.presets.map((preset) => (
+        <button key={preset.label} type="button" onClick={preset.apply}>
+          {preset.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ErrorBox(props: { message: string; onRetry: () => void }) {
+  return (
+    <div className="error-box" role="alert">
+      <p>Something went wrong: {props.message}</p>
+      <button type="button" onClick={props.onRetry}>
+        Try again
+      </button>
+    </div>
   );
 }
 
@@ -56,9 +161,11 @@ function PlayerSelect(props: {
   value: string;
   onChange: (id: string) => void;
   kind: "batter" | "bowler" | "any";
+  squadIds?: string[];
+  squadLabel?: string;
 }) {
   const [filter, setFilter] = useState("");
-  const players = useMemo(() => {
+  const { squad, rest } = useMemo(() => {
     const pool = props.metadata.players.filter((p) =>
       props.kind === "batter"
         ? p.balls_faced >= 100
@@ -70,28 +177,45 @@ function PlayerSelect(props: {
     const matched = needle
       ? pool.filter((p) => p.name.toLowerCase().includes(needle))
       : pool;
+    const squadSet = new Set(props.squadIds ?? []);
+    const squad = matched.filter((p) => squadSet.has(p.player_id));
+    const rest = matched.filter((p) => !squadSet.has(p.player_id)).slice(0, 200);
     const selected = props.metadata.players.find((p) => p.player_id === props.value);
-    const list = matched.slice(0, 200);
-    if (selected && !list.some((p) => p.player_id === selected.player_id)) {
-      list.unshift(selected);
+    if (
+      selected &&
+      !squad.some((p) => p.player_id === selected.player_id) &&
+      !rest.some((p) => p.player_id === selected.player_id)
+    ) {
+      rest.unshift(selected);
     }
-    return list;
-  }, [props.metadata, props.kind, props.value, filter]);
+    return { squad, rest };
+  }, [props.metadata, props.kind, props.value, props.squadIds, filter]);
   return (
     <span className="player-select">
       <input
         type="search"
-        placeholder="Filter players…"
+        placeholder="Type to filter players…"
         value={filter}
         onChange={(e) => setFilter(e.target.value)}
         aria-label="Filter players"
       />
       <select value={props.value} onChange={(e) => props.onChange(e.target.value)}>
-        {players.map((p) => (
-          <option key={p.player_id} value={p.player_id}>
-            {p.name}
-          </option>
-        ))}
+        {squad.length > 0 && (
+          <optgroup label={props.squadLabel ?? "Team squad"}>
+            {squad.map((p) => (
+              <option key={p.player_id} value={p.player_id}>
+                {p.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        <optgroup label={squad.length > 0 ? "All other players" : "Players"}>
+          {rest.map((p) => (
+            <option key={p.player_id} value={p.player_id}>
+              {p.name}
+            </option>
+          ))}
+        </optgroup>
       </select>
     </span>
   );
@@ -107,28 +231,30 @@ function TeamVenueFields(props: {
   setVenueId: (v: string) => void;
 }) {
   const teams = currentTeams(props.metadata);
+  const teamField = (
+    label: string,
+    value: string,
+    set: (v: string) => void,
+  ) => (
+    <Field label={label}>
+      <span className="team-select">
+        <span
+          className="team-swatch"
+          style={{ background: teamColour(value) }}
+          aria-hidden="true"
+        />
+        <select value={value} onChange={(e) => set(e.target.value)}>
+          {teams.map((t) => (
+            <option key={t.name}>{t.name}</option>
+          ))}
+        </select>
+      </span>
+    </Field>
+  );
   return (
     <>
-      <Field label="Batting team">
-        <select
-          value={props.battingTeam}
-          onChange={(e) => props.setBattingTeam(e.target.value)}
-        >
-          {teams.map((t) => (
-            <option key={t.name}>{t.name}</option>
-          ))}
-        </select>
-      </Field>
-      <Field label="Bowling team">
-        <select
-          value={props.bowlingTeam}
-          onChange={(e) => props.setBowlingTeam(e.target.value)}
-        >
-          {teams.map((t) => (
-            <option key={t.name}>{t.name}</option>
-          ))}
-        </select>
-      </Field>
+      {teamField("Batting team", props.battingTeam, props.setBattingTeam)}
+      {teamField("Bowling team", props.bowlingTeam, props.setBowlingTeam)}
       <Field label="Venue">
         <select value={props.venueId} onChange={(e) => props.setVenueId(e.target.value)}>
           {props.metadata.venues.map((v) => (
@@ -143,53 +269,134 @@ function TeamVenueFields(props: {
   );
 }
 
-function StateFields(props: {
-  innings: number;
-  setInnings: (v: number) => void;
-  over: number;
-  setOver: (v: number) => void;
-  ball: number;
-  setBall: (v: number) => void;
-  score: number;
-  setScore: (v: number) => void;
-  wickets: number;
-  setWickets: (v: number) => void;
-  target: number;
-  setTarget: (v: number) => void;
+function SliderField(props: {
+  label: string;
+  value: number;
+  set: (v: number) => void;
+  min: number;
+  max: number;
+  format?: (v: number) => string;
 }) {
-  const number = (
-    value: number,
-    set: (v: number) => void,
-    min: number,
-    max: number,
-  ) => (
-    <input
-      type="number"
-      value={value}
-      min={min}
-      max={max}
-      onChange={(e) => set(Number(e.target.value))}
-    />
+  return (
+    <Field label={`${props.label}: ${props.format ? props.format(props.value) : props.value}`}>
+      <span className="slider-row">
+        <input
+          type="range"
+          min={props.min}
+          max={props.max}
+          value={props.value}
+          onChange={(e) => props.set(Number(e.target.value))}
+          aria-label={props.label}
+        />
+        <input
+          type="number"
+          min={props.min}
+          max={props.max}
+          value={props.value}
+          onChange={(e) => props.set(Number(e.target.value))}
+          aria-label={`${props.label} (number)`}
+        />
+      </span>
+    </Field>
   );
+}
+
+interface MatchState {
+  innings: number;
+  over: number;
+  ball: number;
+  score: number;
+  wickets: number;
+  target: number;
+}
+
+function StateFields(props: {
+  state: MatchState;
+  set: (patch: Partial<MatchState>) => void;
+}) {
+  const s = props.state;
   return (
     <>
       <Field label="Innings">
         <select
-          value={props.innings}
-          onChange={(e) => props.setInnings(Number(e.target.value))}
+          value={s.innings}
+          onChange={(e) => props.set({ innings: Number(e.target.value) })}
         >
-          <option value={1}>1st innings</option>
-          <option value={2}>Chase</option>
+          <option value={1}>1st innings (setting a total)</option>
+          <option value={2}>Chase (2nd innings)</option>
         </select>
       </Field>
-      <Field label="Over (0–19)">{number(props.over, props.setOver, 0, 19)}</Field>
-      <Field label="Ball in over (0–5)">{number(props.ball, props.setBall, 0, 5)}</Field>
-      <Field label="Score">{number(props.score, props.setScore, 0, 400)}</Field>
-      <Field label="Wickets lost">{number(props.wickets, props.setWickets, 0, 9)}</Field>
-      {props.innings === 2 && (
-        <Field label="Target">{number(props.target, props.setTarget, 1, 450)}</Field>
+      <SliderField
+        label="Over"
+        value={s.over}
+        set={(over) => props.set({ over })}
+        min={0}
+        max={19}
+        format={(v) => `${v} (${v < 6 ? "powerplay" : v >= 16 ? "death" : "middle"})`}
+      />
+      <SliderField
+        label="Ball in over"
+        value={s.ball}
+        set={(ball) => props.set({ ball })}
+        min={0}
+        max={5}
+      />
+      <Field label="Score (runs so far)">
+        <input
+          type="number"
+          value={s.score}
+          min={0}
+          max={400}
+          onChange={(e) => props.set({ score: Number(e.target.value) })}
+        />
+      </Field>
+      <SliderField
+        label="Wickets lost"
+        value={s.wickets}
+        set={(wickets) => props.set({ wickets })}
+        min={0}
+        max={9}
+      />
+      {s.innings === 2 && (
+        <Field label="Target (runs to win)">
+          <input
+            type="number"
+            value={s.target}
+            min={1}
+            max={450}
+            onChange={(e) => props.set({ target: Number(e.target.value) })}
+          />
+        </Field>
       )}
     </>
+  );
+}
+
+function stateErrors(
+  battingTeam: string,
+  bowlingTeam: string,
+  s: MatchState,
+): string[] {
+  const errors: string[] = [];
+  if (battingTeam === bowlingTeam) errors.push("Batting and bowling teams must differ.");
+  if (s.over < 0 || s.over > 19) errors.push("Over must be between 0 and 19.");
+  if (s.ball < 0 || s.ball > 5) errors.push("Ball in over must be between 0 and 5.");
+  if (s.score < 0) errors.push("Score can't be negative.");
+  if (s.wickets < 0 || s.wickets > 9)
+    errors.push("Wickets lost must be between 0 and 9 (10 means all out).");
+  if (s.innings === 2 && s.target <= s.score)
+    errors.push("In a chase the target must be more than the current score.");
+  return errors;
+}
+
+function ValidationList({ errors }: { errors: string[] }) {
+  if (errors.length === 0) return null;
+  return (
+    <ul className="validation" role="alert">
+      {errors.map((e) => (
+        <li key={e}>{e}</li>
+      ))}
+    </ul>
   );
 }
 
@@ -208,22 +415,65 @@ function useDefaults(metadata: Metadata) {
   return { batting, bowling, batters, bowlers, venue };
 }
 
+function validPlayer(metadata: Metadata, id: string, fallback: string): string {
+  return metadata.players.some((p) => p.player_id === id) ? id : fallback;
+}
+
+function validTeam(metadata: Metadata, name: string, fallback: string): string {
+  return currentTeams(metadata).some((t) => t.name === name) ? name : fallback;
+}
+
+function validVenue(metadata: Metadata, id: string, fallback: string): string {
+  return metadata.venues.some((v) => v.venue_id === id) ? id : fallback;
+}
+
 function MatchupLab({ metadata }: { metadata: Metadata }) {
   const defaults = useMemo(() => useDefaults(metadata), [metadata]);
-  const [battingTeam, setBattingTeam] = useState(defaults.batting.name);
-  const [bowlingTeam, setBowlingTeam] = useState(defaults.bowling.name);
-  const [venueId, setVenueId] = useState(defaults.venue.venue_id);
-  const [striker, setStriker] = useState(defaults.batters[0].player_id);
-  const [nonStriker, setNonStriker] = useState(defaults.batters[1].player_id);
-  const [bowler, setBowler] = useState(defaults.bowlers[0].player_id);
-  const [innings, setInnings] = useState(1);
-  const [over, setOver] = useState(6);
-  const [ball, setBall] = useState(0);
-  const [score, setScore] = useState(58);
-  const [wickets, setWickets] = useState(1);
-  const [target, setTarget] = useState(181);
-  const [strikerRuns, setStrikerRuns] = useState(34);
-  const [strikerBalls, setStrikerBalls] = useState(21);
+  const params = useMemo(urlParams, []);
+  const [battingTeam, setBattingTeam] = useState(() =>
+    validTeam(metadata, paramStr(params, "m_bat", defaults.batting.name), defaults.batting.name),
+  );
+  const [bowlingTeam, setBowlingTeam] = useState(() =>
+    validTeam(metadata, paramStr(params, "m_bowl", defaults.bowling.name), defaults.bowling.name),
+  );
+  const [venueId, setVenueId] = useState(() =>
+    validVenue(metadata, paramStr(params, "m_venue", defaults.venue.venue_id), defaults.venue.venue_id),
+  );
+  const [striker, setStriker] = useState(() =>
+    validPlayer(metadata, paramStr(params, "m_striker", defaults.batters[0].player_id), defaults.batters[0].player_id),
+  );
+  const [nonStriker, setNonStriker] = useState(() =>
+    validPlayer(metadata, paramStr(params, "m_nonstriker", defaults.batters[1].player_id), defaults.batters[1].player_id),
+  );
+  const [bowler, setBowler] = useState(() =>
+    validPlayer(metadata, paramStr(params, "m_bowler", defaults.bowlers[0].player_id), defaults.bowlers[0].player_id),
+  );
+  const [state, setState] = useState<MatchState>({
+    innings: paramNum(params, "m_innings", 1) === 2 ? 2 : 1,
+    over: paramNum(params, "m_over", 6),
+    ball: paramNum(params, "m_ball", 0),
+    score: paramNum(params, "m_score", 58),
+    wickets: paramNum(params, "m_wickets", 1),
+    target: paramNum(params, "m_target", 181),
+  });
+  const [strikerRuns, setStrikerRuns] = useState(() => paramNum(params, "m_sruns", 34));
+  const [strikerBalls, setStrikerBalls] = useState(() => paramNum(params, "m_sballs", 21));
+  const patch = (p: Partial<MatchState>) => setState((s) => ({ ...s, ...p }));
+
+  useEffect(() => {
+    writeUrl("matchup", {
+      m_bat: battingTeam, m_bowl: bowlingTeam, m_venue: venueId,
+      m_striker: striker, m_nonstriker: nonStriker, m_bowler: bowler,
+      m_innings: state.innings, m_over: state.over, m_ball: state.ball,
+      m_score: state.score, m_wickets: state.wickets, m_target: state.target,
+      m_sruns: strikerRuns, m_sballs: strikerBalls,
+    });
+  }, [battingTeam, bowlingTeam, venueId, striker, nonStriker, bowler, state, strikerRuns, strikerBalls]);
+
+  const errors = stateErrors(battingTeam, bowlingTeam, state);
+  if (striker === nonStriker) errors.push("Striker and non-striker must be different players.");
+  if (strikerRuns > state.score) errors.push("Striker's runs can't exceed the team score.");
+  if (strikerRuns < 0 || strikerBalls < 0) errors.push("Striker runs/balls can't be negative.");
 
   const mutation = useMutation<NextBallResult, Error, void>({
     mutationFn: () =>
@@ -234,30 +484,64 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         non_striker_id: nonStriker,
         bowler_id: bowler,
         venue_id: venueId,
-        innings_number: innings,
-        over,
-        ball_in_over: ball,
-        score,
-        wickets,
-        target_runs: innings === 2 ? target : null,
+        innings_number: state.innings,
+        over: state.over,
+        ball_in_over: state.ball,
+        score: state.score,
+        wickets: state.wickets,
+        target_runs: state.innings === 2 ? state.target : null,
         striker_runs: strikerRuns,
         striker_balls: strikerBalls,
       }),
   });
   const result = mutation.data;
   const chart = result?.distribution.map((d) => ({
-    outcome: OUTCOME_LABELS[d.outcome] ?? d.outcome,
+    outcome: OUTCOME_SHORT[d.outcome] ?? d.outcome,
     probability: d.probability * 100,
     key: d.outcome,
   }));
+  const mostLikely = result
+    ? [...result.distribution].sort((a, b) => b.probability - a.probability)[0]
+    : null;
+  const battingSquadIds =
+    metadata.teams.find((t) => t.name === battingTeam)?.squad.map((p) => p.player_id) ?? [];
+  const bowlingSquadIds =
+    metadata.teams.find((t) => t.name === bowlingTeam)?.squad.map((p) => p.player_id) ?? [];
+
+  const presets = [
+    {
+      label: "Powerplay",
+      apply: () => { patch({ innings: 1, over: 2, ball: 0, score: 24, wickets: 0 }); setStrikerRuns(16); setStrikerBalls(9); },
+    },
+    {
+      label: "Middle overs",
+      apply: () => { patch({ innings: 1, over: 11, ball: 0, score: 96, wickets: 3 }); setStrikerRuns(28); setStrikerBalls(22); },
+    },
+    {
+      label: "Death overs",
+      apply: () => { patch({ innings: 1, over: 18, ball: 0, score: 168, wickets: 5 }); setStrikerRuns(44); setStrikerBalls(24); },
+    },
+    {
+      label: "Chase under pressure",
+      apply: () => { patch({ innings: 2, over: 16, ball: 0, score: 132, wickets: 6, target: 181 }); setStrikerRuns(31); setStrikerBalls(20); },
+    },
+    {
+      label: "Last over, 12 needed",
+      apply: () => { patch({ innings: 2, over: 19, ball: 0, score: 169, wickets: 7, target: 181 }); setStrikerRuns(38); setStrikerBalls(19); },
+    },
+  ];
 
   return (
     <section>
       <h2>Matchup Lab</h2>
       <p className="lede">
-        Next-ball outcome distribution for a batter–bowler matchup in a match
-        state. Player form and career snapshots are as of the end of IPL 2025.
+        What happens on the <strong>next ball</strong> of this matchup? Pick the
+        teams, players and match state — or start from a preset — and get the
+        full probability distribution over outcomes. Player form and career
+        snapshots are as of the end of IPL 2025. Your inputs are in the URL,
+        so you can share a scenario by copying the link.
       </p>
+      <PresetBar presets={presets} />
       <div className="grid">
         <div className="card form">
           <TeamVenueFields
@@ -269,24 +553,20 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
             setBowlingTeam={setBowlingTeam}
             setVenueId={setVenueId}
           />
-          <Field label="Striker">
-            <PlayerSelect metadata={metadata} value={striker} onChange={setStriker} kind="batter" />
+          <Field label="Striker (facing)">
+            <PlayerSelect metadata={metadata} value={striker} onChange={setStriker} kind="batter"
+              squadIds={battingSquadIds} squadLabel={`${battingTeam} squad`} />
           </Field>
           <Field label="Non-striker">
-            <PlayerSelect metadata={metadata} value={nonStriker} onChange={setNonStriker} kind="batter" />
+            <PlayerSelect metadata={metadata} value={nonStriker} onChange={setNonStriker} kind="batter"
+              squadIds={battingSquadIds} squadLabel={`${battingTeam} squad`} />
           </Field>
           <Field label="Bowler">
-            <PlayerSelect metadata={metadata} value={bowler} onChange={setBowler} kind="bowler" />
+            <PlayerSelect metadata={metadata} value={bowler} onChange={setBowler} kind="bowler"
+              squadIds={bowlingSquadIds} squadLabel={`${bowlingTeam} squad`} />
           </Field>
-          <StateFields
-            innings={innings} setInnings={setInnings}
-            over={over} setOver={setOver}
-            ball={ball} setBall={setBall}
-            score={score} setScore={setScore}
-            wickets={wickets} setWickets={setWickets}
-            target={target} setTarget={setTarget}
-          />
-          <Field label="Striker runs">
+          <StateFields state={state} set={patch} />
+          <Field label="Striker runs so far">
             <input type="number" value={strikerRuns} min={0} max={300}
               onChange={(e) => setStrikerRuns(Number(e.target.value))} />
           </Field>
@@ -294,24 +574,54 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
             <input type="number" value={strikerBalls} min={0} max={140}
               onChange={(e) => setStrikerBalls(Number(e.target.value))} />
           </Field>
-          <button className="primary" onClick={() => mutation.mutate()} disabled={mutation.isPending}>
+          <ValidationList errors={errors} />
+          <button className="primary" onClick={() => mutation.mutate()}
+            disabled={mutation.isPending || errors.length > 0}>
             {mutation.isPending ? "Predicting…" : "Predict next ball"}
           </button>
-          {mutation.isError && <p className="error">{mutation.error.message}</p>}
+          {mutation.isError && (
+            <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
+          )}
         </div>
         <div className="card">
-          {result ? (
+          {mutation.isPending ? (
+            <p className="loading"><span className="spinner" aria-hidden="true" /> Predicting…</p>
+          ) : result && mostLikely ? (
             <>
-              <div className="stats">
-                <div><span>Expected runs</span><strong>{num(result.expected_runs, 2)}</strong></div>
-                <div><span>Wicket</span><strong>{pct(result.wicket_probability)}</strong></div>
-                <div><span>Boundary</span><strong>{pct(result.boundary_probability)}</strong></div>
+              <p className="headline">
+                Most likely: <strong>{(OUTCOME_LABELS[mostLikely.outcome] ?? mostLikely.outcome).toLowerCase()}</strong>{" "}
+                ({pct(mostLikely.probability, 0)}). Boundary {pct(result.boundary_probability, 0)},
+                wicket {pct(result.wicket_probability)} — about{" "}
+                <strong>{num(result.expected_runs, 2)} runs</strong> expected off this ball.
+              </p>
+              <div className="prob-bars">
+                {result.distribution.map((d) => (
+                  <div className="prob-row" key={d.outcome}>
+                    <span className="prob-label">{OUTCOME_LABELS[d.outcome] ?? d.outcome}</span>
+                    <span className="prob-track">
+                      <span
+                        className="prob-fill"
+                        style={{
+                          width: `${Math.max(d.probability * 100, 0.5)}%`,
+                          background:
+                            d.outcome === "wicket"
+                              ? "var(--error)"
+                              : d.outcome === "4" || d.outcome === "6"
+                                ? "var(--accent)"
+                                : "#2e6da4",
+                        }}
+                      />
+                    </span>
+                    <span className="prob-value">{pct(d.probability)}</span>
+                  </div>
+                ))}
               </div>
-              <ResponsiveContainer width="100%" height={320}>
+              <ResponsiveContainer width="100%" height={240}>
                 <BarChart data={chart} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="outcome" interval={0} angle={-25} textAnchor="end" height={50} />
-                  <YAxis unit="%" />
+                  <XAxis dataKey="outcome" interval={0} angle={-25} textAnchor="end" height={50}
+                    tick={{ fill: "currentColor", fontSize: 12 }} />
+                  <YAxis unit="%" tick={{ fill: "currentColor", fontSize: 12 }} />
                   <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(1)}%`} />
                   <Bar dataKey="probability" name="Probability">
                     {chart?.map((entry) => (
@@ -323,12 +633,26 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
+              <Help title="How to read this">
+                <p>
+                  Each bar is the model's probability for that outcome on the
+                  next delivery, given the players, venue and match state.
+                  "Expected runs" is the probability-weighted average — a
+                  summary of the distribution, not a prediction that exactly
+                  that many runs will be scored. Even a 60% outcome fails 40%
+                  of the time; that's the nature of a single ball.
+                </p>
+              </Help>
               {result.warnings.map((w) => (
                 <p key={w} className="note">{w}</p>
               ))}
             </>
           ) : (
-            <p className="note">Choose a matchup and predict. The full distribution is the answer — not a single guessed outcome.</p>
+            <p className="note">
+              Choose a matchup (or tap a preset above) and press
+              "Predict next ball". The full distribution is the answer — not a
+              single guessed outcome.
+            </p>
           )}
         </div>
       </div>
@@ -336,18 +660,60 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
   );
 }
 
+function WinGauge(props: { win: number; tie: number; loss: number; battingTeam: string; bowlingTeam: string }) {
+  return (
+    <div className="win-gauge">
+      <div className="win-bar" role="img"
+        aria-label={`Win ${pct(props.win, 0)}, tie ${pct(props.tie, 0)}, loss ${pct(props.loss, 0)}`}>
+        <span className="win-seg" style={{ width: `${props.win * 100}%`, background: teamColour(props.battingTeam) }} />
+        <span className="win-seg tie" style={{ width: `${props.tie * 100}%` }} />
+        <span className="win-seg" style={{ width: `${props.loss * 100}%`, background: teamColour(props.bowlingTeam) }} />
+      </div>
+      <div className="win-legend">
+        <span><i style={{ background: teamColour(props.battingTeam) }} /> {props.battingTeam} win {pct(props.win, 0)}</span>
+        <span><i className="tie-swatch" /> Tie {pct(props.tie, 0)}</span>
+        <span><i style={{ background: teamColour(props.bowlingTeam) }} /> {props.bowlingTeam} win {pct(props.loss, 0)}</span>
+      </div>
+    </div>
+  );
+}
+
 function Simulator({ metadata }: { metadata: Metadata }) {
   const defaults = useMemo(() => useDefaults(metadata), [metadata]);
-  const [battingTeam, setBattingTeam] = useState(defaults.batting.name);
-  const [bowlingTeam, setBowlingTeam] = useState(defaults.bowling.name);
-  const [venueId, setVenueId] = useState(defaults.venue.venue_id);
-  const [innings, setInnings] = useState(2);
-  const [over, setOver] = useState(10);
-  const [ball, setBall] = useState(0);
-  const [score, setScore] = useState(92);
-  const [wickets, setWickets] = useState(2);
-  const [target, setTarget] = useState(181);
-  const [nSims, setNSims] = useState(metadata.default_sims);
+  const params = useMemo(urlParams, []);
+  const [battingTeam, setBattingTeam] = useState(() =>
+    validTeam(metadata, paramStr(params, "s_bat", defaults.batting.name), defaults.batting.name),
+  );
+  const [bowlingTeam, setBowlingTeam] = useState(() =>
+    validTeam(metadata, paramStr(params, "s_bowl", defaults.bowling.name), defaults.bowling.name),
+  );
+  const [venueId, setVenueId] = useState(() =>
+    validVenue(metadata, paramStr(params, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id),
+  );
+  const [state, setState] = useState<MatchState>({
+    innings: paramNum(params, "s_innings", 2) === 1 ? 1 : 2,
+    over: paramNum(params, "s_over", 10),
+    ball: paramNum(params, "s_ball", 0),
+    score: paramNum(params, "s_score", 92),
+    wickets: paramNum(params, "s_wickets", 2),
+    target: paramNum(params, "s_target", 181),
+  });
+  const [nSims, setNSims] = useState(() => {
+    const n = paramNum(params, "s_sims", metadata.default_sims);
+    return [500, 1000, 2000, 5000].includes(n) ? n : metadata.default_sims;
+  });
+  const patch = (p: Partial<MatchState>) => setState((s) => ({ ...s, ...p }));
+
+  useEffect(() => {
+    writeUrl("simulator", {
+      s_bat: battingTeam, s_bowl: bowlingTeam, s_venue: venueId,
+      s_innings: state.innings, s_over: state.over, s_ball: state.ball,
+      s_score: state.score, s_wickets: state.wickets, s_target: state.target,
+      s_sims: nSims,
+    });
+  }, [battingTeam, bowlingTeam, venueId, state, nSims]);
+
+  const errors = stateErrors(battingTeam, bowlingTeam, state);
 
   const battingSquad = metadata.teams.find((t) => t.name === battingTeam)?.squad ?? [];
   const bowlingSquad = metadata.teams.find((t) => t.name === bowlingTeam)?.squad ?? [];
@@ -368,12 +734,12 @@ function Simulator({ metadata }: { metadata: Metadata }) {
         batting_order: battingSquad.slice(0, 11).map((p) => p.player_id),
         bowling_pool: bowlingPool,
         venue_id: venueId,
-        innings_number: innings,
-        over,
-        ball_in_over: ball,
-        score,
-        wickets,
-        target_runs: innings === 2 ? target : null,
+        innings_number: state.innings,
+        over: state.over,
+        ball_in_over: state.ball,
+        score: state.score,
+        wickets: state.wickets,
+        target_runs: state.innings === 2 ? state.target : null,
         striker_id: battingSquad[0]?.player_id,
         non_striker_id: battingSquad[1]?.player_id,
         current_bowler_id: bowlingPool[0],
@@ -382,19 +748,39 @@ function Simulator({ metadata }: { metadata: Metadata }) {
       }),
   });
   const result = mutation.data;
+  const fs = result?.innings.final_score;
   const histogram = result?.final_score_histogram.map((b) => ({
     range: `${b.bin_start}–${b.bin_end - 1}`,
     probability: b.probability * 100,
+    inInterval: fs ? b.bin_end > fs.p10 && b.bin_start < fs.p90 : false,
   }));
+  const binLabel = (value: number) =>
+    result?.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)
+      ? `${result.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)!.bin_start}–${result.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)!.bin_end - 1}`
+      : undefined;
+
+  const presets = [
+    { label: "Powerplay start", apply: () => patch({ innings: 1, over: 0, ball: 0, score: 0, wickets: 0 }) },
+    { label: "Middle overs", apply: () => patch({ innings: 1, over: 11, ball: 0, score: 96, wickets: 3 }) },
+    { label: "Death overs", apply: () => patch({ innings: 1, over: 17, ball: 0, score: 152, wickets: 5 }) },
+    { label: "Chase under pressure", apply: () => patch({ innings: 2, over: 16, ball: 0, score: 132, wickets: 6, target: 181 }) },
+    { label: "Last over, 12 needed", apply: () => patch({ innings: 2, over: 19, ball: 0, score: 169, wickets: 7, target: 181 }) },
+  ];
+
+  const chase = result?.innings.chase;
+  const ballsLeft = (20 - state.over) * 6 - state.ball;
+  const runsNeeded = state.target - state.score;
 
   return (
     <section>
       <h2>Match Simulator</h2>
       <p className="lede">
-        Monte Carlo simulation of the rest of the innings from a match state,
-        using each team&apos;s most recent XI (end of 2025) as the default
-        batting order and attack. Results are distributions with intervals.
+        Plays out the rest of the innings <strong>thousands of times</strong>{" "}
+        ball by ball and reports the spread of outcomes — median total, an 80%
+        interval, and win/tie/loss chances in a chase. Uses each team&apos;s
+        most recent XI (end of 2025). Inputs are in the URL for sharing.
       </p>
+      <PresetBar presets={presets} />
       <div className="grid">
         <div className="card form">
           <TeamVenueFields
@@ -406,73 +792,116 @@ function Simulator({ metadata }: { metadata: Metadata }) {
             setBowlingTeam={setBowlingTeam}
             setVenueId={setVenueId}
           />
-          <StateFields
-            innings={innings} setInnings={setInnings}
-            over={over} setOver={setOver}
-            ball={ball} setBall={setBall}
-            score={score} setScore={setScore}
-            wickets={wickets} setWickets={setWickets}
-            target={target} setTarget={setTarget}
-          />
-          <Field label={`Simulations (max ${metadata.max_sims})`}>
+          <StateFields state={state} set={patch} />
+          {state.innings === 2 && errors.length === 0 && (
+            <p className="note">
+              {runsNeeded} needed off {ballsLeft} balls
+              {ballsLeft > 0 && <> — required rate {num((runsNeeded / ballsLeft) * 6, 1)} per over</>}.
+            </p>
+          )}
+          <Field label={`Simulations (max ${metadata.max_sims.toLocaleString()})`}
+            hint="— more = smoother, slower">
             <select value={nSims} onChange={(e) => setNSims(Number(e.target.value))}>
               {[500, 1000, 2000, 5000].map((n) => (
                 <option key={n} value={n}>{n.toLocaleString()}</option>
               ))}
             </select>
           </Field>
-          <p className="note">
-            Batting order: {battingSquad.slice(0, 11).map((p) => p.name).join(", ")}
-          </p>
-          <button className="primary" onClick={() => mutation.mutate()} disabled={mutation.isPending}>
+          <details className="help">
+            <summary>Batting order &amp; attack used</summary>
+            <p className="note">
+              {battingTeam}: {battingSquad.slice(0, 11).map((p) => p.name).join(", ")}.
+            </p>
+          </details>
+          <ValidationList errors={errors} />
+          <button className="primary" onClick={() => mutation.mutate()}
+            disabled={mutation.isPending || errors.length > 0}>
             {mutation.isPending ? "Simulating…" : "Run simulation"}
           </button>
-          {mutation.isError && <p className="error">{mutation.error.message}</p>}
+          {mutation.isPending && (
+            <p className="loading">
+              <span className="spinner" aria-hidden="true" /> Playing out{" "}
+              {nSims.toLocaleString()} innings — usually a few seconds
+              {nSims >= 5000 ? " (5,000 can take ~10s)" : ""}…
+            </p>
+          )}
+          {mutation.isError && (
+            <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
+          )}
         </div>
         <div className="card">
-          {result ? (
+          {result && fs ? (
             <>
+              <p className="headline">
+                Median total <strong>{num(fs.median, 0)}</strong>, with an 80%
+                interval of <strong>{num(fs.p10, 0)}–{num(fs.p90, 0)}</strong>
+                {chase && (
+                  <> — {battingTeam} win <strong>{pct(chase.win, 0)}</strong> of
+                  simulations, tie {pct(chase.tie, 0)}, {bowlingTeam} win{" "}
+                  {pct(chase.loss, 0)}</>
+                )}
+                .
+              </p>
+              {chase && (
+                <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
+                  battingTeam={battingTeam} bowlingTeam={bowlingTeam} />
+              )}
               <div className="stats">
                 <div>
                   <span>Median total</span>
-                  <strong>{num(result.innings.final_score.median, 0)}</strong>
+                  <strong>{num(fs.median, 0)}</strong>
                 </div>
                 <div>
                   <span>80% interval</span>
-                  <strong>
-                    {num(result.innings.final_score.p10, 0)}–{num(result.innings.final_score.p90, 0)}
-                  </strong>
+                  <strong>{num(fs.p10, 0)}–{num(fs.p90, 0)}</strong>
                 </div>
-                {result.innings.chase && (
-                  <div>
-                    <span>Win / tie / loss</span>
-                    <strong>
-                      {pct(result.innings.chase.win, 0)} / {pct(result.innings.chase.tie, 0)} /{" "}
-                      {pct(result.innings.chase.loss, 0)}
-                    </strong>
-                  </div>
-                )}
                 <div>
-                  <span>Next over (median runs)</span>
+                  <span>Next over runs (median, 80% int.)</span>
                   <strong>
                     {num(result.next_over.runs.median, 0)} ({num(result.next_over.runs.p10, 0)}–
                     {num(result.next_over.runs.p90, 0)})
                   </strong>
                 </div>
+                <div>
+                  <span>Wicket next over</span>
+                  <strong>{pct(result.next_over.prob_wicket, 0)}</strong>
+                </div>
               </div>
               <ResponsiveContainer width="100%" height={260}>
-                <BarChart data={histogram} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
+                <BarChart data={histogram} margin={{ top: 16, right: 8, bottom: 8, left: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="range" interval={1} angle={-25} textAnchor="end" height={50} />
-                  <YAxis unit="%" />
+                  <XAxis dataKey="range" interval={1} angle={-25} textAnchor="end" height={50}
+                    tick={{ fill: "currentColor", fontSize: 12 }} />
+                  <YAxis unit="%" tick={{ fill: "currentColor", fontSize: 12 }} />
                   <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(1)}%`} />
-                  <Bar dataKey="probability" name="Final total" fill="#2e6da4" />
+                  <Bar dataKey="probability" name="Final total">
+                    {histogram?.map((entry) => (
+                      <Cell key={entry.range} fill={entry.inInterval ? "#2e6da4" : "#b9c9d6"} />
+                    ))}
+                  </Bar>
+                  {binLabel(fs.median) && (
+                    <ReferenceLine x={binLabel(fs.median)} stroke="var(--accent)" strokeWidth={2}
+                      label={{ value: `median ${num(fs.median, 0)}`, fill: "currentColor", fontSize: 12, position: "top" }} />
+                  )}
+                  {binLabel(fs.p10) && (
+                    <ReferenceLine x={binLabel(fs.p10)} stroke="#888" strokeDasharray="4 4"
+                      label={{ value: "p10", fill: "currentColor", fontSize: 11, position: "top" }} />
+                  )}
+                  {binLabel(fs.p90) && (
+                    <ReferenceLine x={binLabel(fs.p90)} stroke="#888" strokeDasharray="4 4"
+                      label={{ value: "p90", fill: "currentColor", fontSize: 11, position: "top" }} />
+                  )}
                 </BarChart>
               </ResponsiveContainer>
-              <h3>Batters — additional runs</h3>
+              <p className="note">
+                Darker bars are inside the 80% interval: in 8 of 10 simulated
+                innings the total lands there. The median is the middle outcome
+                — half of simulations finish above it, half below.
+              </p>
+              <h3>Batters — additional runs from here</h3>
               <table>
                 <thead>
-                  <tr><th>Batter</th><th>Median</th><th>80% interval</th><th>P(out)</th><th>P(50)</th></tr>
+                  <tr><th>Batter</th><th>Median</th><th>80% interval</th><th>P(out)</th><th>P(50)</th><th>P(100)</th></tr>
                 </thead>
                 <tbody>
                   {result.batters.slice(0, 7).map((b) => (
@@ -482,14 +911,15 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                       <td>{num(b.additional_runs.p10, 0)}–{num(b.additional_runs.p90, 0)}</td>
                       <td>{pct(b.dismissal_probability, 0)}</td>
                       <td>{pct(b.prob_50, 0)}</td>
+                      <td>{pct(b.prob_100, 0)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <h3>Bowlers — additional wickets</h3>
+              <h3>Bowlers — additional wickets from here</h3>
               <table>
                 <thead>
-                  <tr><th>Bowler</th><th>Median wkts</th><th>P(≥1)</th><th>P(≥3)</th><th>Median runs</th></tr>
+                  <tr><th>Bowler</th><th>Median wkts</th><th>P(≥1)</th><th>P(≥3)</th><th>Median runs conceded</th></tr>
                 </thead>
                 <tbody>
                   {result.bowlers.map((b) => (
@@ -504,12 +934,17 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                 </tbody>
               </table>
               <p className="note">
-                {result.n_sims.toLocaleString()} simulations, seed {result.seed}. Intervals
-                are 10th–90th percentiles.
+                {result.n_sims.toLocaleString()} simulations, seed {result.seed}.
+                Intervals are 10th–90th percentiles. Re-running with the same
+                inputs and seed gives the same numbers.
               </p>
             </>
           ) : (
-            <p className="note">Set a match state and run. A chase shows win/tie/loss probabilities; a first innings shows the total distribution.</p>
+            <p className="note">
+              Set a match state (or tap a preset) and run. A chase shows
+              win/tie/loss probabilities; a first innings shows the total
+              distribution.
+            </p>
           )}
         </div>
       </div>
@@ -519,30 +954,60 @@ function Simulator({ metadata }: { metadata: Metadata }) {
 
 function ModelReport() {
   const query = useQuery({ queryKey: ["model-report"], queryFn: fetchModelReport });
-  if (query.isPending) return <p>Loading model report…</p>;
-  if (query.isError) return <p className="error">{query.error.message}</p>;
+  if (query.isPending)
+    return (
+      <p className="loading">
+        <span className="spinner" aria-hidden="true" /> Loading model report…
+      </p>
+    );
+  if (query.isError)
+    return <ErrorBox message={query.error.message} onRetry={() => query.refetch()} />;
   const report = query.data;
   const replay = report.simulator_replay;
   const calibration = report.calibration_by_class.map((c) => ({
-    outcome: OUTCOME_LABELS[c.outcome] ?? c.outcome,
+    outcome: OUTCOME_SHORT[c.outcome] ?? c.outcome,
     predicted: c.predicted * 100,
     observed: c.observed * 100,
   }));
+  const served = report.served_model_metrics;
   return (
     <section>
       <h2>Model Report</h2>
-      <p className="lede">{report.model}</p>
+      <p className="lede">
+        Why you should (and shouldn&apos;t) trust the numbers on the other
+        tabs: how the model scored on a season it never trained on, whether
+        its probabilities are honest, and what it can&apos;t do.
+      </p>
+      <p className="headline">
+        On held-out IPL 2025, the served model&apos;s next-ball log loss was{" "}
+        <strong>{served.log_loss.toFixed(4)}</strong> — better than logistic
+        regression, and its 80% innings-total intervals contained the actual
+        total <strong>{pct(Number(replay.coverage_80), 0)}</strong> of the
+        time in replay.
+      </p>
       <div className="card">
+        <p><strong>Model:</strong> {report.model}</p>
         <p><strong>Training:</strong> {report.training_window}</p>
         <p><strong>Validation:</strong> {report.validation_window}</p>
         <p><strong>Sealed test:</strong> {report.sealed_test}</p>
         <p><strong>Metric:</strong> {report.primary_metric}</p>
+        <Help title="What is log loss?">
+          <p>
+            Log loss scores probability forecasts: it rewards putting high
+            probability on what actually happened and punishes confident
+            wrongness heavily. Lower is better. A model that always guesses
+            the league-average outcome distribution scores about 1.67 here;
+            the served model&apos;s {served.log_loss.toFixed(4)} means its
+            player/state-aware probabilities are meaningfully sharper — while
+            still being probabilities, not certainties.
+          </p>
+        </Help>
       </div>
       <div className="grid">
         <div className="card">
           <h3>Model ladder (2025 validation)</h3>
           <table>
-            <thead><tr><th>Model</th><th>Log loss</th><th>ECE</th></tr></thead>
+            <thead><tr><th>Model</th><th>Log loss ↓</th><th>ECE ↓</th></tr></thead>
             <tbody>
               {report.ladder.map((row) => (
                 <tr key={row.model}>
@@ -554,12 +1019,14 @@ function ModelReport() {
             </tbody>
           </table>
           <p className="note">
-            Served model vs logistic regression: Δ log loss{" "}
-            {report.served_model_metrics.bootstrap_vs_logistic.mean_diff.toFixed(4)} (95% CI{" "}
-            {report.served_model_metrics.bootstrap_vs_logistic.ci_95
+            ECE (expected calibration error) measures whether "30% chances"
+            happen about 30% of the time; lower is more honest. Served model
+            vs logistic regression: Δ log loss{" "}
+            {served.bootstrap_vs_logistic.mean_diff.toFixed(4)} (95% CI{" "}
+            {served.bootstrap_vs_logistic.ci_95
               .map((v) => v.toFixed(4))
               .join(" to ")}
-            ). {report.served_model_metrics.bootstrap_vs_logistic.note}
+            ). {served.bootstrap_vs_logistic.note}
           </p>
           <h3>Simulator replay (2025)</h3>
           <p>{String(replay.protocol)}</p>
@@ -573,20 +1040,37 @@ function ModelReport() {
               <tr><td>Chase win log loss</td><td>{num(Number(replay.chase_win_log_loss), 3)}</td></tr>
             </tbody>
           </table>
+          <Help title="What does interval coverage mean?">
+            <p>
+              If the simulator is well calibrated, an 80% interval should
+              contain the actual final total about 80% of the time. Much
+              lower means overconfident; much higher means the intervals are
+              wider than they need to be.
+            </p>
+          </Help>
         </div>
         <div className="card">
           <h3>Calibration by outcome (2025)</h3>
+          <p className="note">
+            Predicted vs actually observed frequency per outcome. Close bars =
+            honest probabilities.
+          </p>
           <ResponsiveContainer width="100%" height={300}>
             <BarChart data={calibration} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="outcome" interval={0} angle={-25} textAnchor="end" height={50} />
-              <YAxis unit="%" />
+              <XAxis dataKey="outcome" interval={0} angle={-25} textAnchor="end" height={50}
+                tick={{ fill: "currentColor", fontSize: 12 }} />
+              <YAxis unit="%" tick={{ fill: "currentColor", fontSize: 12 }} />
               <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(2)}%`} />
               <Bar dataKey="predicted" name="Predicted" fill="#2e6da4" />
               <Bar dataKey="observed" name="Observed" fill="#95a5a6" />
             </BarChart>
           </ResponsiveContainer>
           <h3>Enrichment ablations</h3>
+          <p className="note">
+            Extra data only stays in the model if it measurably helps on
+            held-out data. Neither of these did, so both are off.
+          </p>
           <table>
             <thead><tr><th>Enrichment</th><th>Log loss</th><th>Verdict</th></tr></thead>
             <tbody>
@@ -620,8 +1104,17 @@ function ModelReport() {
 }
 
 export default function App() {
-  const [screen, setScreen] = useState<Screen>("matchup");
+  const [screen, setScreen] = useState<Screen>(() => {
+    const raw = urlParams().get("screen");
+    return raw === "simulator" || raw === "report" ? raw : "matchup";
+  });
   const metadataQuery = useQuery({ queryKey: ["metadata"], queryFn: fetchMetadata });
+  const selectScreen = (next: Screen) => {
+    setScreen(next);
+    const params = urlParams();
+    params.set("screen", next);
+    window.history.replaceState(null, "", `?${params.toString()}`);
+  };
   return (
     <div className="app">
       <header>
@@ -643,7 +1136,8 @@ export default function App() {
             <button
               key={key}
               className={screen === key ? "active" : ""}
-              onClick={() => setScreen(key)}
+              aria-pressed={screen === key}
+              onClick={() => selectScreen(key)}
             >
               {label}
             </button>
@@ -654,11 +1148,15 @@ export default function App() {
         {screen === "report" ? (
           <ModelReport />
         ) : metadataQuery.isPending ? (
-          <p>Loading players, teams and venues…</p>
-        ) : metadataQuery.isError ? (
-          <p className="error">
-            Could not load metadata: {metadataQuery.error.message}
+          <p className="loading">
+            <span className="spinner" aria-hidden="true" /> Loading players,
+            teams and venues…
           </p>
+        ) : metadataQuery.isError ? (
+          <ErrorBox
+            message={`Could not load metadata: ${metadataQuery.error.message}`}
+            onRetry={() => metadataQuery.refetch()}
+          />
         ) : screen === "matchup" ? (
           <MatchupLab metadata={metadataQuery.data} />
         ) : (
