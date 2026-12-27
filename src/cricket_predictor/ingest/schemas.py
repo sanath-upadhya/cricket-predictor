@@ -7,6 +7,7 @@ import polars as pl
 MATCH_SCHEMA: dict[str, pl.DataType] = {
     "match_id": pl.String,
     "competition": pl.String,
+    "competition_id": pl.String,
     "format": pl.String,
     "gender": pl.String,
     "season": pl.String,
@@ -45,6 +46,7 @@ DELIVERY_SCHEMA: dict[str, pl.DataType] = {
     "delivery_id": pl.String,
     "match_id": pl.String,
     "competition": pl.String,
+    "competition_id": pl.String,
     "format": pl.String,
     "gender": pl.String,
     "season": pl.String,

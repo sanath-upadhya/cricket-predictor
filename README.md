@@ -3,10 +3,12 @@
 Probabilistic cricket prediction: next-ball outcome distributions, Monte Carlo
 match simulation, and batter-run / bowler-wicket distributions.
 
-V1 focuses on the IPL, using Cricsheet ball-by-ball data, point-in-time player
-form features, and a model ladder from phase-only baselines through LightGBM to
-a neural network with player embeddings. Later versions are designed to expand
-to other T20 competitions, ODI and Test cricket.
+V1 focused on the IPL; Milestone 8 pools men's T20 cricket from 18 Cricsheet competitions (IPL, 16
+other men's leagues and men's T20 internationals) into one model with a
+competition embedding. Women's, ODI and Test models are separate later
+milestones. Data is Cricsheet ball-by-ball, with point-in-time player form
+features and a model ladder from phase-only baselines through LightGBM to a
+neural network with player embeddings.
 
 See [PLAN.md](PLAN.md) for the full build plan, feature design, evaluation
 protocol and milestone gates.
@@ -15,9 +17,14 @@ protocol and milestone gates.
 
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
 and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
-(weather/tracking ablations) and 7 (web app) are complete. The app
-(FastAPI + React: Matchup Lab, Match Simulator, Model Report) serves the
-Milestone 4 ensemble from a locally built bundle; see
+(weather/tracking ablations), 7 (web app) and 8 (pooled men's T20) are
+complete; see
+[reports/milestone-8-pooled-t20.md](reports/milestone-8-pooled-t20.md)
+for the pooled data audit, protocol, per-competition 2025 validation and
+gate verdict. The app
+(FastAPI + React: Matchup Lab, Match Simulator, Model Report, Live)
+serves the pooled men's T20 ensemble from a locally built bundle
+(bundle format v3; the loader still accepts the IPL-only v2 bundle); see
 [reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
 [DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
 its gate, so both stay off by default; see
@@ -249,7 +256,7 @@ or a no-ball hit for four occur at historical rates.
 Predictors behind one batch protocol: the phase baseline (M1), logistic
 regression (M2, from `artifacts/milestone-3/models.pkl`) and the neural
 ensemble (M4, from `artifacts/milestone-4/` checkpoints; requires the
-`neural` extra). Model predictors rebuild the 128 Milestone 2 features
+`neural` extra). Model predictors rebuild the 129 point-in-time features (128 Milestone 2 features + competition)
 for every simulated state — match/current-match columns from the
 simulated state, career/form/matchup/venue/team columns from the
 prior-match snapshot bundle as of the match date. The assembler is
@@ -335,14 +342,44 @@ artifacts/milestone-6/validation_predictions.parquet
 data/raw/weather/                        # local cache, gitignored
 ```
 
+## Pooled men's T20 (Milestone 8)
+
+```bash
+cricket-predictor download-t20          # 18 Cricsheet archives + manifest
+cricket-predictor build-t20             # canonical tables -> data/processed-t20
+cricket-predictor build-features --input-dir data/processed-t20 \
+  --output-dir data/processed-t20
+cricket-predictor train-pooled          # needs the neural extra; all vs
+                                        # restricted variants, 2026 sealed.
+                                        # IPL gate uses artifacts/milestone-4/
+                                        # validation_predictions.parquet;
+                                        # without it the gate is unmeasured
+                                        # and shipping defaults to dual.
+cricket-predictor build-bundle --data-dir data/processed-t20 \
+  --artifact-dir artifacts/milestone-8  # bundle format v3
+# Dual-bundle design only (pooled model failed the IPL gate): first copy
+# the current v2 bundle aside (cp -r artifacts/serving-bundle \
+# artifacts/serving-bundle-v2), then add
+#   --ipl-bundle-dir artifacts/serving-bundle-v2
+# (Never point --ipl-bundle-dir at the output directory: the build
+# replaces the output directory.)
+# Outputs: artifacts/milestone-8/metrics.json,
+# validation_predictions.parquet, and per-variant checkpoints.
+```
+
+The bundle loader also accepts the previous IPL-only (v2) bundle, so a
+release can deploy before the new bundle is swapped in; see
+DEPLOYMENT.md for the safe sequence.
+
 ## Web app (Milestone 7)
 
 Build the serving bundle from existing artifacts (model checkpoints,
-serialised encoder/vocabularies, end-of-2025 snapshots; ~3.7 MB, never
+serialised encoder/vocabularies, end-of-2025 snapshots; never
 committed, no 2026 data), then serve API + built frontend:
 
 ```bash
-cricket-predictor build-bundle
+cricket-predictor build-bundle --data-dir data/processed-t20 \
+  --artifact-dir artifacts/milestone-8 --output-dir artifacts/serving-bundle-v3
 cd frontend && npm ci && npm run build && cd ..
 python -m pip install -e ".[api,neural]"   # CPU torch: see below
 cricket-predictor serve --port 3400        # http://127.0.0.1:3400
@@ -387,11 +424,13 @@ are used locally only and are not redistributed here.
 
 ## Live mode
 
-The Live screen lists current/upcoming/recent matches and, for IPL T20
-matches in play, shows next-ball probabilities, a projected-total
+The Live screen lists current/upcoming/recent matches and, for supported
+men's T20 matches in play (IPL, other men's leagues, men's T20
+internationals), shows next-ball probabilities, a projected-total
 distribution (median + 80% interval), next-over outlook and chase
-win/tie/loss, refreshing every 30 seconds. Other competitions are
-score-only: the served model is IPL-only and is never run on them.
+win/tie/loss, refreshing every 30 seconds. Women's, ODI, Test, 100-ball
+and unrecognised competitions are score-only with an explicit reason; a
+model is never run outside its validated competition set.
 
 Live scores come from unofficial crawler adapters behind a swappable
 interface (`src/cricket_predictor/live.py`), in fallback order

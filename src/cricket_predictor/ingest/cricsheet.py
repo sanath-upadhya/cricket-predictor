@@ -1,8 +1,12 @@
-"""Download and flatten Cricsheet IPL JSON into canonical Parquet tables.
+"""Download and flatten Cricsheet JSON into canonical Parquet tables.
 
-The core tables deliberately carry competition, format, gender, season and
-rules-version fields from day one so later T20, ODI and Test adapters can emit
-the same shape without changing downstream feature/model code.
+Milestone 1 built IPL only; Milestone 8 generalises to every men's T20
+competition in ``cricket_predictor.competitions`` (T20 internationals plus
+17 leagues). Only men's T20 documents are kept: women's, ODI/Test and
+100-ball documents in a mixed archive are excluded and counted in the build
+report. Matches appearing in more than one download are deduplicated by
+Cricsheet match ID (first competition in registry order wins; a duplicate
+with different teams/date is an error, not a silent merge).
 """
 
 from __future__ import annotations
@@ -20,11 +24,18 @@ from typing import Any
 
 import polars as pl
 
+from cricket_predictor.competitions import (
+    COMPETITION_BY_ID,
+    COMPETITIONS,
+    rules_version_for,
+)
 from cricket_predictor.ingest.schemas import TABLE_SCHEMAS
 
 CRICSHEET_IPL_JSON_URL = "https://cricsheet.org/downloads/ipl_json.zip"
 IPL_ARCHIVE_NAME = "ipl_json.zip"
 SOURCE_MANIFEST_NAME = "source_manifest.json"
+T20_MANIFEST_NAME = "t20_source_manifest.json"
+T20_RAW_SUBDIR = "t20"
 COMPETITION = "Indian Premier League"
 
 
@@ -102,6 +113,77 @@ def download_ipl_archive(
     return manifest_data
 
 
+def _download_archive(url: str, archive_path: Path, timeout_seconds: int = 120) -> dict[str, Any]:
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    partial_path = archive_path.with_suffix(archive_path.suffix + ".part")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "cricket-predictor/0.1 (+https://github.com/sanath-upadhya/cricket-predictor)"
+        },
+    )
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with (
+            urllib.request.urlopen(request, timeout=timeout_seconds) as response,
+            partial_path.open("wb") as handle,
+        ):
+            for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                handle.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        if not zipfile.is_zipfile(partial_path):
+            raise DataValidationError(f"Downloaded file from {url} is not a zip archive")
+        partial_path.replace(archive_path)
+    except Exception:
+        partial_path.unlink(missing_ok=True)
+        raise
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def download_t20_archives(
+    destination_dir: str | Path = "data/raw",
+    *,
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    """Download every pooled men's T20 Cricsheet archive + checksum manifest.
+
+    Archives land in ``<destination_dir>/t20/`` (gitignored); the manifest
+    records URL, SHA-256 and size per competition.
+    """
+
+    destination = Path(destination_dir) / T20_RAW_SUBDIR
+    destination.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for competition in COMPETITIONS:
+        archive_path = destination / competition.archive
+        result = _download_archive(competition.url, archive_path, timeout_seconds)
+        entries.append(
+            {
+                "competition_id": competition.competition_id,
+                "competition": competition.name,
+                "format": "T20",
+                "gender": "male",
+                "url": competition.url,
+                "archive": competition.archive,
+                **result,
+            }
+        )
+        print(f"downloaded {competition.competition_id}: {result['bytes']} bytes", flush=True)
+    manifest_data: dict[str, Any] = {
+        "source": "Cricsheet",
+        "licence": "Open Data Commons Attribution License",
+        "downloaded_at_utc": datetime.now(UTC).isoformat(),
+        "competitions": entries,
+    }
+    manifest_path = Path(destination_dir) / T20_MANIFEST_NAME
+    manifest_path.write_text(
+        json.dumps(manifest_data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest_data
+
+
 def _iter_match_documents(source: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield ``(source_file, document)`` from a zip archive, directory or JSON file."""
 
@@ -131,22 +213,38 @@ def _season_start_year(season: str) -> int | None:
     return int(match.group()) if match else None
 
 
-def _rules_version(season: str) -> str:
-    """Coarse IPL rules era; refined only when a rule change is modelled."""
-
-    start_year = _season_start_year(season)
-    if start_year is not None and start_year >= 2023:
-        return "ipl-impact-player-era"
-    return "ipl-pre-impact-player-era"
+def _rules_version(season: str, competition_id: str = "ipl") -> str:
+    return rules_version_for(competition_id, _season_start_year(season))
 
 
-def _player_id(registry: Mapping[str, str], name: str) -> str:
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-") or "unknown"
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return registry[name]
-    except KeyError as exc:
-        raise DataValidationError(
-            f"Player {name!r} is missing from the Cricsheet registry"
-        ) from exc
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _player_id(registry: Mapping[str, str], name: str, stats: Counter[str] | None = None) -> str:
+    """Registry ID, with a deterministic slug fallback.
+
+    A handful of older/other-competition documents name players (often
+    substitute fielders) absent from the registry. Failing the whole build
+    for them would lose real matches; a stable ``player:<slug>`` ID keeps
+    identity consistent across matches and is counted in the build report.
+    """
+
+    player_id = registry.get(name)
+    if player_id:
+        return player_id
+    if stats is not None:
+        stats["player_registry_fallbacks"] += 1
+    return f"player:{_slug(name)}"
 
 
 class _PlayerAccumulator:
@@ -194,38 +292,112 @@ def _most_common(counter: Counter[str]) -> str | None:
 def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
     """Flatten a Cricsheet IPL archive into matches/deliveries/players/venues."""
 
+    tables, _report = build_tables([("ipl", source)])
+    return tables
+
+
+def build_t20_tables(
+    raw_dir: str | Path = "data/raw",
+) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
+    """Flatten every pooled men's T20 archive under ``<raw_dir>/t20``."""
+
+    base = Path(raw_dir) / T20_RAW_SUBDIR
+    sources = [(c.competition_id, base / c.archive) for c in COMPETITIONS]
+    missing = [str(path) for _cid, path in sources if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing Cricsheet archives {missing}; run download-t20 first")
+    return build_tables(sources)
+
+
+def build_tables(
+    sources: Sequence[tuple[str, str | Path]],
+) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
+    """Flatten (competition_id, archive) sources into canonical tables.
+
+    Men's T20 documents only. Duplicate match IDs across downloads are
+    skipped (counted); a duplicate whose teams/date disagree raises.
+    Returns (tables, build report with per-competition audit counts).
+    """
+
     match_rows: list[dict[str, Any]] = []
     delivery_rows: list[dict[str, Any]] = []
+    delivery_chunks: list[pl.DataFrame] = []
     players: dict[str, _PlayerAccumulator] = defaultdict(_PlayerAccumulator)
     venues: dict[str, _VenueAccumulator] = defaultdict(_VenueAccumulator)
+    seen_matches: dict[str, tuple[str, tuple[str, ...]]] = {}
+    stats: Counter[str] = Counter()
+    per_competition: dict[str, Counter[str]] = defaultdict(Counter)
 
-    for source_file, document in _iter_match_documents(source):
+    def _flush_deliveries() -> None:
+        if delivery_rows:
+            delivery_chunks.append(pl.DataFrame(delivery_rows, schema=TABLE_SCHEMAS["deliveries"]))
+            delivery_rows.clear()
+
+    documents = (
+        (competition_id, source_file, document)
+        for competition_id, source in sources
+        for source_file, document in _iter_match_documents(source)
+    )
+    for competition_id, source_file, document in documents:
+        competition = COMPETITION_BY_ID[competition_id]
+        comp_stats = per_competition[competition_id]
+        comp_stats["documents"] += 1
         info = document["info"]
         meta = document.get("meta", {})
         match_id = Path(source_file).stem
         season = str(info["season"])
-        rules_version = _rules_version(season)
+        rules_version = _rules_version(season, competition_id)
         match_format = str(info["match_type"])
         gender = str(info["gender"])
+        if gender != "male":
+            comp_stats["excluded_gender"] += 1
+            continue
+        if match_format != "T20":
+            comp_stats["excluded_format"] += 1
+            continue
+        overs_field = _as_int(info.get("overs"))
+        if overs_field == 50:
+            # A handful of T20I documents carry overs=50 although every
+            # innings is 20 overs; normalise rather than poison total-balls
+            # features. Counted here for the audit trail.
+            comp_stats["overs_field_normalised_to_20"] += 1
+        elif overs_field not in (None, 20):
+            comp_stats["excluded_overs"] += 1
+            continue
+        if _as_int(info.get("balls_per_over")) not in (None, 6):
+            comp_stats["excluded_balls_per_over"] += 1
+            continue
         dates = [_parse_date(value) for value in info["dates"]]
         match_date = dates[0]
         teams = list(info["teams"])
         if len(teams) != 2:
             raise DataValidationError(f"{source_file}: expected two teams, found {teams!r}")
-        people_registry: Mapping[str, str] = info["registry"]["people"]
-        venue_registry: Mapping[str, str] = info["registry"].get("venues", {})
-        venue_name = str(info["venue"])
+        signature = (str(match_date), tuple(sorted(teams)))
+        if match_id in seen_matches:
+            if seen_matches[match_id] != signature:
+                raise DataValidationError(
+                    f"Match {match_id} appears with conflicting teams/date across downloads"
+                )
+            comp_stats["duplicate_matches_skipped"] += 1
+            continue
+        seen_matches[match_id] = signature
+        comp_stats["matches"] += 1
+        registry = info.get("registry", {})
+        people_registry: Mapping[str, str] = registry.get("people", {})
+        venue_registry: Mapping[str, str] = registry.get("venues", {})
+        venue_name = str(info.get("venue") or "Unknown venue")
+        city = info.get("city")
         venue_id = venue_registry.get(venue_name)
         if not venue_id:
-            raise DataValidationError(f"{source_file}: venue {venue_name!r} has no registry ID")
-        city = info.get("city")
+            stats["venue_registry_fallbacks"] += 1
+            venue_id = f"venue:{_slug(venue_name)}:{_slug(str(city or ''))}"
         venues[venue_id].observe(venue_name, city, match_date)
 
         squad_names: list[list[str]] = []
         squad_ids: list[list[str]] = []
         for team in teams:
             names = list(info.get("players", {}).get(team, []))
-            ids = [_player_id(people_registry, name) for name in names]
+            ids = [_player_id(people_registry, name, stats) for name in names]
             squad_names.append(names)
             squad_ids.append(ids)
             for name, player_id in zip(names, ids, strict=True):
@@ -241,7 +413,8 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
         match_rows.append(
             {
                 "match_id": match_id,
-                "competition": COMPETITION,
+                "competition": competition.name,
+                "competition_id": competition_id,
                 "format": match_format,
                 "gender": gender,
                 "season": season,
@@ -249,10 +422,10 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                 "match_date": match_date,
                 "dates": dates,
                 "event_name": event.get("name"),
-                "event_match_number": event.get("match_number"),
+                "event_match_number": _as_int(event.get("match_number")),
                 "team_type": info.get("team_type"),
-                "overs_per_innings": info.get("overs"),
-                "balls_per_over": info.get("balls_per_over"),
+                "overs_per_innings": 20,
+                "balls_per_over": _as_int(info.get("balls_per_over")),
                 "venue_id": venue_id,
                 "venue_name": venue_name,
                 "city": city,
@@ -266,16 +439,16 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                 "toss_decision": toss.get("decision"),
                 "winner": outcome.get("winner") if isinstance(outcome, dict) else None,
                 "outcome_result": outcome.get("result") if isinstance(outcome, dict) else None,
-                "outcome_by_runs": outcome_by.get("runs"),
-                "outcome_by_wickets": outcome_by.get("wickets"),
+                "outcome_by_runs": _as_int(outcome_by.get("runs")),
+                "outcome_by_wickets": _as_int(outcome_by.get("wickets")),
                 "outcome_method": outcome.get("method") if isinstance(outcome, dict) else None,
                 "player_of_match_ids": [
-                    _player_id(people_registry, name) for name in player_of_match_names
+                    _player_id(people_registry, name, stats) for name in player_of_match_names
                 ],
                 "player_of_match_names": player_of_match_names,
                 "source_file": source_file,
                 "source_data_version": meta.get("data_version"),
-                "source_revision": meta.get("revision"),
+                "source_revision": _as_int(meta.get("revision")),
             }
         )
 
@@ -305,9 +478,9 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                     striker_name = delivery["batter"]
                     non_striker_name = delivery["non_striker"]
                     bowler_name = delivery["bowler"]
-                    striker_id = _player_id(people_registry, striker_name)
-                    non_striker_id = _player_id(people_registry, non_striker_name)
-                    bowler_id = _player_id(people_registry, bowler_name)
+                    striker_id = _player_id(people_registry, striker_name, stats)
+                    non_striker_id = _player_id(people_registry, non_striker_name, stats)
+                    bowler_id = _player_id(people_registry, bowler_name, stats)
                     for name, player_id in (
                         (striker_name, striker_id),
                         (non_striker_name, non_striker_id),
@@ -325,7 +498,7 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                     for wicket in delivery.get("wickets", []):
                         dismissal_kinds.append(wicket["kind"])
                         player_out_name = wicket["player_out"]
-                        player_out_id = _player_id(people_registry, player_out_name)
+                        player_out_id = _player_id(people_registry, player_out_name, stats)
                         players_out_names.append(player_out_name)
                         players_out_ids.append(player_out_id)
                         players[player_out_id].observe(player_out_name, match_date)
@@ -333,7 +506,7 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                             fielder_name = fielder.get("name")
                             if not fielder_name:
                                 continue
-                            fielder_id = _player_id(people_registry, fielder_name)
+                            fielder_id = _player_id(people_registry, fielder_name, stats)
                             fielder_names.append(fielder_name)
                             fielder_ids.append(fielder_id)
                             players[fielder_id].observe(fielder_name, match_date)
@@ -344,7 +517,8 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                                 f"{match_id}:{innings_index}:{delivery_index_in_innings}"
                             ),
                             "match_id": match_id,
-                            "competition": COMPETITION,
+                            "competition": competition.name,
+                            "competition_id": competition_id,
                             "format": match_format,
                             "gender": gender,
                             "season": season,
@@ -359,7 +533,11 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                             "over_index": over_index,
                             "delivery_index_in_innings": delivery_index_in_innings,
                             "delivery_index_in_over": delivery_index_in_over,
-                            "actual_delivery": delivery.get("actual_delivery"),
+                            "actual_delivery": (
+                                str(delivery["actual_delivery"])
+                                if delivery.get("actual_delivery") is not None
+                                else None
+                            ),
                             "legal_balls_before_in_innings": legal_balls,
                             "legal_balls_before_in_over": legal_balls_in_over,
                             "score_before": score,
@@ -389,6 +567,8 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
                             "fielder_names": fielder_names,
                         }
                     )
+                    if len(delivery_rows) >= 200_000:
+                        _flush_deliveries()
                     score += int(runs["total"])
                     wickets += len(dismissal_kinds)
                     if is_legal:
@@ -428,11 +608,17 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
         for venue_id, venue in venues.items()
     ]
 
+    _flush_deliveries()
+    deliveries_frame = (
+        pl.concat(delivery_chunks, how="vertical")
+        if delivery_chunks
+        else pl.DataFrame(schema=TABLE_SCHEMAS["deliveries"])
+    )
     tables = {
         "matches": pl.DataFrame(match_rows, schema=TABLE_SCHEMAS["matches"]).sort(
             ["match_date", "match_id"]
         ),
-        "deliveries": pl.DataFrame(delivery_rows, schema=TABLE_SCHEMAS["deliveries"]).sort(
+        "deliveries": deliveries_frame.sort(
             ["match_date", "match_id", "innings_index", "delivery_index_in_innings"]
         ),
         "players": pl.DataFrame(player_rows, schema=TABLE_SCHEMAS["players"]).sort(
@@ -443,7 +629,16 @@ def build_ipl_tables(source: str | Path) -> dict[str, pl.DataFrame]:
         ),
     }
     validate_tables(tables)
-    return tables
+    for row in tables["deliveries"].group_by("competition_id").len().iter_rows(named=True):
+        per_competition[row["competition_id"]]["deliveries"] = row["len"]
+    report: dict[str, Any] = {
+        "competitions": {cid: dict(counts) for cid, counts in sorted(per_competition.items())},
+        "registry_fallbacks": dict(stats),
+        "duplicate_matches_skipped": sum(
+            counts["duplicate_matches_skipped"] for counts in per_competition.values()
+        ),
+    }
+    return tables, report
 
 
 def _require(condition: bool, message: str) -> None:
@@ -493,6 +688,7 @@ def validate_tables(
         "matches": [
             "match_id",
             "competition",
+            "competition_id",
             "format",
             "gender",
             "season",
@@ -503,6 +699,7 @@ def validate_tables(
             "delivery_id",
             "match_id",
             "competition",
+            "competition_id",
             "format",
             "gender",
             "season",
@@ -517,8 +714,11 @@ def validate_tables(
         for column in columns:
             _require(tables[table][column].null_count() == 0, f"{table}.{column} must not be null")
 
-    _require(set(matches["competition"].unique()) == {COMPETITION}, "Unexpected competition value")
-    _require(set(matches["format"].unique()) <= {"T20"}, "IPL matches must have T20 format")
+    _require(
+        set(matches["competition_id"].unique()) <= set(COMPETITION_BY_ID),
+        "Unexpected competition_id value",
+    )
+    _require(set(matches["format"].unique()) <= {"T20"}, "Matches must have T20 format")
     _require(set(matches["gender"].unique()) <= {"male", "female"}, "Unexpected gender value")
     _require(
         set(matches["toss_decision"].drop_nulls().unique()) <= {"bat", "field"},
@@ -616,10 +816,13 @@ def write_tables(
     output_dir: str | Path = "data/processed",
     *,
     expected_counts: Mapping[str, int] | None = None,
+    extra_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and write canonical tables as Parquet plus a build report."""
 
     report = validate_tables(tables, expected_counts=expected_counts)
+    if extra_report:
+        report = {**report, **dict(extra_report)}
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     for table, frame in tables.items():

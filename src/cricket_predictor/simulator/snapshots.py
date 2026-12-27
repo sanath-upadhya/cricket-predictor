@@ -15,7 +15,6 @@ sealed, matching Milestones 3 and 4.
 
 from __future__ import annotations
 
-from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,7 +26,6 @@ from cricket_predictor.features.build import (
     FEATURE_COLUMNS,
     _delivery_facts,
     _PriorState,
-    _season_start_year,
 )
 
 MAX_SEASON_START_YEAR = 2025
@@ -99,6 +97,7 @@ class PriorSnapshotProvider:
         venue_id: str | None,
         batting_team: str,
         bowling_team: str,
+        competition_id: str = "ipl",
     ) -> SnapshotBundle:
         """Capture snapshots for every batter/bowler/pair in a context."""
         prior = self._prior
@@ -115,29 +114,49 @@ class PriorSnapshotProvider:
                 bundle.matchup[(batter_id, bowler_id)] = {
                     c: snapshot[c] for c in MATCHUP_SNAPSHOT_COLUMNS
                 }
-        venue = prior.venue_snapshot(venue_id)
-        team = prior.team_snapshot(batting_team, bowling_team)
+        venue = prior.venue_snapshot(venue_id, competition_id)
+        team = prior.team_snapshot(batting_team, bowling_team, competition_id)
         bundle.venue_team = {c: {**venue, **team}[c] for c in VENUE_TEAM_SNAPSHOT_COLUMNS}
         return bundle
 
 
 def _eligible_matches(matches: pl.DataFrame) -> list[dict[str, Any]]:
-    rows = matches.sort(["match_date", "match_id"]).to_dicts()
-    eligible = []
+    # Calendar-date cutoff: 2026 is the sealed final test across all
+    # competitions, including seasons that straddle the new year.
+    rows = (
+        matches.filter(pl.col("match_date") < date(2026, 1, 1))
+        .sort(["match_date", "match_id"])
+        .to_dicts()
+    )
     for row in rows:
-        season_year = _season_start_year(row.get("season"))
-        if season_year is not None and season_year > MAX_SEASON_START_YEAR:
-            continue  # 2026 final test season: never loaded into snapshots.
-        eligible.append(row)
-    return eligible
+        row.setdefault("competition_id", "ipl")
+        if not row.get("competition_id"):
+            row["competition_id"] = "ipl"
+    return rows
 
 
-def _deliveries_by_match(deliveries: pl.DataFrame) -> dict[str, list[dict[str, Any]]]:
-    by_match: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    ordered = deliveries.sort(["match_id", "innings_index", "delivery_index_in_innings"]).to_dicts()
-    for delivery in ordered:
-        by_match[delivery["match_id"]].append(delivery)
-    return by_match
+class _DeliveriesByMatch:
+    """Per-match delivery dicts sliced lazily from the columnar frame.
+
+    Dict-ifying every pooled delivery at once would cost gigabytes; slicing
+    one match at a time keeps snapshot building memory-flat.
+    """
+
+    def __init__(self, deliveries: pl.DataFrame) -> None:
+        self._ordered = deliveries.sort(["match_id", "innings_index", "delivery_index_in_innings"])
+        ids = self._ordered["match_id"].to_list()
+        self._slices: dict[str, tuple[int, int]] = {}
+        start = 0
+        for i in range(1, len(ids) + 1):
+            if i == len(ids) or ids[i] != ids[start]:
+                self._slices[ids[start]] = (start, i)
+                start = i
+
+    def get(self, match_id: str, default=None):  # noqa: ANN001, ANN202
+        bounds = self._slices.get(match_id)
+        if bounds is None:
+            return default if default is not None else []
+        return self._ordered.slice(bounds[0], bounds[1] - bounds[0]).to_dicts()
 
 
 class SnapshotBuilder:
@@ -151,7 +170,7 @@ class SnapshotBuilder:
 
     def __init__(self, matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
         self._matches = _eligible_matches(matches)
-        self._deliveries = _deliveries_by_match(deliveries)
+        self._deliveries = _DeliveriesByMatch(deliveries)
         self._prior = _PriorState()
 
     def date_batches(

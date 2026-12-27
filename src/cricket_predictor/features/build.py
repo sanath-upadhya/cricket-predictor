@@ -17,6 +17,12 @@ delivery it describes:
 * Super-over deliveries get rows (flagged ``is_super_over``) but are
   excluded from career/form/venue/team aggregates, which describe normal
   innings play.
+* Milestone 8 (pooled men's T20): player career/form/matchup aggregates are
+  global across competitions (form carries across leagues and internationals),
+  while venue and team priors are per competition context, and team identity
+  is competition-qualified (``ipl:Mumbai Indians``) so names never collide
+  across competitions. Same-date matches share one snapshot across
+  competitions too.
 
 Exposure semantics:
 
@@ -47,9 +53,12 @@ from typing import Any
 
 import polars as pl
 
+from cricket_predictor.competitions import COMPETITIONS, team_key
+
 KEY_COLUMNS: list[str] = [
     "delivery_id",
     "match_id",
+    "competition_id",
     "match_date",
     "innings_index",
     "delivery_index_in_innings",
@@ -79,6 +88,7 @@ _FORM_WINDOWS = (30, 100, 300)
 
 FEATURE_COLUMNS: list[str] = [
     # Match state
+    "competition",
     "season_start_year",
     "rules_version",
     "is_super_over",
@@ -433,14 +443,16 @@ class _PriorState:
         self.matchup: dict[tuple[str, str], dict[str, float]] = defaultdict(
             lambda: {"balls": 0, "runs": 0, "dismissals": 0}
         )
-        self.venue_scoring: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
-        self.venue_matches: dict[str, int] = defaultdict(int)
-        self.venue_par: dict[str, dict[str, float]] = defaultdict(lambda: {"matches": 0, "runs": 0})
+        self.venue_scoring: dict[tuple[str, str], dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.venue_matches: dict[tuple[str, str], int] = defaultdict(int)
+        self.venue_par: dict[tuple[str, str], dict[str, float]] = defaultdict(
+            lambda: {"matches": 0, "runs": 0}
+        )
         self.global_scoring = _new_scoring_agg()
         self.global_par = {"matches": 0, "runs": 0}
-        self.team_batting: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
-        self.team_bowling: dict[str, dict[str, float]] = defaultdict(_new_scoring_agg)
-        self.team_matches: dict[str, int] = defaultdict(int)
+        self.team_batting: dict[tuple[str, str], dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.team_bowling: dict[tuple[str, str], dict[str, float]] = defaultdict(_new_scoring_agg)
+        self.team_matches: dict[tuple[str, str], int] = defaultdict(int)
         self.player_matches: dict[str, int] = defaultdict(int)
         self.player_last_match: dict[str, date] = {}
         self.player_recent_matches: dict[str, deque[date]] = defaultdict(deque)
@@ -618,11 +630,12 @@ class _PriorState:
             ),
         }
 
-    def venue_snapshot(self, venue_id: str | None) -> dict[str, Any]:
-        scoring = self.venue_scoring.get(venue_id) or _new_scoring_agg()  # type: ignore[arg-type]
-        par = self.venue_par.get(venue_id) or {"matches": 0, "runs": 0}  # type: ignore[arg-type]
+    def venue_snapshot(self, venue_id: str | None, competition_id: str = "ipl") -> dict[str, Any]:
+        key = (competition_id, venue_id or "")
+        scoring = self.venue_scoring.get(key) or _new_scoring_agg()
+        par = self.venue_par.get(key) or {"matches": 0, "runs": 0}
         return {
-            "venue_prior_matches": self.venue_matches.get(venue_id, 0),  # type: ignore[arg-type]
+            "venue_prior_matches": self.venue_matches.get(key, 0),
             "venue_prior_runs_per_legal_ball": _shrunk(
                 scoring["runs"],
                 scoring["legal"],
@@ -643,11 +656,15 @@ class _PriorState:
             ),
         }
 
-    def team_snapshot(self, batting_team: str, bowling_team: str) -> dict[str, Any]:
-        batting = self.team_batting.get(batting_team) or _new_scoring_agg()
-        bowling = self.team_bowling.get(bowling_team) or _new_scoring_agg()
+    def team_snapshot(
+        self, batting_team: str, bowling_team: str, competition_id: str = "ipl"
+    ) -> dict[str, Any]:
+        batting_key = (competition_id, batting_team)
+        bowling_key = (competition_id, bowling_team)
+        batting = self.team_batting.get(batting_key) or _new_scoring_agg()
+        bowling = self.team_bowling.get(bowling_key) or _new_scoring_agg()
         return {
-            "batting_team_prior_matches": self.team_matches.get(batting_team, 0),
+            "batting_team_prior_matches": self.team_matches.get(batting_key, 0),
             "batting_team_prior_runs_per_legal_ball": _shrunk(
                 batting["runs"],
                 batting["legal"],
@@ -660,7 +677,7 @@ class _PriorState:
                 self.prior("wicket_rate_per_legal_ball"),
                 _TEAM_SHRINKAGE_LEGAL_BALLS,
             ),
-            "bowling_team_prior_matches": self.team_matches.get(bowling_team, 0),
+            "bowling_team_prior_matches": self.team_matches.get(bowling_key, 0),
             "bowling_team_prior_runs_conceded_per_legal_ball": _shrunk(
                 bowling["runs"],
                 bowling["legal"],
@@ -683,6 +700,8 @@ class _PriorState:
         facts_list: list[dict[str, Any]],
     ) -> None:
         match_date = match["match_date"]
+        competition_id = match.get("competition_id") or "ipl"
+        venue_key = (competition_id, match["venue_id"])
         players: set[str] = set()
         first_innings_runs = 0
         first_innings_legal = 0
@@ -699,11 +718,15 @@ class _PriorState:
                 first_innings_runs += delivery["runs_total"]
                 first_innings_legal += int(bool(delivery["is_legal_delivery"]))
             self._apply_delivery(delivery, facts)
-            venue = self.venue_scoring[match["venue_id"]]
+            venue = self.venue_scoring[venue_key]
             self._apply_scoring(venue, delivery, facts)
             self._apply_scoring(self.global_scoring, delivery, facts)
-            self._apply_scoring(self.team_batting[delivery["innings_team"]], delivery, facts)
-            self._apply_scoring(self.team_bowling[delivery["bowling_team"]], delivery, facts)
+            self._apply_scoring(
+                self.team_batting[(competition_id, delivery["innings_team"])], delivery, facts
+            )
+            self._apply_scoring(
+                self.team_bowling[(competition_id, delivery["bowling_team"])], delivery, facts
+            )
         for player_id in players:
             self.player_matches[player_id] += 1
             self.player_last_match[player_id] = match_date
@@ -713,10 +736,10 @@ class _PriorState:
             while recent and recent[0] < cutoff:
                 recent.popleft()
         for team in teams:
-            self.team_matches[team] += 1
-        self.venue_matches[match["venue_id"]] += 1
+            self.team_matches[(competition_id, team)] += 1
+        self.venue_matches[venue_key] += 1
         if first_innings_legal >= _MIN_LEGAL_BALLS_FOR_PAR:
-            par = self.venue_par[match["venue_id"]]
+            par = self.venue_par[venue_key]
             par["matches"] += 1
             par["runs"] += first_innings_runs
             self.global_par["matches"] += 1
@@ -955,7 +978,9 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
     max_wickets = 2 if delivery["is_super_over"] else 10
     is_chase = delivery["target_runs"] is not None
     runs_required = max(delivery["target_runs"] - score, 0) if is_chase else None
+    competition_id = match.get("competition_id") or "ipl"
     return {
+        "competition": competition_id,
         "season_start_year": _season_start_year(match["season"]),
         "rules_version": match["rules_version"],
         "is_super_over": bool(delivery["is_super_over"]),
@@ -963,8 +988,8 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
         "over_number": delivery["over_index"] + 1,
         "ball_in_over": delivery["legal_balls_before_in_over"] + 1,
         "phase": phase,
-        "batting_team": delivery["innings_team"],
-        "bowling_team": delivery["bowling_team"],
+        "batting_team": team_key(competition_id, delivery["innings_team"]),
+        "bowling_team": team_key(competition_id, delivery["bowling_team"]),
         "toss_decision": match["toss_decision"],
         "batting_team_won_toss": match["toss_winner"] == delivery["innings_team"],
         "score_before": score,
@@ -993,12 +1018,9 @@ def _labels(delivery: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
         outcome_class = "no_ball"
     else:
         delivery_type = "legal"
-        if facts["wicket"]:
-            outcome_class = "wicket"
-        elif delivery["runs_total"] > 6:
-            outcome_class = "7+"
-        else:
-            outcome_class = str(delivery["runs_total"])
+        # 10-class target: rare 7+ run deliveries (overthrows; 15 in
+        # pooled pre-2026 data, none in IPL) fold into the 6 class.
+        outcome_class = "wicket" if facts["wicket"] else str(min(delivery["runs_total"], 6))
     return {
         "label_delivery_type": delivery_type,
         "label_is_wide": bool(delivery["is_wide"]),
@@ -1031,23 +1053,70 @@ def _validate_inputs(matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
         raise FeatureValidationError(f"deliveries reference unknown matches: {sorted(unknown)}")
 
 
-def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFrame:
-    """Build one point-in-time feature row per delivery, chronologically."""
+_COMPETITION_ID_BY_NAME = {c.name: c.competition_id for c in COMPETITIONS}
+_CHUNK_ROWS = 100_000
+_SCHEMA_OVERRIDES = {
+    "match_date": pl.Date,
+    "competition_id": pl.String,
+    "competition": pl.String,
+    "label_dismissal_kind": pl.String,
+    "label_delivery_type": pl.String,
+    "label_outcome_class": pl.String,
+    "phase": pl.String,
+    "rules_version": pl.String,
+    "toss_decision": pl.String,
+    "batting_team": pl.String,
+    "bowling_team": pl.String,
+}
+
+
+def _with_competition_id(matches: pl.DataFrame) -> pl.DataFrame:
+    """Add competition_id to pre-Milestone-8 tables (IPL-only) if absent."""
+
+    if "competition_id" in matches.columns:
+        return matches
+    if "competition" in matches.columns:
+        return matches.with_columns(
+            pl.col("competition")
+            .replace_strict(_COMPETITION_ID_BY_NAME, default="ipl")
+            .alias("competition_id")
+        )
+    return matches.with_columns(pl.lit("ipl").alias("competition_id"))
+
+
+def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
+    """Yield feature DataFrames in chronological chunks.
+
+    Chunking keeps the pooled build (about 2.5M deliveries) inside memory:
+    output rows are materialised 100k at a time and deliveries are sliced
+    per match from the columnar frame instead of dict-ified wholesale.
+    """
+
     _validate_inputs(matches, deliveries)
-    match_rows = (
-        matches.select(sorted(_REQUIRED_MATCH_COLUMNS)).sort(["match_date", "match_id"]).to_dicts()
+    matches = _with_competition_id(matches)
+    match_columns = sorted(_REQUIRED_MATCH_COLUMNS | {"competition_id"})
+    match_rows = matches.select(match_columns).sort(["match_date", "match_id"]).to_dicts()
+    ordered = deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS)).sort(
+        ["match_id", "innings_index", "delivery_index_in_innings"]
     )
-    deliveries_by_match: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    ordered_deliveries = (
-        deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS))
-        .sort(["match_id", "innings_index", "delivery_index_in_innings"])
-        .to_dicts()
-    )
-    for delivery in ordered_deliveries:
-        deliveries_by_match[delivery["match_id"]].append(delivery)
+    match_id_values = ordered["match_id"].to_list()
+    slices: dict[str, tuple[int, int]] = {}
+    start = 0
+    for i in range(1, len(match_id_values) + 1):
+        if i == len(match_id_values) or match_id_values[i] != match_id_values[start]:
+            slices[match_id_values[start]] = (start, i)
+            start = i
+    del match_id_values
+
+    def deliveries_for(match_id: str) -> list[dict[str, Any]]:
+        bounds = slices.get(match_id)
+        if bounds is None:
+            return []
+        return ordered.slice(bounds[0], bounds[1] - bounds[0]).to_dicts()
 
     prior = _PriorState()
     output: list[dict[str, Any]] = []
+    columns = KEY_COLUMNS + FEATURE_COLUMNS + LABEL_COLUMNS
     index = 0
     while index < len(match_rows):
         match_date = match_rows[index]["match_date"]
@@ -1059,19 +1128,24 @@ def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFr
         batter_cache: dict[str, dict[str, Any]] = {}
         bowler_cache: dict[str, dict[str, Any]] = {}
         matchup_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        venue_cache: dict[str, dict[str, Any]] = {}
-        team_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        venue_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        team_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        batch_deliveries: dict[str, list[dict[str, Any]]] = {}
         batch_facts: dict[str, list[dict[str, Any]]] = {}
         for match in batch:
+            competition_id = match.get("competition_id") or "ipl"
             state = _MatchState()
+            match_deliveries = deliveries_for(match["match_id"])
+            batch_deliveries[match["match_id"]] = match_deliveries
             match_facts: list[dict[str, Any]] = []
             batch_facts[match["match_id"]] = match_facts
-            for delivery in deliveries_by_match.get(match["match_id"], []):
+            for delivery in match_deliveries:
                 facts = _delivery_facts(delivery)
                 match_facts.append(facts)
                 row: dict[str, Any] = {
                     "delivery_id": delivery["delivery_id"],
                     "match_id": delivery["match_id"],
+                    "competition_id": competition_id,
                     "match_date": match_date,
                     "innings_index": delivery["innings_index"],
                     "delivery_index_in_innings": delivery["delivery_index_in_innings"],
@@ -1091,43 +1165,49 @@ def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFr
                 matchup_key = (striker_id, bowler_id)
                 if matchup_key not in matchup_cache:
                     matchup_cache[matchup_key] = prior.matchup_snapshot(striker_id, bowler_id)
-                if match["venue_id"] not in venue_cache:
-                    venue_cache[match["venue_id"]] = prior.venue_snapshot(match["venue_id"])
-                team_key = (delivery["innings_team"], delivery["bowling_team"])
-                if team_key not in team_cache:
-                    team_cache[team_key] = prior.team_snapshot(*team_key)
+                venue_key = (competition_id, match["venue_id"])
+                if venue_key not in venue_cache:
+                    venue_cache[venue_key] = prior.venue_snapshot(match["venue_id"], competition_id)
+                team_key_ = (
+                    competition_id,
+                    delivery["innings_team"],
+                    delivery["bowling_team"],
+                )
+                if team_key_ not in team_cache:
+                    team_cache[team_key_] = prior.team_snapshot(
+                        delivery["innings_team"], delivery["bowling_team"], competition_id
+                    )
                 row.update(batter_cache[striker_id])
                 row.update(bowler_cache[bowler_id])
                 row.update(matchup_cache[matchup_key])
-                row.update(venue_cache[match["venue_id"]])
-                row.update(team_cache[team_key])
+                row.update(venue_cache[venue_key])
+                row.update(team_cache[team_key_])
                 row.update(_labels(delivery, facts))
                 output.append(row)
                 state.apply(delivery, facts)
+            if len(output) >= _CHUNK_ROWS:
+                yield pl.DataFrame(
+                    output, infer_schema_length=None, schema_overrides=_SCHEMA_OVERRIDES
+                ).select(columns)
+                output = []
         for match in batch:
             prior.apply_match(
                 match,
-                deliveries_by_match.get(match["match_id"], []),
+                batch_deliveries.get(match["match_id"], []),
                 batch_facts[match["match_id"]],
             )
-
-    columns = KEY_COLUMNS + FEATURE_COLUMNS + LABEL_COLUMNS
     if output:
-        # Pin string/date types so a column that is all-null in a small
-        # input (e.g. no dismissals yet) does not become Null-typed.
-        frame = pl.DataFrame(
-            output,
-            infer_schema_length=None,
-            schema_overrides={
-                "match_date": pl.Date,
-                "label_dismissal_kind": pl.String,
-                "label_delivery_type": pl.String,
-                "label_outcome_class": pl.String,
-                "phase": pl.String,
-                "rules_version": pl.String,
-                "toss_decision": pl.String,
-            },
+        yield pl.DataFrame(
+            output, infer_schema_length=None, schema_overrides=_SCHEMA_OVERRIDES
         ).select(columns)
+
+
+def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFrame:
+    """Build one point-in-time feature row per delivery, chronologically."""
+    chunks = list(_feature_chunks(matches, deliveries))
+    columns = KEY_COLUMNS + FEATURE_COLUMNS + LABEL_COLUMNS
+    if chunks:
+        frame = pl.concat(chunks, how="vertical")
     else:
         frame = pl.DataFrame({column: [] for column in columns})
     if frame.height != deliveries.height:
@@ -1143,21 +1223,57 @@ def build_features_from_parquet(
     input_dir: str | Path = "data/processed",
     output_dir: str | Path = "data/processed",
 ) -> dict[str, Any]:
-    """Read canonical Parquet tables and write features plus a build report."""
+    """Read canonical Parquet tables and write features plus a build report.
+
+    Streams feature chunks to part files and sinks them into one Parquet so
+    the pooled build never holds every feature row in memory at once.
+    """
+    import shutil
+
     input_path, output_path = Path(input_dir), Path(output_dir)
     matches = pl.read_parquet(input_path / "matches.parquet")
     deliveries = pl.read_parquet(input_path / "deliveries.parquet")
-    features = build_features(matches, deliveries)
     output_path.mkdir(parents=True, exist_ok=True)
-    features.write_parquet(output_path / "features.parquet")
-    null_counts = features.select(FEATURE_COLUMNS).null_count().row(0, named=True)
+    parts_dir = output_path / ".features_parts"
+    if parts_dir.exists():
+        shutil.rmtree(parts_dir)
+    parts_dir.mkdir(parents=True)
+    rows = 0
+    try:
+        for i, chunk in enumerate(_feature_chunks(matches, deliveries)):
+            chunk.write_parquet(parts_dir / f"part-{i:05d}.parquet", compression="zstd")
+            rows += chunk.height
+        if rows != deliveries.height:
+            raise FeatureValidationError(f"feature rows {rows} != deliveries {deliveries.height}")
+        lazy = pl.scan_parquet(str(parts_dir / "*.parquet"))
+        lazy.sink_parquet(output_path / "features.parquet", compression="zstd")
+        null_counts = lazy.select(FEATURE_COLUMNS).null_count().collect().row(0, named=True)
+        date_bounds = lazy.select(
+            pl.col("match_date").min().alias("date_min"),
+            pl.col("match_date").max().alias("date_max"),
+        ).collect()
+        competitions = (
+            lazy.group_by("competition_id")
+            .agg(pl.len().alias("deliveries"), pl.col("match_id").n_unique().alias("matches"))
+            .sort("competition_id")
+            .collect()
+        )
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
     report: dict[str, Any] = {
-        "rows": features.height,
+        "rows": rows,
         "matches": matches.height,
         "feature_columns": len(FEATURE_COLUMNS),
         "label_columns": len(LABEL_COLUMNS),
-        "date_min": str(features["match_date"].min()) if features.height else None,
-        "date_max": str(features["match_date"].max()) if features.height else None,
+        "date_min": str(date_bounds["date_min"][0]) if rows else None,
+        "date_max": str(date_bounds["date_max"][0]) if rows else None,
+        "competitions": {
+            row["competition_id"]: {
+                "deliveries": row["deliveries"],
+                "matches": row["matches"],
+            }
+            for row in competitions.iter_rows(named=True)
+        },
         "feature_null_counts": {column: count for column, count in null_counts.items() if count},
         "output": str(output_path / "features.parquet"),
     }

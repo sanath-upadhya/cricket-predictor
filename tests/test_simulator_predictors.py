@@ -225,6 +225,7 @@ def test_neural_predictor_tiny_model() -> None:
         "venue_id": build_vocab([context.venue_id]),
         "batting_team": build_vocab([context.batting_team]),
         "bowling_team": build_vocab([context.bowling_team]),
+        "competition": build_vocab([context.competition]),
     }
     model = _build_model(
         len(encoder.feature_names_),

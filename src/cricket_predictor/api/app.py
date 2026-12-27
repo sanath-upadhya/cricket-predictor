@@ -46,6 +46,7 @@ SIM_TIMEOUT_SECONDS = float(os.environ.get("CRICKET_SIM_TIMEOUT_SECONDS", "120")
 
 
 class NextBallRequest(BaseModel):
+    competition: str = "ipl"
     batting_team: str
     bowling_team: str
     striker_id: str
@@ -93,6 +94,7 @@ class BowlerFigures(BaseModel):
 
 
 class SimulateRequest(BaseModel):
+    competition: str = "ipl"
     batting_team: str
     bowling_team: str
     batting_order: list[str] = Field(min_length=2, max_length=11)
@@ -197,7 +199,7 @@ def create_app(
         loaded = state["service"] is not None
         return {
             "status": "ok" if loaded or state["load_error"] is None else "degraded",
-            "model_version": MODEL_VERSION,
+            "model_version": (state["service"].model_version if loaded else MODEL_VERSION),
             "bundle_loaded": loaded,
         }
 
@@ -233,7 +235,19 @@ def create_app(
     async def live_matches() -> dict[str, Any]:
         if not live_enabled():
             return {"available": False, "error": "Live feed disabled.", "data": None}
-        return await asyncio.to_thread(live.list_matches)
+        payload = await asyncio.to_thread(live.list_matches)
+        # Intersect with the served bundle: an older (v2 IPL-only) bundle
+        # must not badge non-IPL matches as prediction-available.
+        if state["service"] is not None and payload.get("data"):
+            supported = state["service"].supported_competitions
+            for match in payload["data"] if isinstance(payload["data"], list) else []:
+                cid = match.get("competition_id")
+                if match.get("predictions_available") and cid not in supported:
+                    match["predictions_available"] = False
+                    match["predictions_reason"] = (
+                        "Predictions are not available for this competition in the served bundle."
+                    )
+        return payload
 
     @app.get("/api/live/matches/{match_id}")
     async def live_match(match_id: str) -> dict[str, Any]:

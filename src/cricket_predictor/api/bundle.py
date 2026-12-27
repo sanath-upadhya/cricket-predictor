@@ -1,4 +1,23 @@
-"""Serving-bundle builder (Milestone 7).
+"""Serving-bundle builder (Milestones 7-8).
+
+Bundle format v3 (Milestone 8, pooled men's T20):
+
+    <bundle>/
+      manifest.json
+      models/pooled/{encoder,vocabs,metrics}.json + full_seed*.pt
+      models/ipl/...            only in the dual-bundle design (IPL gate
+                                failed): copied from the previous bundle
+      state/pooled/snapshots.{npz,index.json}   end-2025 prior snapshots,
+                                venue/team split per competition context
+      state/ipl/snapshots.*     dual only, copied from previous bundle
+      state/event_table.npz
+      data/metadata.json        competitions/teams/squads/players/venues
+
+The loader also accepts format v2 (IPL-only) bundles, so the new image
+can deploy before the new bundle is swapped in, and rolling back is
+just restoring the previous bundle directory.
+
+Legacy v2 layout (Milestone 7):
 
 The bundle is everything the web app needs at runtime, produced once
 from the existing pipeline artifacts and never committed to the
@@ -41,7 +60,7 @@ from cricket_predictor.api.report_data import MODEL_VERSION
 
 SEALED_FROM = date(2026, 1, 1)
 SNAPSHOT_AS_OF = date(2026, 1, 1)
-BUNDLE_FORMAT_VERSION = 2
+BUNDLE_FORMAT_VERSION = 3
 UNKNOWN_KEY = "__unknown__"
 
 REQUIRED_FILES = (
@@ -111,6 +130,7 @@ def _build_metadata(
             teams[row[side]] = {
                 "name": row[side],
                 "last_season": row["season"],
+                "last_seen": str(row["match_date"]),
                 "squad": [
                     {"player_id": pid, "name": pname}
                     for pid, pname in zip(
@@ -137,14 +157,18 @@ def _build_metadata(
             {"venue_id": row["venue_id"], "name": row["venue_name"], "city": row["city"]}
             for row in venues.sort("venue_name").to_dicts()
         ],
-        "teams": sorted(teams.values(), key=lambda t: (t["last_season"], t["name"]), reverse=True),
+        "teams": sorted(
+            teams.values(),
+            key=lambda t: (t.get("last_seen", t["last_season"]), t["name"]),
+            reverse=True,
+        ),
         "seasons": sorted(set(matches["season"].to_list())),
         "default_sims": 2000,
         "max_sims": 5000,
     }
 
 
-def build_bundle(
+def _build_legacy_bundle(
     data_dir: str | Path = "data/processed",
     artifact_dir: str | Path = "artifacts/milestone-4",
     output_dir: str | Path = "artifacts/serving-bundle",
@@ -217,8 +241,34 @@ def build_bundle(
         )
         .filter(pl.col("last_seen_date").is_not_null())
     )
-    venues = pl.read_parquet(data / "venues.parquet").select("venue_id", "venue_name", "city")
+    # Venues filtered to pre-2026 matches: a venue first seen in the
+    # sealed season must not appear in metadata.
+    venues = (
+        pl.read_parquet(data / "venues.parquet")
+        .select("venue_id", "venue_name", "city")
+        .filter(pl.col("venue_id").is_in(matches["venue_id"].unique().to_list()))
+    )
 
+    # Refuse path overlaps before deleting anything: output must not be
+    # (or contain / be contained by) the data, artifact or previous
+    # bundle directories.
+    resolved_output = output.resolve()
+    for label, other in (
+        ("data-dir", data),
+        ("artifact-dir", artifacts),
+    ):
+        if other is None:
+            continue
+        resolved_other = other.resolve()
+        if (
+            resolved_output == resolved_other
+            or resolved_output.is_relative_to(resolved_other)
+            or resolved_other.is_relative_to(resolved_output)
+        ):
+            raise BundleError(
+                f"build-bundle output {output} overlaps {label} {other}; "
+                "choose a separate output directory."
+            )
     if output.exists():
         shutil.rmtree(output)
     for sub in ("model", "state", "data"):
@@ -344,7 +394,7 @@ def build_bundle(
                 "sha256": _sha256(path),
             }
     manifest = {
-        "bundle_format_version": BUNDLE_FORMAT_VERSION,
+        "bundle_format_version": 2,
         "model_version": MODEL_VERSION,
         "built_at": datetime.now(UTC).isoformat(),
         "snapshot_as_of": "2026-01-01 (all data through the 2025 season)",
@@ -371,8 +421,66 @@ def build_bundle(
 
 
 def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Validate a bundle directory and return its manifest."""
+    """Validate a bundle directory (format v2 or v3) and return its manifest."""
     bundle = Path(bundle_dir)
+    manifest_path = bundle / "manifest.json"
+    if not manifest_path.is_file():
+        raise BundleError(
+            f"Serving bundle at {bundle} is missing ['manifest.json']. Build it with "
+            "`cricket-predictor build-bundle` (see DEPLOYMENT.md) and point "
+            "CRICKET_BUNDLE_DIR at the result."
+        )
+    manifest = json.loads(manifest_path.read_text())
+    version = manifest.get("bundle_format_version", 2)
+    if version not in (2, 3):
+        raise BundleError(
+            f"Serving bundle at {bundle} has unsupported bundle_format_version "
+            f"{version!r} (this image reads v2 and v3); deploy a newer image "
+            "or restore the previous bundle."
+        )
+    if version == 3:
+        # Manifest is authoritative: a dual bundle must carry the IPL
+        # route, and a non-dual bundle must not carry a stray one. Silent
+        # fallback would defeat the IPL non-inferiority gate.
+        dual = manifest.get("dual_bundle")
+        if not isinstance(dual, bool):
+            raise BundleError(
+                f"Serving bundle at {bundle} manifest lacks a boolean dual_bundle flag."
+            )
+        required = [
+            "models/pooled/encoder.json",
+            "models/pooled/vocabs.json",
+            "models/pooled/metrics.json",
+            "state/pooled/snapshots.npz",
+            "state/pooled/snapshots_index.json",
+            "state/event_table.npz",
+            "data/metadata.json",
+        ]
+        if dual:
+            required += [
+                "models/ipl/encoder.json",
+                "models/ipl/vocabs.json",
+                "models/ipl/metrics.json",
+                "state/ipl/snapshots.npz",
+                "state/ipl/snapshots_index.json",
+            ]
+        elif (bundle / "models" / "ipl").exists() or (bundle / "state" / "ipl").exists():
+            raise BundleError(
+                f"Serving bundle at {bundle} is non-dual in its manifest but "
+                "carries an IPL route; rebuild it."
+            )
+        missing = [name for name in required if not (bundle / name).is_file()]
+        if missing:
+            raise BundleError(f"Serving bundle at {bundle} is missing {missing}.")
+        if not sorted((bundle / "models" / "pooled").glob("full_seed*.pt")):
+            raise BundleError(f"Serving bundle at {bundle} has no pooled checkpoints; rebuild it.")
+        if dual and not sorted((bundle / "models" / "ipl").glob("full_seed*.pt")):
+            raise BundleError(f"Serving bundle at {bundle} has no IPL checkpoints; rebuild it.")
+        return manifest
+    if (bundle / "models" / "pooled").exists():
+        raise BundleError(
+            f"Serving bundle at {bundle} has a v2 manifest but carries a pooled route; rebuild it."
+        )
     missing = [name for name in REQUIRED_FILES if not (bundle / name).is_file()]
     if missing:
         raise BundleError(
@@ -380,10 +488,374 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             "`cricket-predictor build-bundle` (see DEPLOYMENT.md) and point "
             "CRICKET_BUNDLE_DIR at the result."
         )
-    manifest = json.loads((bundle / "manifest.json").read_text())
     if not sorted((bundle / "model").glob("full_seed*.pt")):
         raise BundleError(
             f"Serving bundle at {bundle} has no model checkpoints under model/; "
             "rebuild it with `cricket-predictor build-bundle`."
         )
     return manifest
+
+
+def _build_pooled_metadata(
+    matches: pl.DataFrame,
+    deliveries: pl.DataFrame,
+    players: pl.DataFrame,
+    venues: pl.DataFrame,
+    model_version: str,
+) -> dict[str, Any]:
+    from cricket_predictor.competitions import COMPETITIONS
+
+    base = _build_metadata(matches, deliveries, players, venues)
+    venue_by_id = {row["venue_id"]: row for row in venues.to_dicts()}
+    competitions = []
+    for competition in COMPETITIONS:
+        comp_matches = matches.filter(pl.col("competition_id") == competition.competition_id)
+        if comp_matches.height == 0:
+            continue
+        teams: dict[str, dict[str, Any]] = {}
+        venue_ids: set[str] = set()
+        for row in comp_matches.sort("match_date").to_dicts():
+            venue_ids.add(row["venue_id"])
+            for side in ("team_1", "team_2"):
+                teams[row[side]] = {
+                    "name": row[side],
+                    "last_season": row["season"],
+                    "last_seen": str(row["match_date"]),
+                    "squad": [
+                        {"player_id": pid, "name": pname}
+                        for pid, pname in zip(
+                            row[f"{side}_player_ids"] or [],
+                            row[f"{side}_player_names"] or [],
+                            strict=False,
+                        )
+                    ],
+                }
+        competitions.append(
+            {
+                "competition_id": competition.competition_id,
+                "name": competition.name,
+                "matches": comp_matches.height,
+                "teams": sorted(
+                    teams.values(),
+                    key=lambda t: (t.get("last_seen", t["last_season"]), t["name"]),
+                    reverse=True,
+                ),
+                "venues": sorted(
+                    (
+                        {
+                            "venue_id": venue_id,
+                            "name": venue_by_id[venue_id]["venue_name"],
+                            "city": venue_by_id[venue_id]["city"],
+                        }
+                        for venue_id in venue_ids
+                        if venue_id in venue_by_id
+                    ),
+                    key=lambda v: v["name"],
+                ),
+            }
+        )
+    base.update(
+        {
+            "model_version": model_version,
+            "snapshot_as_of": "end of 2025 (all men's T20)",
+            "competitions": competitions,
+        }
+    )
+    return base
+
+
+def _write_pooled_snapshots(
+    output: Path,
+    matches: pl.DataFrame,
+    deliveries: pl.DataFrame,
+    player_ids: list[str],
+) -> dict[str, Any]:
+    """End-2025 prior snapshots; venue/team split by competition context.
+
+    Splitting venue and team priors into separate matrices avoids the
+    venue x batting-team x bowling-team cartesian product, which explodes
+    across 18 competitions.
+    """
+
+    from cricket_predictor.simulator.snapshots import (
+        BATTER_SNAPSHOT_COLUMNS,
+        BOWLER_SNAPSHOT_COLUMNS,
+        MATCHUP_SNAPSHOT_COLUMNS,
+        snapshot_provider_as_of,
+    )
+
+    venue_columns = [
+        "venue_prior_matches",
+        "venue_prior_runs_per_legal_ball",
+        "venue_prior_wicket_rate_per_legal_ball",
+        "venue_prior_first_innings_runs",
+    ]
+    batting_columns = [
+        "batting_team_prior_matches",
+        "batting_team_prior_runs_per_legal_ball",
+        "batting_team_prior_wicket_rate_per_legal_ball",
+    ]
+    bowling_columns = [
+        "bowling_team_prior_matches",
+        "bowling_team_prior_runs_conceded_per_legal_ball",
+        "bowling_team_prior_wicket_rate_per_legal_ball",
+    ]
+    provider = snapshot_provider_as_of(matches, deliveries, SNAPSHOT_AS_OF)
+    prior = provider._prior  # noqa: SLF001 - same package, exact snapshots
+    batter_keys = [UNKNOWN_KEY, *player_ids]
+    bowler_keys = [UNKNOWN_KEY, *player_ids]
+    batter_snaps = [prior.batter_snapshot(key, SNAPSHOT_AS_OF) for key in batter_keys]
+    bowler_snaps = [prior.bowler_snapshot(key, SNAPSHOT_AS_OF) for key in bowler_keys]
+    matchup_pairs = sorted(pair for pair, agg in prior.matchup.items() if agg["balls"] > 0)
+    matchup_snaps = [prior.matchup_snapshot(b, w) for b, w in matchup_pairs]
+    default_matchup = prior.matchup_snapshot(UNKNOWN_KEY, UNKNOWN_KEY)
+    venue_keys = [[UNKNOWN_KEY, UNKNOWN_KEY]] + [
+        [competition_id, venue_id] for competition_id, venue_id in sorted(prior.venue_matches)
+    ]
+    venue_snaps = [
+        prior.venue_snapshot(None if venue_id == UNKNOWN_KEY else venue_id, competition_id)
+        for competition_id, venue_id in venue_keys
+    ]
+    team_keys = [[UNKNOWN_KEY, UNKNOWN_KEY]] + [
+        [competition_id, team] for competition_id, team in sorted(prior.team_matches)
+    ]
+    batting_snaps = [
+        prior.team_snapshot(team, UNKNOWN_KEY, competition_id) for competition_id, team in team_keys
+    ]
+    bowling_snaps = [
+        prior.team_snapshot(UNKNOWN_KEY, team, competition_id) for competition_id, team in team_keys
+    ]
+    state_dir = output / "state" / "pooled"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        state_dir / "snapshots.npz",
+        batter=_matrix(batter_snaps, BATTER_SNAPSHOT_COLUMNS),
+        bowler=_matrix(bowler_snaps, BOWLER_SNAPSHOT_COLUMNS),
+        matchup=_matrix([default_matchup, *matchup_snaps], MATCHUP_SNAPSHOT_COLUMNS),
+        venue=_matrix(venue_snaps, venue_columns),
+        team_batting=_matrix(batting_snaps, batting_columns),
+        team_bowling=_matrix(bowling_snaps, bowling_columns),
+    )
+    (state_dir / "snapshots_index.json").write_text(
+        json.dumps(
+            {
+                "batter_columns": BATTER_SNAPSHOT_COLUMNS,
+                "bowler_columns": BOWLER_SNAPSHOT_COLUMNS,
+                "matchup_columns": MATCHUP_SNAPSHOT_COLUMNS,
+                "venue_columns": venue_columns,
+                "team_batting_columns": batting_columns,
+                "team_bowling_columns": bowling_columns,
+                "batter_keys": batter_keys,
+                "bowler_keys": bowler_keys,
+                "matchup_keys": [[b, w] for b, w in matchup_pairs],
+                "venue_keys": venue_keys,
+                "team_keys": team_keys,
+                "unknown_key": UNKNOWN_KEY,
+            },
+            sort_keys=True,
+        )
+    )
+    return {
+        "matchup_pairs": len(matchup_pairs),
+        "venue_contexts": len(venue_keys) - 1,
+        "team_contexts": len(team_keys) - 1,
+    }
+
+
+def build_pooled_bundle(
+    data_dir: str | Path = "data/processed-t20",
+    artifact_dir: str | Path = "artifacts/milestone-8",
+    output_dir: str | Path = "artifacts/serving-bundle",
+    *,
+    ipl_bundle_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build bundle format v3 from Milestone 8 pooled artifacts.
+
+    Dual design: when the pooled model failed the IPL gate
+    (``metrics.json`` shipping.dual_bundle), ``ipl_bundle_dir`` must point
+    at the previous v2 bundle; its IPL model + snapshots are copied in and
+    IPL requests route to it. 2026 is filtered from every input.
+    """
+
+    from cricket_predictor.simulator.engine import EVENT_FIELDS, EventTable
+
+    data, artifacts, output = Path(data_dir), Path(artifact_dir), Path(output_dir)
+    metrics_path = artifacts / "metrics.json"
+    if not metrics_path.is_file():
+        raise BundleError(f"{metrics_path} not found; run `cricket-predictor train-pooled` first")
+    metrics = json.loads(metrics_path.read_text())
+    shipping = metrics.get("shipping", {})
+    variant = shipping.get("variant", "all")
+    dual = bool(shipping.get("dual_bundle"))
+    if dual and ipl_bundle_dir is None:
+        raise BundleError(
+            "Pooled model failed the IPL gate (dual-bundle design): pass "
+            "--ipl-bundle-dir pointing at the previous IPL-only bundle."
+        )
+    variant_dir = artifacts / variant
+    for required in ("encoder.json", "vocabs.json"):
+        if not (variant_dir / required).is_file():
+            raise BundleError(f"{variant_dir / required} not found; rerun train-pooled")
+    seeds = [run["seed"] for run in metrics["variants"][variant]["final_runs"]]
+    checkpoints = [variant_dir / f"full_seed{seed}.pt" for seed in seeds]
+    for checkpoint in checkpoints:
+        if not checkpoint.is_file():
+            raise BundleError(f"{checkpoint} not found; rerun train-pooled")
+
+    matches = pl.read_parquet(data / "matches.parquet").filter(pl.col("match_date") < SEALED_FROM)
+    deliveries = pl.read_parquet(data / "deliveries.parquet").filter(
+        pl.col("match_date") < SEALED_FROM
+    )
+    last_seen: dict[str, date] = {}
+    for row in matches.select("match_date", "team_1_player_ids", "team_2_player_ids").to_dicts():
+        for side in ("team_1_player_ids", "team_2_player_ids"):
+            for player_id in row[side] or []:
+                if row["match_date"] > last_seen.get(player_id, date.min):
+                    last_seen[player_id] = row["match_date"]
+    players = (
+        pl.read_parquet(data / "players.parquet")
+        .filter(pl.col("first_seen_date") < SEALED_FROM)
+        .select("player_id", "display_name", "first_seen_date")
+        .with_columns(
+            pl.col("player_id")
+            .replace_strict(last_seen, default=None, return_dtype=pl.Date)
+            .alias("last_seen_date")
+        )
+        .filter(pl.col("last_seen_date").is_not_null())
+    )
+    # Venues filtered to pre-2026 matches: a venue first seen in the
+    # sealed season must not appear in metadata.
+    venues = (
+        pl.read_parquet(data / "venues.parquet")
+        .select("venue_id", "venue_name", "city")
+        .filter(pl.col("venue_id").is_in(matches["venue_id"].unique().to_list()))
+    )
+
+    # Refuse path overlaps before deleting anything: output must not be
+    # (or contain / be contained by) the data, artifact or previous
+    # bundle directories.
+    resolved_output = output.resolve()
+    for label, other in (
+        ("data-dir", data),
+        ("artifact-dir", artifacts),
+        ("ipl-bundle-dir", Path(ipl_bundle_dir) if ipl_bundle_dir else None),
+    ):
+        if other is None:
+            continue
+        resolved_other = other.resolve()
+        if (
+            resolved_output == resolved_other
+            or resolved_output.is_relative_to(resolved_other)
+            or resolved_other.is_relative_to(resolved_output)
+        ):
+            raise BundleError(
+                f"build-bundle output {output} overlaps {label} {other}; "
+                "choose a separate output directory."
+            )
+    if dual:
+        previous_manifest = check_bundle(Path(ipl_bundle_dir))  # type: ignore[arg-type]
+        if previous_manifest.get("bundle_format_version", 2) != 2:
+            raise BundleError("--ipl-bundle-dir must point at the previous v2 IPL bundle.")
+    if output.exists():
+        shutil.rmtree(output)
+    model_dir = output / "models" / "pooled"
+    model_dir.mkdir(parents=True)
+    (output / "state").mkdir(parents=True)
+    (output / "data").mkdir(parents=True)
+    shutil.copyfile(variant_dir / "encoder.json", model_dir / "encoder.json")
+    shutil.copyfile(variant_dir / "vocabs.json", model_dir / "vocabs.json")
+    for checkpoint in checkpoints:
+        shutil.copyfile(checkpoint, model_dir / checkpoint.name)
+    variant_metrics = {
+        "variant": variant,
+        "tabular_dim": metrics["variants"][variant]["tabular_dim"],
+        "vocab_sizes": metrics["variants"][variant]["vocab_sizes"],
+        "config": metrics["config"],
+        "final_runs": metrics["variants"][variant]["final_runs"],
+    }
+    (model_dir / "metrics.json").write_text(json.dumps(variant_metrics, indent=2, sort_keys=True))
+
+    if dual:
+        previous = Path(ipl_bundle_dir)  # type: ignore[arg-type]
+        ipl_model = output / "models" / "ipl"
+        ipl_model.mkdir(parents=True)
+        for name in ("encoder.json", "vocabs.json", "metrics.json"):
+            shutil.copyfile(previous / "model" / name, ipl_model / name)
+        for checkpoint in sorted((previous / "model").glob("full_seed*.pt")):
+            shutil.copyfile(checkpoint, ipl_model / checkpoint.name)
+        ipl_state = output / "state" / "ipl"
+        ipl_state.mkdir(parents=True)
+        for name in ("snapshots.npz", "snapshots_index.json"):
+            shutil.copyfile(previous / "state" / name, ipl_state / name)
+
+    snapshot_rows = _write_pooled_snapshots(
+        output, matches, deliveries, players["player_id"].to_list()
+    )
+    event_table = EventTable.from_deliveries(deliveries, max_match_date=date(2025, 1, 1))
+    np.savez_compressed(
+        output / "state" / "event_table.npz",
+        **{
+            f"{class_index}:{field}": event_table._events[class_index][field]
+            for class_index in event_table._events
+            for field in EVENT_FIELDS
+        },
+    )
+    model_version = "m8-pooled-t20-dual-v1" if dual else "m8-pooled-t20-v1"
+    metadata = _build_pooled_metadata(matches, deliveries, players, venues, model_version)
+    (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
+
+    files = {}
+    for path in sorted(output.rglob("*")):
+        if path.is_file():
+            files[str(path.relative_to(output))] = {
+                "bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
+    manifest = {
+        "bundle_format_version": BUNDLE_FORMAT_VERSION,
+        "model_version": model_version,
+        "pooled_variant": variant,
+        "dual_bundle": dual,
+        "competitions": [c["competition_id"] for c in metadata["competitions"]],
+        "built_at": datetime.now(UTC).isoformat(),
+        "snapshot_as_of": "2026-01-01 (all data through calendar 2025)",
+        "sealed_season_excluded": 2026,
+        "rows": {
+            "matches": matches.height,
+            "deliveries": deliveries.height,
+            "players": players.height,
+            "venues": venues.height,
+            **snapshot_rows,
+        },
+        "files": files,
+        "total_bytes": sum(entry["bytes"] for entry in files.values()),
+    }
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    return {
+        "output_dir": str(output),
+        "model_version": model_version,
+        "pooled_variant": variant,
+        "dual_bundle": dual,
+        "rows": manifest["rows"],
+        "total_bytes": manifest["total_bytes"],
+        "files": sorted(files),
+    }
+
+
+def build_bundle(
+    data_dir: str | Path = "data/processed",
+    artifact_dir: str | Path = "artifacts/milestone-4",
+    output_dir: str | Path = "artifacts/serving-bundle",
+    *,
+    ipl_bundle_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a serving bundle; pooled artifacts produce format v3."""
+
+    metrics_path = Path(artifact_dir) / "metrics.json"
+    if metrics_path.is_file():
+        metrics = json.loads(metrics_path.read_text())
+        if "shipping" in metrics and "variants" in metrics and "all" in metrics["variants"]:
+            return build_pooled_bundle(
+                data_dir, artifact_dir, output_dir, ipl_bundle_dir=ipl_bundle_dir
+            )
+    return _build_legacy_bundle(data_dir, artifact_dir, output_dir)

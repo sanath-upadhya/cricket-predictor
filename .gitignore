@@ -11,8 +11,11 @@ __pycache__/
 data/raw/*
 !data/raw/.gitkeep
 !data/raw/source_manifest.json
+!data/raw/t20_source_manifest.json
 data/processed/*
 !data/processed/.gitkeep
+data/processed-t20/*
+!data/processed-t20/.gitkeep
 artifacts/*
 !artifacts/.gitkeep
 *.egg-info/
