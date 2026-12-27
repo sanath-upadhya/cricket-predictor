@@ -7,9 +7,11 @@ forwards the subdomain to it. Hold'em is 3000, Churn of Ages 3200, the contact
 sender 3300; **Cricket Predictor is 3400**.
 
 Prerequisites: the Milestone 7 PR in `cricket-predictor` and the cricket site
-PR in `server-edge` are merged. You need SSH access to the server (root, as
-with the other apps) and access to the Cloudflare DNS settings for
-sanathupadhya.com. The only placeholder below is `<server>` (your SSH host).
+PR in `server-edge` are merged. You need SSH access to the server and access
+to the Cloudflare DNS settings for sanathupadhya.com. The only placeholder
+below is `<server>` (your SSH host). Server access follows your usual
+pattern: connect as `sanath@<server>`, then `sudo -i` on the box for root
+work — nothing below logs in as root directly.
 
 ## 1. DNS
 
@@ -28,49 +30,68 @@ answer Let's Encrypt's checks itself):
 dig +short cricket.sanathupadhya.com
 ```
 
-## 2. Build the serving bundle (on your Mac)
+## 2. Get the serving bundle
 
 The bundle (model weights, fitted encoder/vocabularies, end-of-2025 player
 snapshots, simulator event table, picker metadata) is **not** in the public
-repo and is not baked into the Docker image. Build it where the pipeline
-artifacts already are — your Mac checkout with `data/processed/` and
-`artifacts/milestone-4/` present:
+repo and is not baked into the Docker image. It can only be built where the
+pipeline artifacts already are (`data/processed/` and
+`artifacts/milestone-4/` present, with the project's `.venv`) — a fresh
+clone has neither, so `build-bundle` will not run there:
 
 ```bash
-cd ~/path/to/cricket-predictor   # your local checkout
+cd ~/path/to/cricket-predictor   # a checkout WITH pipeline artifacts
 git pull --ff-only origin main
 .venv/bin/cricket-predictor build-bundle
 du -sh artifacts/serving-bundle
 ```
 
-Expected: about **3.7 MB**, built in well under a minute. (Building on the
-server instead would mean running the whole data + training pipeline there;
-don't.) The bundle contains no 2026 data — that season is the sealed final
-test, and the builder filters it out of every input.
+Expected: about **3.7 MB**, built in well under a minute. If you don't have
+such a checkout handy, use a prebuilt bundle supplied as a zip instead
+(unzip it so you have an `artifacts/serving-bundle/` directory) — that is
+how the first production deploy was done. (Building on the server instead
+would mean running the whole data + training pipeline there; don't.) The
+bundle contains no 2026 data — that season is the sealed final test, and
+the builder filters it out of every input.
 
 ## 3. Clone the app on the server and copy the bundle up
 
+From your Mac, copy the bundle to `/tmp` as `sanath`:
+
 ```bash
-ssh root@<server>
+scp -r artifacts/serving-bundle sanath@<server>:/tmp/
+```
+
+Then on the server, as root via `sudo -i`, clone and move it into place:
+
+```bash
+ssh sanath@<server>
+sudo -i
 git clone https://github.com/sanath-upadhya/cricket-predictor.git /opt/cricket
 mkdir -p /opt/cricket/artifacts
-exit
+mv /tmp/serving-bundle /opt/cricket/artifacts/
+chmod -R a+rX /opt/cricket/artifacts/serving-bundle
 ```
 
-From your Mac:
-
-```bash
-scp -r artifacts/serving-bundle root@<server>:/opt/cricket/artifacts/
-```
+The `chmod` matters: the container runs as a non-root user, and a bundle
+that arrives via zip/scp/root-move can be unreadable to it — the container
+then crash-loops with `PermissionError` on `/bundle/manifest.json`. This
+bit us on the first production deploy; always run it after copying a bundle.
 
 ## 4. Build and start the container
 
+Still on the server as root (or reconnect with `ssh sanath@<server>` then
+`sudo -i`):
+
 ```bash
-ssh root@<server>
 cd /opt/cricket
 docker compose up --detach --build --wait
 docker compose ps
 ```
+
+(`--build` is for this first deploy and local development. Once release
+automation below is set up, production runs the GHCR image and updates
+itself; `--build` is then only a manual fallback.)
 
 The first build downloads the CPU-only PyTorch wheel and builds the frontend;
 expect a few minutes and roughly 1–1.5 GB of image. `--wait` blocks until the
@@ -145,6 +166,68 @@ Then open https://cricket.sanathupadhya.com and run one Matchup Lab
 prediction and one simulation. Add the link to the personal site whenever
 you like — the served model is Cricsheet-only, so a public demo is clean.
 
+## Release automation (one-time setup)
+
+After this setup, deploying is: merge PR → cut a `vX.Y.Z` tag → the server
+updates itself within ~5 minutes. GitHub Actions builds the image and
+pushes it to GHCR; a systemd timer on the server
+(`deploy/auto-deploy.sh`) pulls `latest`, restarts onto it if it changed,
+verifies `/api/healthz`, and rolls back to the previous image if the new
+one is unhealthy (a failed image is recorded in `/opt/cricket/.deploy-state`
+and not retried until a newer release replaces it).
+
+Order matters — do these in sequence:
+
+1. **Merge the release-automation PR**, then update the server checkout so
+   it has the new compose file and deploy script (image releases are
+   automatic after setup; repo changes like compose/script/systemd are
+   always pulled manually, so a bad compose change on `main` can't break
+   the deployer unattended):
+
+   ```bash
+   ssh sanath@<server>
+   sudo -i
+   cd /opt/cricket && git pull --ff-only origin main
+   ```
+
+2. **Add the workflow file via the GitHub web UI.** Muse's GitHub
+   integration cannot write `.github/workflows/*`, so the workflow ships
+   as a template at `deploy/github-workflows/release.yml`. In the repo on
+   github.com: **Add file → Create new file**, name it
+   `.github/workflows/release.yml`, paste the template's contents, commit
+   to `main`. (Or from a local clone: copy the file to that path, commit,
+   push.)
+
+3. **Cut the first release tag** (see "Updating" below). The Actions run
+   tests, builds, and pushes
+   `ghcr.io/sanath-upadhya/cricket-predictor:vX.Y.Z` and `:latest`.
+
+4. **Make the GHCR package public** so the server can pull without
+   credentials: on GitHub, your profile → **Packages** →
+   `cricket-predictor` → **Package settings** → **Change visibility** →
+   Public. (The image contains no secrets and no model bundle — the bundle
+   stays a server-side volume — so public is safe and matches the public
+   repo. The alternative is `docker login ghcr.io` on the server with a
+   `read:packages` token.) Verify from the server:
+   `docker pull ghcr.io/sanath-upadhya/cricket-predictor:latest`.
+
+5. **Install the systemd units** on the server (root via `sudo -i`):
+
+   ```bash
+   cp /opt/cricket/deploy/systemd/cricket-deploy.{service,timer} /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now cricket-deploy.timer
+   systemctl list-timers cricket-deploy.timer
+   journalctl -u cricket-deploy.service -n 20
+   ```
+
+   The first timer run performs the transition from the locally built
+   image to the released GHCR image. To trigger a check immediately
+   instead of waiting: `systemctl start cricket-deploy.service`, then
+   watch `journalctl -u cricket-deploy.service -f`. Note the script is
+   invoked via `bash` on purpose — snapshot pushes don't preserve the
+   executable bit.
+
 ## Logs and resource check
 
 ```bash
@@ -159,37 +242,66 @@ caddy | grep "rate limit exceeded"`.
 
 ## Updating to a future version
 
-```bash
-# On your Mac, if the model/bundle changed:
-.venv/bin/cricket-predictor build-bundle
-scp -r artifacts/serving-bundle root@<server>:/opt/cricket/artifacts/
+Code/frontend updates are release-tag driven (after the one-time setup
+above):
 
-# On the server:
-cd /opt/cricket
-git pull --ff-only origin main
-docker compose up --detach --build --wait
-curl -s http://127.0.0.1:3400/api/healthz
-```
+1. Merge the PR to `main` (CI `test` must pass, as usual).
+2. Cut a tag: on GitHub, **Releases → Draft a new release → Choose a tag**
+   → type `vX.Y.Z` (new tag, target `main`) → **Publish release**. Or from
+   a local clone: `git tag vX.Y.Z && git push origin vX.Y.Z`. The release
+   workflow refuses tags that aren't on `main`.
+3. Actions runs the tests, builds the image, and pushes
+   `ghcr.io/sanath-upadhya/cricket-predictor:vX.Y.Z` + `:latest`.
+4. Within ~5 minutes the server's `cricket-deploy` timer pulls the new
+   image, restarts the container, and health-checks it, rolling back
+   automatically if unhealthy. Watch it with
+   `journalctl -u cricket-deploy.service -f` (root via `sudo -i`), or
+   force an immediate check with `systemctl start cricket-deploy.service`.
+5. Verify: `curl -s https://cricket.sanathupadhya.com/api/healthz`.
+
+Two things remain manual, by design:
+
+- **Repo changes** (`docker-compose.yml`, `deploy/auto-deploy.sh`, systemd
+  units): `cd /opt/cricket && git pull --ff-only origin main` on the
+  server (root via `sudo -i`); re-copy systemd units and
+  `systemctl daemon-reload` if they changed. This keeps a bad compose
+  change from reaching the deployer unattended.
+- **Model bundle updates**: build or obtain the new bundle (step 2),
+  `scp -r artifacts/serving-bundle sanath@<server>:/tmp/`, then on the
+  server (root via `sudo -i`) keep the old one
+  (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
+  replace it, `chmod -R a+rX artifacts/serving-bundle`, and
+  `docker compose restart cricket`. Bundle changes don't need a release
+  tag unless code changed too.
 
 Caddy needs no reload for app updates (same port). Only `server-edge`
 changes go through its `scripts/deploy.sh` / auto-deploy timer.
 
 ## Rollback
 
+A release that fails its health check rolls back automatically. To roll
+back manually to a previous release, pin the image on the server (root via
+`sudo -i`):
+
 ```bash
 cd /opt/cricket
-git log --oneline -5                  # find the last good commit
-git checkout <last-good-commit>
-docker compose up --detach --build --wait
+CRICKET_IMAGE=ghcr.io/sanath-upadhya/cricket-predictor:vX.Y.Z \
+  docker compose up --detach --wait
+curl -s http://127.0.0.1:3400/api/healthz
 ```
 
+Note the timer will re-deploy `:latest` on its next cycle if it differs
+from what's running — so a manual rollback only sticks if you also stop
+the timer (`systemctl stop cricket-deploy.timer`) or, better, cut a fixed
+release. (`cricket-predictor:rollback` also exists locally: it's the image
+that was running before the last automatic deploy.)
+
 If a bad bundle is the problem, restore the previous
-`artifacts/serving-bundle` directory (keep a copy before overwriting:
-`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`) and
-`docker compose restart cricket`. To take the site down entirely without
-touching the other apps: `docker compose down` in `/opt/cricket` (Caddy will
-answer 502 for cricket.* only), and remove the site file via a `server-edge`
-PR if it should stay down.
+`artifacts/serving-bundle` directory (`artifacts/serving-bundle.prev`),
+`chmod -R a+rX` it, and `docker compose restart cricket`. To take the site
+down entirely without touching the other apps: `docker compose down` in
+`/opt/cricket` (Caddy will answer 502 for cricket.* only), and remove the
+site file via a `server-edge` PR if it should stay down.
 
 ## Troubleshooting
 
@@ -198,6 +310,18 @@ PR if it should stay down.
   must be at `/opt/cricket/artifacts/serving-bundle/` containing
   `manifest.json`, `model/`, `state/`, `data/`. Re-run step 3's `scp`.
   To use a different host path, set `CRICKET_BUNDLE_DIR` for compose.
+- **Container crash-loops with `PermissionError` on
+  `/bundle/manifest.json`:** the bundle files aren't readable by the
+  container's non-root user. Run
+  `chmod -R a+rX /opt/cricket/artifacts/serving-bundle` and
+  `docker compose up --detach --wait`.
+- **A release didn't deploy:** check the Actions run for the tag finished
+  green, then `journalctl -u cricket-deploy.service -n 50` on the server.
+  `docker pull` failures usually mean the GHCR package is still private
+  (step 4 of the one-time setup). A "skipping … failed a previous deploy"
+  line means that image already failed once and is recorded in
+  `/opt/cricket/.deploy-state` — cut a fixed release rather than retrying
+  the same one.
 - **`address already in use` on 3400:** something else took the port
   (`ss -ltnp | grep 3400`). Either stop it or set `CRICKET_PORT` — and if
   you change the port, `caddy/sites/cricket.caddy` in server-edge must

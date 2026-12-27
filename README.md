@@ -353,6 +353,10 @@ port 3400. Production deployment (Docker behind Caddy on the VPS,
 `cricket.sanathupadhya.com`) is documented step by step in
 [DEPLOYMENT.md](DEPLOYMENT.md); the Caddy site file lives in the
 `server-edge` repo, with a copy in `deploy/cricket.caddy` for reference.
+Releases are tag-driven: cutting a `vX.Y.Z` tag builds and pushes a GHCR
+image, and a systemd timer on the server pulls and deploys it (with
+automatic rollback on a failed health check) — see "Release automation"
+in DEPLOYMENT.md.
 Simulations default to 2,000 and cap at 5,000: 10,000 neural simulations
 take ~33 s on the development VM, so the plan's 5-second gate is not met
 and the app does not pretend otherwise (see the Milestone 7 report).

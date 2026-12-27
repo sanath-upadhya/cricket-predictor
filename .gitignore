@@ -32,3 +32,7 @@ frontend/dist/
 .vscode/
 
 frontend/*.tsbuildinfo
+
+# Release deployer state on the server (deploy/auto-deploy.sh)
+.deploy-state
+.deploy.lock

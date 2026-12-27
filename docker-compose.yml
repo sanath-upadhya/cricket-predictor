@@ -8,10 +8,19 @@
 # Ports already taken on the server: Hold'em 3000, Churn 3200,
 # personal-site contact sender 3300. Cricket uses 3400.
 #
-#   docker compose up --detach --build --wait
+# Production runs a released image from GHCR: cutting a vX.Y.Z tag builds
+# and pushes ghcr.io/sanath-upadhya/cricket-predictor (see
+# deploy/github-workflows/release.yml), and the server's cricket-deploy
+# timer pulls :latest and restarts onto it (deploy/auto-deploy.sh).
+# The serving bundle is a mounted volume, never part of the image.
+#
+#   docker compose up --detach --wait          # run the released image
+#   docker compose up --detach --build --wait  # local dev: build instead
 #   docker compose logs -f cricket
 #
 # Settings read from the environment (all optional):
+#   CRICKET_IMAGE      image to run (default GHCR :latest; pin a version
+#                      tag or cricket-predictor:rollback to roll back)
 #   CRICKET_PORT       host port on 127.0.0.1 (default 3400; must match
 #                      caddy/sites/cricket.caddy in server-edge)
 #   CRICKET_BUNDLE_DIR serving bundle on the host
@@ -21,9 +30,8 @@ name: cricket
 
 services:
   cricket:
-    image: cricket-predictor:latest
+    image: ${CRICKET_IMAGE:-ghcr.io/sanath-upadhya/cricket-predictor:latest}
     build: .
-    pull_policy: build
     restart: unless-stopped
     ports:
       - "127.0.0.1:${CRICKET_PORT:-3400}:3400"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for a new Cricket Predictor release every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=60
+Persistent=true
+Unit=cricket-deploy.service
+
+[Install]
+WantedBy=timers.target
