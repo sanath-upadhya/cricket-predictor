@@ -25,7 +25,63 @@ from cricket_predictor.api.app import create_app  # noqa: E402
 from cricket_predictor.api.service import PredictorService  # noqa: E402
 from cricket_predictor.simulator.engine import EventTable  # noqa: E402
 from cricket_predictor.simulator.predictors import PhaseBaselinePredictor  # noqa: E402
-from tests.test_api import _FakeSnapshots, _metadata  # noqa: E402
+from cricket_predictor.simulator.snapshots import SnapshotBundle  # noqa: E402
+
+BATTERS = [f"batter-{i}" for i in range(11)]
+BOWLERS = [f"bowler-{i}" for i in range(6)]
+
+
+class _FakeSnapshots:
+    def bundle_for(self, batting_order, bowling_pool, venue_id, batting_team, bowling_team):
+        return SnapshotBundle(
+            batter={p: {} for p in batting_order},
+            bowler={p: {} for p in bowling_pool},
+            matchup={},
+            venue_team={},
+        )
+
+
+def _metadata() -> dict:
+    players = [
+        {
+            "player_id": p,
+            "name": p.title(),
+            "balls_faced": 100,
+            "balls_bowled": 0,
+            "last_seen": "2025-05-01",
+        }
+        for p in BATTERS
+    ] + [
+        {
+            "player_id": p,
+            "name": p.title(),
+            "balls_faced": 0,
+            "balls_bowled": 100,
+            "last_seen": "2025-05-01",
+        }
+        for p in BOWLERS
+    ]
+    return {
+        "model_version": "test",
+        "snapshot_as_of": "end of IPL 2025",
+        "players": players,
+        "venues": [{"venue_id": "v1", "name": "Test Stadium", "city": "Testville"}],
+        "teams": [
+            {
+                "name": "Team A",
+                "last_season": "2025",
+                "squad": [{"player_id": p, "name": p} for p in BATTERS],
+            },
+            {
+                "name": "Team B",
+                "last_season": "2025",
+                "squad": [{"player_id": p, "name": p} for p in BOWLERS + BATTERS[:5]],
+            },
+        ],
+        "seasons": ["2025"],
+        "default_sims": 2000,
+        "max_sims": 5000,
+    }
 
 
 def _service():
