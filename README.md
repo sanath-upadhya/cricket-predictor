@@ -384,3 +384,34 @@ Weather data: [Open-Meteo](https://open-meteo.com/) historical archive
 fallback. Tracking audit source: Ari Adaikalam, *The Ultimate
 Ball-by-Ball Cricket Dataset* (Kaggle), whose Cricinfo-derived fields
 are used locally only and are not redistributed here.
+
+## Live mode
+
+The Live screen lists current/upcoming/recent matches and, for IPL T20
+matches in play, shows next-ball probabilities, a projected-total
+distribution (median + 80% interval), next-over outlook and chase
+win/tie/loss, refreshing every 30 seconds. Other competitions are
+score-only: the served model is IPL-only and is never run on them.
+
+Live scores come from unofficial crawler adapters behind a swappable
+interface (`src/cricket_predictor/live.py`), in fallback order
+**Cricbuzz → ESPNcricinfo → Sportskeeda → Crex** (configurable via
+`CRICKET_LIVE_SOURCES`, e.g. `espn,cricbuzz`). A shared server-side cache
+polls upstream at most once per TTL (default 30s) regardless of visitors,
+with stale-on-error serving and backoff; if every source is down the Live
+page shows "feed unavailable" and the rest of the app is unaffected
+(manual fallback: Matchup Lab / Match Simulator).
+
+Feed evaluation (2026-12-27, from the dev VM): Cricbuzz internal JSON
+(miniscore + scorecard) has the best state fields but 403s an identifiable
+user agent, answering only browser-like ones; ESPNcricinfo's
+`site.web.api.espn.com` header/summary JSON answers an identifiable UA
+with full rosters and striker/bowler markers; Sportskeeda 405s an
+identifiable UA and needs SSR-HTML parsing; Crex serves SSR HTML to an
+identifiable UA but its JSON endpoints need undocumented parameters, so
+it is a best-effort HTML parser. IPL official scores (403 / off-season
+404), Sofascore (403 challenge), Flashscore (heavy HTML, score-only) were
+evaluated and rejected for now. All sources are unofficial, personal-use
+only, and may break or be blocked at any time; a paid feed
+(CricketData.org / Sportmonks) can replace the crawlers behind the same
+adapter interface later. Live data is never persisted for training.

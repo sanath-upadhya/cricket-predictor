@@ -12,6 +12,8 @@ import {
   YAxis,
 } from "recharts";
 import {
+  fetchLiveMatch,
+  fetchLiveMatches,
   fetchMetadata,
   fetchModelReport,
   num,
@@ -23,7 +25,7 @@ import {
   type SimulateResult,
 } from "./api";
 
-type Screen = "matchup" | "simulator" | "report";
+type Screen = "live" | "matchup" | "simulator" | "report";
 
 const OUTCOME_LABELS: Record<string, string> = {
   "0": "Dot",
@@ -1103,10 +1105,165 @@ function ModelReport() {
   );
 }
 
+
+function Live() {
+  const [selected, setSelected] = useState<string | null>(
+    () => urlParams().get("live_match"),
+  );
+  const list = useQuery({
+    queryKey: ["live-matches"],
+    queryFn: fetchLiveMatches,
+    refetchInterval: 30_000,
+  });
+  const detail = useQuery({
+    queryKey: ["live-match", selected],
+    queryFn: () => fetchLiveMatch(selected as string),
+    enabled: selected !== null,
+    refetchInterval: 30_000,
+  });
+  const pick = (id: string) => {
+    setSelected(id);
+    const params = urlParams();
+    params.set("screen", "live");
+    params.set("live_match", id);
+    window.history.replaceState(null, "", `?${params.toString()}`);
+  };
+  const payload = list.data;
+  const matches = payload?.data ?? [];
+  const groups: [string, typeof matches][] = [
+    ["Live now", matches.filter((m) => m.state === "in")],
+    ["Upcoming", matches.filter((m) => m.state === "pre")],
+    ["Recent", matches.filter((m) => m.state === "post")],
+  ];
+  const d = detail.data?.data;
+  const pred = detail.data?.predictions;
+  const sim = pred?.simulation;
+  const chase = sim?.innings.chase;
+  return (
+    <section>
+      <p className="lede">
+        Live scores refresh every 30 seconds. Predictions run only for IPL
+        T20 matches — the model is IPL-only, so other competitions are
+        score-only rather than fed through the wrong model. If the feed is
+        down, enter the state manually in the Matchup Lab / Match Simulator.
+      </p>
+      {list.isPending ? (
+        <p className="loading"><span className="spinner" aria-hidden="true" /> Loading live matches…</p>
+      ) : list.isError ? (
+        <ErrorBox message={`Live feed unavailable: ${list.error.message}`} onRetry={() => list.refetch()} />
+      ) : !payload?.available ? (
+        <div className="card"><p className="error">Live feed unavailable{payload?.error ? `: ${payload.error}` : ""}. The rest of the app still works — try the Matchup Lab.</p></div>
+      ) : (
+        <>
+          <p className={`feed-status${payload.feed_delayed ? " delayed" : ""}`}>
+            Source: {payload.source ?? "unofficial feed"}
+            {payload.age_seconds != null && <> · updated {Math.round(payload.age_seconds)}s ago</>}
+            {payload.feed_delayed && <> · feed delayed — showing last good state</>}
+          </p>
+          <div className="grid">
+            <div>
+              {groups.map(([label, group]) =>
+                group.length ? (
+                  <div className="card" key={label}>
+                    <h2>{label}</h2>
+                    <div className="live-list">
+                      {group.map((m) => (
+                        <button key={m.id} className={`live-match${selected === m.id ? " selected" : ""}`} onClick={() => pick(m.id)}>
+                          <span className="meta">{m.competition || m.description}{m.format ? ` · ${m.format}` : ""}</span>
+                          <div className="teams">
+                            {m.teams.map((t) => `${t.name}${t.score ? ` ${t.score}` : ""}`).join("  vs  ") || m.name}
+                          </div>
+                          <span className={`live-badge${m.state === "in" ? " live" : ""}`}>{m.state === "in" ? "LIVE" : m.status_text}</span>
+                          {m.predictions_available ? (
+                            <span className="live-badge predictions">Predictions</span>
+                          ) : (
+                            <span className="live-badge">Score only</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null,
+              )}
+            </div>
+            <div>
+              {selected === null ? (
+                <div className="card"><p className="note">Pick a match to see its live state and, for IPL games, predictions.</p></div>
+              ) : detail.isPending ? (
+                <p className="loading"><span className="spinner" aria-hidden="true" /> Loading match…</p>
+              ) : detail.isError || !d ? (
+                <div className="card"><p className="error">Match feed unavailable{detail.data?.error ? `: ${detail.data.error}` : ""}.</p></div>
+              ) : (
+                <div className="card">
+                  <h2>{d.name}</h2>
+                  <p className="note">{d.competition}{d.venue ? ` · ${d.venue}` : ""} · {d.status_text}</p>
+                  {d.innings && (
+                    <div className="stats">
+                      <div><span>{d.innings.batting_team}</span><strong>{d.innings.score}/{d.innings.wickets}</strong></div>
+                      <div><span>Overs</span><strong>{d.innings.overs ?? "—"}</strong></div>
+                      {d.innings.target_runs != null && (
+                        <div><span>Target</span><strong>{d.innings.target_runs}</strong></div>
+                      )}
+                      {d.striker && <div><span>Striker</span><strong>{d.striker.name} {d.striker.runs} ({d.striker.balls_faced})</strong></div>}
+                      {d.non_striker && <div><span>Non-striker</span><strong>{d.non_striker.name} {d.non_striker.runs} ({d.non_striker.balls_faced})</strong></div>}
+                      {d.current_bowler && <div><span>Bowler</span><strong>{d.current_bowler.name}</strong></div>}
+                    </div>
+                  )}
+                  {pred?.available && sim ? (
+                    <>
+                      <p className="headline">
+                        Projected total: median {num(sim.innings.final_score.median)} (
+                        80% interval {num(sim.innings.final_score.p10)}–{num(sim.innings.final_score.p90)}),
+                        from {pred.n_sims?.toLocaleString()} simulations. Next over:
+                        median {num(sim.next_over.runs.median)} runs,{" "}
+                        {pct(sim.next_over.prob_wicket)} chance of a wicket.
+                      </p>
+                      {chase && d.innings && (
+                        <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
+                          battingTeam={d.innings.batting_team} bowlingTeam={d.innings.bowling_team} />
+                      )}
+                      {pred.next_ball && (
+                        <>
+                          <h3>Next ball</h3>
+                          <div className="prob-bars">
+                            {pred.next_ball.distribution.map((row) => (
+                              <div className="prob-row" key={row.outcome}>
+                                <span className="prob-label">{OUTCOME_LABELS[row.outcome] ?? row.outcome}</span>
+                                <span className="prob-track">
+                                  <span className="prob-fill" style={{ width: `${Math.max(row.probability * 100, 1)}%`, background: "var(--accent)" }} />
+                                </span>
+                                <span className="prob-value">{pct(row.probability)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                      {pred.mapping && (
+                        <p className="note">
+                          Player mapping: batting order {String(pred.mapping.batting_order_known)},
+                          bowling pool {String(pred.mapping.bowling_pool_known)}
+                          {pred.mapping.venue_known === false && "; venue not in model history (league-average priors)"}.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="note">{pred?.reason ?? d.predictions_reason}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+          <p className="note">{payload.note}</p>
+        </>
+      )}
+    </section>
+  );
+}
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>(() => {
     const raw = urlParams().get("screen");
-    return raw === "simulator" || raw === "report" ? raw : "matchup";
+    return raw === "live" || raw === "simulator" || raw === "report" ? raw : "matchup";
   });
   const metadataQuery = useQuery({ queryKey: ["metadata"], queryFn: fetchMetadata });
   const selectScreen = (next: Screen) => {
@@ -1128,6 +1285,7 @@ export default function App() {
         <nav>
           {(
             [
+              ["live", "Live"],
               ["matchup", "Matchup Lab"],
               ["simulator", "Match Simulator"],
               ["report", "Model Report"],
@@ -1145,7 +1303,9 @@ export default function App() {
         </nav>
       </header>
       <main>
-        {screen === "report" ? (
+        {screen === "live" ? (
+          <Live />
+        ) : screen === "report" ? (
           <ModelReport />
         ) : metadataQuery.isPending ? (
           <p className="loading">

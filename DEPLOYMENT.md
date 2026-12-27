@@ -340,3 +340,19 @@ site file via a `server-edge` PR if it should stay down.
 - **Simulation feels slow:** default is 2,000 simulations (a few seconds);
   5,000 is the cap. Simulations run one at a time by design so the games
   sharing the VPS keep their CPU.
+
+## Live mode configuration
+
+Live mode is enabled by default and failure-isolated (a dead feed only
+affects the Live screen). Environment variables, all optional, no secrets:
+
+- `CRICKET_LIVE_ENABLED=0` disables the crawler entirely.
+- `CRICKET_LIVE_SOURCES=cricbuzz,espn,sportskeeda,crex` — fallback order
+  (default shown; set e.g. `espn` for identifiable-UA-only operation).
+- `CRICKET_LIVE_TTL_SECONDS=30` — shared cache TTL / upstream poll floor
+  (minimum 15).
+- `CRICKET_LIVE_SIMS=1500` — Monte Carlo sims per live state (cached).
+
+These have in-code defaults, so no compose change or server `git pull`
+is needed for the v0.3.0 release; set them in `docker-compose.yml`
+environment only if you want non-defaults (that edit does need a pull).
