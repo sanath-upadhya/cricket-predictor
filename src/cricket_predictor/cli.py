@@ -184,13 +184,13 @@ def _parser() -> argparse.ArgumentParser:
 
     bundle = subparsers.add_parser(
         "build-bundle",
-        help="Build the pooled men's T20 serving bundle (format v3) from "
+        help="Build the pooled men's T20 serving bundle (format v4, with what-if history) from "
         "Milestone 8 artifacts; pass --data-dir data/processed "
         "--artifact-dir artifacts/milestone-4 for the legacy IPL-only v2 bundle",
     )
     bundle.add_argument("--data-dir", default="data/processed-t20")
     bundle.add_argument("--artifact-dir", default="artifacts/milestone-8")
-    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v3")
+    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v4")
     bundle.add_argument(
         "--ipl-bundle-dir",
         default=None,

@@ -60,7 +60,7 @@ from cricket_predictor.api.report_data import MODEL_VERSION
 
 SEALED_FROM = date(2026, 1, 1)
 SNAPSHOT_AS_OF = date(2026, 1, 1)
-BUNDLE_FORMAT_VERSION = 3
+BUNDLE_FORMAT_VERSION = 4
 UNKNOWN_KEY = "__unknown__"
 
 REQUIRED_FILES = (
@@ -421,7 +421,7 @@ def _build_legacy_bundle(
 
 
 def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Validate a bundle directory (format v2 or v3) and return its manifest."""
+    """Validate a bundle directory (format v2, v3 or v4) and return its manifest."""
     bundle = Path(bundle_dir)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
@@ -432,13 +432,13 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("bundle_format_version", 2)
-    if version not in (2, 3):
+    if version not in (2, 3, 4):
         raise BundleError(
             f"Serving bundle at {bundle} has unsupported bundle_format_version "
-            f"{version!r} (this image reads v2 and v3); deploy a newer image "
+            f"{version!r} (this image reads v2, v3 and v4); deploy a newer image "
             "or restore the previous bundle."
         )
-    if version == 3:
+    if version in (3, 4):
         # Manifest is authoritative: a dual bundle must carry the IPL
         # route, and a non-dual bundle must not carry a stray one. Silent
         # fallback would defeat the IPL non-inferiority gate.
@@ -456,6 +456,9 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             "state/event_table.npz",
             "data/metadata.json",
         ]
+        if version == 4:
+            # v4 adds the what-if historical match index (pre-2026 only).
+            required += ["data/history.npz", "data/history_index.json"]
         if dual:
             required += [
                 "models/ipl/encoder.json",
@@ -669,7 +672,7 @@ def build_pooled_bundle(
     *,
     ipl_bundle_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build bundle format v3 from Milestone 8 pooled artifacts.
+    """Build bundle format v4 from Milestone 8 pooled artifacts.
 
     Dual design: when the pooled model failed the IPL gate
     (``metrics.json`` shipping.dual_bundle), ``ipl_bundle_dir`` must point
@@ -800,6 +803,9 @@ def build_pooled_bundle(
             for field in EVENT_FIELDS
         },
     )
+    from cricket_predictor.whatif import write_history
+
+    history_rows = write_history(output / "data", matches, deliveries, players, venues)
     model_version = "m8-pooled-t20-dual-v1" if dual else "m8-pooled-t20-v1"
     metadata = _build_pooled_metadata(matches, deliveries, players, venues, model_version)
     (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
@@ -826,6 +832,7 @@ def build_pooled_bundle(
             "players": players.height,
             "venues": venues.height,
             **snapshot_rows,
+            **history_rows,
         },
         "files": files,
         "total_bytes": sum(entry["bytes"] for entry in files.values()),
@@ -849,7 +856,7 @@ def build_bundle(
     *,
     ipl_bundle_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build a serving bundle; pooled artifacts produce format v3."""
+    """Build a serving bundle; pooled artifacts produce format v4."""
 
     metrics_path = Path(artifact_dir) / "metrics.json"
     if metrics_path.is_file():

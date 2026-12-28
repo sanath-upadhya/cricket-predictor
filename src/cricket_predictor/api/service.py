@@ -253,6 +253,7 @@ class PredictorService:
         snapshot_provider: Any | None = None,
         event_table: EventTable | None = None,
         metadata: dict[str, Any] | None = None,
+        history_store: Any | None = None,
     ) -> None:
         """Load from ``bundle_dir``; injected parts are for tests."""
         self.bundle_dir = Path(bundle_dir)
@@ -268,7 +269,7 @@ class PredictorService:
             self._routes["pooled"] = {"sim": predictor, "ball": predictor}
             if snapshot_provider is not None:
                 self._routes["pooled"]["snapshots"] = snapshot_provider
-        elif self.manifest.get("bundle_format_version", 2) == 3:
+        elif self.manifest.get("bundle_format_version", 2) in (3, 4):
             pooled = _load_predictor(self.bundle_dir / "models" / "pooled", threads)
             self._routes["pooled"] = {
                 "sim": pooled,
@@ -330,6 +331,15 @@ class PredictorService:
                 }
             ]
         self.model_version = self.metadata.get("model_version", MODEL_VERSION)
+        # What-if history ships in bundle format v4; older bundles keep
+        # serving everything else with what-if unavailable.
+        if history_store is None and predictor is None:
+            from cricket_predictor.whatif import HistoryStore
+
+            history_store = HistoryStore.load(self.bundle_dir)
+        self.history_store = history_store
+        self.metadata["whatif_available"] = history_store is not None
+        self._whatif_cache = _BoundedCache(32)
 
         self._ball_lock = threading.Lock()
         self._sim_lock = threading.Lock()
@@ -586,6 +596,69 @@ class PredictorService:
             ]
         self._ball_cache.put(key, result)
         return result
+
+    # -- what-if counterfactual simulator (Milestone 11) -----------------
+
+    @property
+    def whatif_available(self) -> bool:
+        return self.history_store is not None
+
+    def _require_history(self) -> Any:
+        if self.history_store is None:
+            raise LookupError(
+                "What-if history is not in this serving bundle (needs bundle "
+                "format v4); the rest of the app is unaffected."
+            )
+        return self.history_store
+
+    def whatif_search(self, **filters: Any) -> dict[str, Any]:
+        return self._require_history().search(**filters)
+
+    def whatif_detail(self, match_id: str) -> dict[str, Any]:
+        return self._require_history().detail(match_id)
+
+    def whatif_parse(self, request: dict[str, Any]) -> dict[str, Any]:
+        from cricket_predictor.whatif import parse_whatif_text
+
+        return parse_whatif_text(
+            self._require_history(),
+            match_id=request["match_id"],
+            innings_number=int(request.get("innings", 1)),
+            branch_index=int(request.get("branch_index", 0)),
+            text=str(request.get("text", "")),
+        )
+
+    def whatif_simulate(self, request: dict[str, Any]) -> dict[str, Any]:
+        from cricket_predictor.whatif import run_whatif
+
+        store = self._require_history()
+        key = _cache_key({"whatif": request})
+        cached = self._whatif_cache.get(key)
+        if cached is not None:
+            return cached
+        order = store.by_id.get(request["match_id"])
+        if order is None:
+            raise ValueError(f"Unknown match_id {request['match_id']!r}")
+        route = self._route(store.matches[order]["competition"])
+        with self._sim_lock:
+            cached = self._whatif_cache.get(key)
+            if cached is not None:
+                return cached
+            result = run_whatif(
+                store,
+                route["sim"],
+                self.event_table,
+                match_id=request["match_id"],
+                innings_number=int(request.get("innings", 1)),
+                branch_index=int(request.get("branch_index", 0)),
+                edit=dict(request.get("edit") or {}),
+                n_sims=int(request.get("n_sims", DEFAULT_SIMS)),
+                seed=int(request.get("seed", 20261228)),
+                dp_max_balls_left=self._dp_max_balls_left,
+                exact_dp_enabled=self._dp_enabled,
+            )
+            self._whatif_cache.put(key, result)
+            return result
 
     # -- simulation ------------------------------------------------------
 

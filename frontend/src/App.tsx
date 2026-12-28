@@ -24,8 +24,9 @@ import {
   type NextBallResult,
   type SimulateResult,
 } from "./api";
+import WhatIf from "./WhatIf";
 
-type Screen = "live" | "matchup" | "simulator" | "report";
+type Screen = "live" | "matchup" | "simulator" | "whatif" | "report";
 
 const OUTCOME_LABELS: Record<string, string> = {
   "0": "Dot",
@@ -1440,7 +1441,9 @@ function Live() {
 export default function App() {
   const [screen, setScreen] = useState<Screen>(() => {
     const raw = urlParams().get("screen");
-    return raw === "live" || raw === "simulator" || raw === "report" ? raw : "matchup";
+    return raw === "live" || raw === "simulator" || raw === "whatif" || raw === "report"
+      ? raw
+      : "matchup";
   });
   const metadataQuery = useQuery({ queryKey: ["metadata"], queryFn: fetchMetadata });
   const selectScreen = (next: Screen) => {
@@ -1465,6 +1468,7 @@ export default function App() {
               ["live", "Live"],
               ["matchup", "Matchup Lab"],
               ["simulator", "Match Simulator"],
+              ["whatif", "What-If"],
               ["report", "Model Report"],
             ] as [Screen, string][]
           ).map(([key, label]) => (
@@ -1496,6 +1500,8 @@ export default function App() {
           />
         ) : screen === "matchup" ? (
           <MatchupLab metadata={metadataQuery.data} />
+        ) : screen === "whatif" ? (
+          <WhatIf metadata={metadataQuery.data} />
         ) : (
           <Simulator metadata={metadataQuery.data} />
         )}

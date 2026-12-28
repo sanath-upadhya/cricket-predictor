@@ -43,12 +43,12 @@ clone has neither, so `build-bundle` will not run there:
 ```bash
 cd ~/path/to/cricket-predictor   # a checkout WITH pipeline artifacts
 git pull --ff-only origin main
-.venv/bin/cricket-predictor build-bundle   # pooled v3 -> artifacts/serving-bundle-v3
-du -sh artifacts/serving-bundle-v3
-cat artifacts/serving-bundle-v3/manifest.json | head -20
+.venv/bin/cricket-predictor build-bundle   # pooled v4 -> artifacts/serving-bundle-v4
+du -sh artifacts/serving-bundle-v4
+cat artifacts/serving-bundle-v4/manifest.json | head -20
 ```
 
-Check the manifest before uploading: `bundle_format_version: 3`, the
+Check the manifest before uploading: `bundle_format_version: 4`, the
 expected `model_version`, `pooled_variant`, and `dual_bundle` flag. (The
 legacy IPL-only v2 bundle, ~3.7 MB, is
 `build-bundle --data-dir data/processed --artifact-dir artifacts/milestone-4
@@ -65,7 +65,7 @@ the builder filters it out of every input.
 From your Mac, copy the bundle to `/tmp` as `sanath`:
 
 ```bash
-scp -r artifacts/serving-bundle-v3 sanath@<server>:/tmp/serving-bundle
+scp -r artifacts/serving-bundle-v4 sanath@<server>:/tmp/serving-bundle
 # (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)
 ```
 
@@ -280,7 +280,7 @@ Two things remain manual, by design:
   `systemctl daemon-reload` if they changed. This keeps a bad compose
   change from reaching the deployer unattended.
 - **Model bundle updates**: build or obtain the new bundle (step 2),
-  `scp -r artifacts/serving-bundle-v3 sanath@<server>:/tmp/serving-bundle
+  `scp -r artifacts/serving-bundle-v4 sanath@<server>:/tmp/serving-bundle
 # (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)`, then on the
   server (root via `sudo -i`) keep the old one
   (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
@@ -357,6 +357,59 @@ pooled), but the old image cannot read v3. So order matters:
 
 Caddy needs no reload for app updates (same port). Only `server-edge`
 changes go through its `scripts/deploy.sh` / auto-deploy timer.
+
+### Milestone 11 bundle (format v4, what-if history) safe sequence
+
+The v0.7.0 image reads bundle formats **v2, v3 and v4**; older images
+reject v4, so order matters exactly as for v3:
+
+1. Merge the PR and cut tag `v0.7.0` first. Confirm the new image
+   deployed (force a check: `systemctl start cricket-deploy.service`,
+   then `journalctl -u cricket-deploy.service -n 20`) against the
+   current v3 bundle. Health stays `m8-pooled-t20-v1`, the site works,
+   and What-If shows "not in the currently deployed bundle" — expected
+   until the swap.
+2. Unzip the prebuilt v4 bundle zip so you have `serving-bundle/`,
+   check `serving-bundle/manifest.json`
+   (`bundle_format_version: 4`, `model_version: m8-pooled-t20-v1`,
+   `history_matches: 9516`, `history_eligible: 7999`), then upload to a
+   fresh path (remove any stale `/tmp/serving-bundle-v4` on the server
+   first — `scp -r` into an existing directory nests):
+
+   ```bash
+   scp -r serving-bundle sanath@<server>:/tmp/serving-bundle-v4
+   ```
+
+3. On the server (`ssh sanath@<server>`, then `sudo -i`), validate,
+   keep the old bundle, swap, force-recreate, verify:
+
+   ```bash
+   cd /opt/cricket
+   test -f /tmp/serving-bundle-v4/manifest.json
+   grep -E 'bundle_format_version|model_version|history_' /tmp/serving-bundle-v4/manifest.json
+   rm -rf artifacts/serving-bundle.prev
+   cp -r artifacts/serving-bundle artifacts/serving-bundle.prev
+   rm -rf artifacts/serving-bundle
+   mv /tmp/serving-bundle-v4 artifacts/serving-bundle
+   chmod -R a+rX artifacts/serving-bundle
+   docker compose up --detach --force-recreate --wait
+   curl -s http://127.0.0.1:3400/api/healthz
+   # {"status":"ok","model_version":"m8-pooled-t20-v1","bundle_loaded":true}
+   curl -s "http://127.0.0.1:3400/api/metadata" | grep -o '"whatif_available":[^,}]*'
+   # "whatif_available":true
+   curl -s "http://127.0.0.1:3400/api/whatif/matches?competition=ipl&limit=1" | head -c 300
+   ```
+
+   `--force-recreate` is required (bundle is read only at startup).
+4. Verify https://cricket.sanathupadhya.com — What-If tab lists
+   matches; run one, e.g. search a player, branch mid-chase, "what if
+   that six was a dot" after picking the delivery, confirm, simulate.
+5. Rollback (bundle only; the v0.7.0 image reads the v3 bundle, What-If
+   goes unavailable again): restore `artifacts/serving-bundle.prev`
+   exactly as in the v3 rollback above, `chmod -R a+rX`, and
+   `docker compose up --detach --force-recreate --wait`. Never pin a
+   pre-v0.7.0 image while the v4 bundle is in place.
+
 
 ## Rollback
 
@@ -442,6 +495,11 @@ affects the Live screen). Environment variables, all optional, no secrets:
 - `CRICKET_PARTICLE_FILTER=0` disables the latent-conditions particle
   filter for live predictions (default on; Milestone 10 gate passed).
 - `CRICKET_PARTICLE_FILTER_PARTICLES=1024` — particle count.
+- What-if (Milestone 11) needs bundle format v4 (historical match
+  index); on a v3/v2 bundle the What-If screen and `/api/whatif/*`
+  report unavailable and everything else keeps serving. The particle
+  filter also conditions what-if branches on the actual balls before
+  the branch point.
 
 These have in-code defaults, so no compose change or server `git pull`
 is needed for the v0.3.0 release; set them in `docker-compose.yml`

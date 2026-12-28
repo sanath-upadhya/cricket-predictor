@@ -303,6 +303,27 @@ class EventTable:
                 sampled[name][mask] = bucket[name][picks]
         return sampled
 
+    def sample_with_uniforms(
+        self, classes: np.ndarray, uniforms: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        """Sample detailed events from supplied uniforms (common random numbers).
+
+        ``uniforms[i]`` in [0, 1) selects the event within its class, so
+        two branches fed the same uniform for the same simulation index
+        draw the same detailed event whenever they draw the same class.
+        """
+        sampled = {name: np.empty(len(classes), dtype=np.int16) for name in EVENT_FIELDS}
+        for class_index in range(len(OUTCOME_CLASSES)):
+            mask = classes == class_index
+            if not mask.any():
+                continue
+            bucket = self._events[class_index]
+            size = len(bucket["runs_total"])
+            picks = np.minimum((uniforms[mask] * size).astype(np.int64), size - 1)
+            for name in EVENT_FIELDS:
+                sampled[name][mask] = bucket[name][picks]
+        return sampled
+
 
 # ---------------------------------------------------------------------------
 # Contexts and initial states
@@ -508,6 +529,9 @@ class SimulationState:
         if len(contexts) != len(sims_per_context):
             raise ValueError("contexts and sims_per_context must align")
         self.contexts = contexts
+        # Optional per-row chase target (what-if innings-1 branches set a
+        # different target per simulation); NaN falls back to the context.
+        self.target_override: np.ndarray | None = None
         self.initial_states = initial_states or [InitialState() for _ in contexts]
         self.max_batters = max(len(c.batting_order) for c in contexts)
         self.max_bowlers = max(len(c.bowling_pool) for c in contexts)
@@ -841,8 +865,12 @@ class SimulationState:
         over_complete = (events["legal"] == 1) & (self.legal_balls[rows] % 6 == 0)
         total_balls = np.array([c.total_legal_balls for c in self.contexts])[self.context_idx[rows]]
         targets = np.array(
-            [c.target_runs if c.target_runs is not None else -1 for c in self.contexts]
+            [c.target_runs if c.target_runs is not None else -1 for c in self.contexts],
+            dtype=np.float64,
         )[self.context_idx[rows]]
+        if self.target_override is not None:
+            override = self.target_override[rows]
+            targets = np.where(np.isnan(override), targets, override)
         finished = (
             (self.wickets[rows] >= 10)
             | (self.legal_balls[rows] >= total_balls)
