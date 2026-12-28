@@ -95,7 +95,10 @@ class EventTable:
 
     @classmethod
     def from_deliveries(
-        cls, deliveries: pl.DataFrame, max_season_start_year: int = 2024
+        cls,
+        deliveries: pl.DataFrame,
+        max_season_start_year: int = 2024,
+        max_match_date=None,
     ) -> EventTable:
         """Build from canonical deliveries in seasons up to the given year.
 
@@ -104,13 +107,20 @@ class EventTable:
         from the actual next delivery of the innings, so run-out crossing
         behaviour is empirical rather than assumed from run parity.
         """
-        frame = deliveries.filter(
-            (~pl.col("is_super_over"))
-            & (
-                pl.col("season").str.slice(0, 4).cast(pl.Int64, strict=False)
-                <= max_season_start_year
+        if max_match_date is not None:
+            # Calendar cutoff (pooled competitions straddle new year).
+            frame = deliveries.filter(
+                (~pl.col("is_super_over")) & (pl.col("match_date") < max_match_date)
             )
-        ).sort(["match_id", "innings_index", "delivery_index_in_innings"])
+        else:
+            frame = deliveries.filter(
+                (~pl.col("is_super_over"))
+                & (
+                    pl.col("season").str.slice(0, 4).cast(pl.Int64, strict=False)
+                    <= max_season_start_year
+                )
+            )
+        frame = frame.sort(["match_id", "innings_index", "delivery_index_in_innings"])
         columns = {
             name: frame[name].to_numpy()
             for name in (
@@ -315,6 +325,7 @@ class InningsContext:
     bowling_team: str
     batting_order: tuple[str, ...]
     bowling_pool: tuple[str, ...]
+    competition: str = "ipl"
     venue_id: str | None = None
     season_start_year: int = 2025
     rules_version: str = "2024"

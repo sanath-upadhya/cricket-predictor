@@ -116,14 +116,18 @@ def columns_for_groups(groups: tuple[str, ...]) -> list[str]:
 def split_train_validation(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Split into pre-2025 train and 2025 validation.
 
-    Super-over rows and any season after 2025 are dropped, so the 2026 final
-    test season can never enter training or evaluation through this path.
+    Calendar-year split on ``match_date`` when available (Milestone 8 pooled
+    competitions have seasons straddling the new year, e.g. BBL 2024/25);
+    IPL rows are unaffected. Super-over rows and anything from 2026 on are
+    dropped, so the sealed final test can never enter through this path.
     """
-    eligible = df.filter(
-        (pl.col("season_start_year") <= VALIDATION_SEASON) & (~pl.col("is_super_over"))
-    )
-    train = eligible.filter(pl.col("season_start_year") <= TRAIN_MAX_SEASON)
-    validation = eligible.filter(pl.col("season_start_year") == VALIDATION_SEASON)
+    if df.schema.get("match_date") in (pl.Date, pl.Datetime):
+        year = pl.col("match_date").dt.year()
+    else:
+        year = pl.col("season_start_year")
+    eligible = df.filter((year <= VALIDATION_SEASON) & (~pl.col("is_super_over")))
+    train = eligible.filter(year <= TRAIN_MAX_SEASON)
+    validation = eligible.filter(year == VALIDATION_SEASON)
     if train.height == 0 or validation.height == 0:
         raise ValueError("Train and validation splits must both be non-empty")
     return train, validation
@@ -182,7 +186,7 @@ class PhaseDistribution:
 
 
 def _is_categorical(df: pl.DataFrame, column: str) -> bool:
-    return df.schema[column] == pl.String
+    return df.schema[column] in (pl.String, pl.Categorical)
 
 
 class OneHotFeatureEncoder:
@@ -232,31 +236,30 @@ class OneHotFeatureEncoder:
         return self
 
     def transform(self, df: pl.DataFrame) -> np.ndarray:
+        """Encoded matrix (float32; pooled training rows number in millions)."""
         blocks: list[np.ndarray] = []
         if self.numeric_columns:
-            numeric = np.column_stack(
-                [
-                    (
-                        np.where(
-                            np.isnan(values := df[c].cast(pl.Float64).to_numpy()),
-                            self.medians_[c],
-                            values,
-                        )
-                        - self.means_[c]
-                    )
-                    / self.stds_[c]
-                    for c in self.numeric_columns
-                ]
-            )
+            numeric = np.empty((df.height, len(self.numeric_columns)), dtype=np.float32)
+            for j, c in enumerate(self.numeric_columns):
+                values = df[c].cast(pl.Float64).to_numpy()
+                filled = np.where(np.isnan(values), self.medians_[c], values)
+                numeric[:, j] = (filled - self.means_[c]) / self.stds_[c]
             blocks.append(numeric)
         for column in self.categorical_columns:
             categories = self.categories_[column]
-            index = {category: i for i, category in enumerate(categories)}
-            one_hot = np.zeros((df.height, len(categories) + 1), dtype=np.float64)
-            for row, value in enumerate(df[column].to_list()):
-                one_hot[row, index.get(str(value), len(categories))] = 1.0
+            mapping = {category: i for i, category in enumerate(categories)}
+            codes = (
+                df[column]
+                .cast(pl.String)
+                .replace_strict(mapping, default=len(categories), return_dtype=pl.Int64)
+                .to_numpy()
+            )
+            one_hot = np.zeros((df.height, len(categories) + 1), dtype=np.float32)
+            one_hot[np.arange(df.height), codes] = 1.0
             blocks.append(one_hot)
-        return np.hstack(blocks).astype(np.float64)
+        if not blocks:
+            return np.empty((df.height, 0), dtype=np.float32)
+        return np.hstack(blocks).astype(np.float32, copy=False)
 
 
 class CategoricalCodeEncoder:

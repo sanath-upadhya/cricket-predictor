@@ -15,7 +15,16 @@ export interface Venue {
 export interface Team {
   name: string;
   last_season: string;
+  last_seen?: string;
   squad: { player_id: string; name: string }[];
+}
+
+export interface Competition {
+  competition_id: string;
+  name: string;
+  matches?: number;
+  teams: Team[];
+  venues: Venue[];
 }
 
 export interface Metadata {
@@ -24,6 +33,7 @@ export interface Metadata {
   players: Player[];
   venues: Venue[];
   teams: Team[];
+  competitions?: Competition[];
   seasons: string[];
   default_sims: number;
   max_sims: number;
@@ -119,6 +129,16 @@ export interface ModelReport {
   }[];
   data_sources: { name: string; licence: string; use: string }[];
   limitations: string[];
+  per_competition?: {
+    competition_id: string;
+    name: string;
+    matches: number;
+    deliveries: number;
+    log_loss: number;
+    ece: number;
+    phase_log_loss: number | null;
+    logistic_log_loss: number | null;
+  }[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -174,6 +194,7 @@ export interface LiveMatchSummary {
   state: string;
   status_text: string;
   format: string;
+  competition_id?: string | null;
   is_ipl: boolean;
   teams: LiveTeam[];
   predictions_available: boolean;

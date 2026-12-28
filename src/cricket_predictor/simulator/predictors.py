@@ -48,7 +48,14 @@ from cricket_predictor.simulator.snapshots import (
     VENUE_TEAM_SNAPSHOT_COLUMNS,
 )
 
-_ENTITY_COLUMNS = ("striker_id", "bowler_id", "venue_id", "batting_team", "bowling_team")
+_ENTITY_COLUMNS = (
+    "striker_id",
+    "bowler_id",
+    "venue_id",
+    "batting_team",
+    "bowling_team",
+    "competition",
+)
 
 
 def _snapshot_matrix(snapshots: list[dict[str, Any] | None], columns: list[str]) -> np.ndarray:
@@ -160,6 +167,7 @@ class FeatureAssembler:
         batter_balls = batter_fig[:, 0]
 
         features: dict[str, np.ndarray] = {
+            "competition": np.array([self.contexts[i].competition for i in ctx], dtype=object),
             "season_start_year": self.season[ctx],
             "rules_version": np.array([self.contexts[i].rules_version for i in ctx], dtype=object),
             "is_super_over": np.zeros(len(rows), dtype=bool),
@@ -170,8 +178,14 @@ class FeatureAssembler:
                 [PHASES[0] if o < 6 else PHASES[1] if o < 15 else PHASES[2] for o in over],
                 dtype=object,
             ),
-            "batting_team": np.array([self.contexts[i].batting_team for i in ctx], dtype=object),
-            "bowling_team": np.array([self.contexts[i].bowling_team for i in ctx], dtype=object),
+            "batting_team": np.array(
+                [f"{self.contexts[i].competition}:{self.contexts[i].batting_team}" for i in ctx],
+                dtype=object,
+            ),
+            "bowling_team": np.array(
+                [f"{self.contexts[i].competition}:{self.contexts[i].bowling_team}" for i in ctx],
+                dtype=object,
+            ),
             "toss_decision": np.array([self.contexts[i].toss_decision for i in ctx], dtype=object),
             "batting_team_won_toss": self.won_toss[ctx],
             "score_before": score,
@@ -297,6 +311,10 @@ class FeatureAssembler:
             values = []
             for context in self.contexts:
                 value = getattr(context, column, None)
+                if column in ("batting_team", "bowling_team"):
+                    qualified = f"{context.competition}:{value}"
+                    # Pre-Milestone-8 encoders/vocabs use plain team names.
+                    value = qualified if qualified in index else value
                 values.append(index.get(str(value), len(categories)))
             context_codes[column] = np.array(values, dtype=np.int64)
         phase_categories = encoder.categories_.get("phase", [])
@@ -325,9 +343,15 @@ class PhaseBaselinePredictor:
     def from_features(
         cls, features: pl.DataFrame, max_season_start_year: int = 2024
     ) -> PhaseBaselinePredictor:
-        train = features.filter(
-            (pl.col("season_start_year") <= max_season_start_year) & (~pl.col("is_super_over"))
-        )
+        if "match_date" in features.columns:
+            train = features.filter(
+                (pl.col("match_date").dt.year() <= max_season_start_year)
+                & (~pl.col("is_super_over"))
+            )
+        else:
+            train = features.filter(
+                (pl.col("season_start_year") <= max_season_start_year) & (~pl.col("is_super_over"))
+            )
         from cricket_predictor.evaluation.metrics import encode_outcomes
 
         model = PhaseDistribution().fit(
@@ -421,7 +445,7 @@ class NeuralEnsemblePredictor:
         # as in training; 2026 rows are filtered in the lazy scan.
         frame = (
             pl.scan_parquet(features_path)
-            .filter((pl.col("season_start_year") <= 2025) & (~pl.col("is_super_over")))
+            .filter((pl.col("match_date") < pl.date(2026, 1, 1)) & (~pl.col("is_super_over")))
             .collect()
         )
         train, _validation = split_train_validation(frame)
@@ -432,7 +456,11 @@ class NeuralEnsemblePredictor:
                 f"({len(encoder.feature_names_)} != {metrics['tabular_dim']}); "
                 "features.parquet may have changed since training"
             )
-        vocabs = {column: build_vocab(train[column].to_list()) for column, _ in ENTITY_COLUMNS}
+        vocabs = {
+            column: build_vocab(train[column].to_list())
+            for column, _ in ENTITY_COLUMNS
+            if column in metrics["vocab_sizes"]
+        }
         vocab_sizes = {column: len(vocab) for column, vocab in vocabs.items()}
         if vocab_sizes != metrics["vocab_sizes"]:
             raise ValueError("Refit vocabularies do not match the neural artifact")
@@ -473,17 +501,27 @@ class NeuralEnsemblePredictor:
             bowler_codes[i, : len(context.bowling_pool)] = encode_ids(
                 list(context.bowling_pool), self.vocabs["bowler_id"]
             )
+
+        def team_values(attr: str) -> list[str]:
+            vocab = self.vocabs[attr]
+            values = []
+            for context in contexts:
+                plain = getattr(context, attr)
+                qualified = f"{context.competition}:{plain}"
+                values.append(qualified if qualified in vocab else plain)
+            return values
+
         self._entity_codes = {
             "striker_id": striker_codes,
             "bowler_id": bowler_codes,
             "venue_id": encode_ids([c.venue_id for c in contexts], self.vocabs["venue_id"]),
-            "batting_team": encode_ids(
-                [c.batting_team for c in contexts], self.vocabs["batting_team"]
-            ),
-            "bowling_team": encode_ids(
-                [c.bowling_team for c in contexts], self.vocabs["bowling_team"]
-            ),
+            "batting_team": encode_ids(team_values("batting_team"), self.vocabs["batting_team"]),
+            "bowling_team": encode_ids(team_values("bowling_team"), self.vocabs["bowling_team"]),
         }
+        if "competition" in self.vocabs:
+            self._entity_codes["competition"] = encode_ids(
+                [c.competition for c in contexts], self.vocabs["competition"]
+            )
 
     def predict(self, state: SimulationState, active_idx: np.ndarray) -> np.ndarray:
         from cricket_predictor.models.neural import _require_torch, apply_temperature
@@ -503,6 +541,8 @@ class NeuralEnsemblePredictor:
             "batting_team": self._entity_codes["batting_team"][ctx],
             "bowling_team": self._entity_codes["bowling_team"][ctx],
         }
+        if "competition" in self._entity_codes:
+            ids["competition"] = self._entity_codes["competition"][ctx]
         seq_numeric = np.zeros((len(rows), state.seq_numeric.shape[1], 8), dtype=np.float32)
         seq_numeric[:, :, 0:3] = state.seq_numeric[rows, :, 0:3]
         seq_numeric[:, :, 3] = state.seq_striker_pos[rows] == striker[:, None]

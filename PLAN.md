@@ -1,11 +1,11 @@
 # Cricket Predictor — Build Plan
 
-Status: Milestones 1–7 complete, 2026-12-26  
-Working scope: IPL first; probabilistic next-ball model plus Monte Carlo simulator; web app after the model proves itself. Repository: public `sanath-upadhya/cricket-predictor`.
+Status: Milestones 1–8 complete (Milestone 8 pooled men's T20, 2026-12-27); live mode merged (PR #10).  
+Working scope: men's T20 pooled model (IPL + 16 leagues + men's T20Is); probabilistic next-ball model plus Monte Carlo simulator; web app with live mode. Women's/ODI/Test are separate later models. Repository: public `sanath-upadhya/cricket-predictor`.
 
 ## 1. Product definition
 
-Build an app that answers four questions from any valid IPL match state:
+Build an app that answers four questions from any valid men's T20 match state (IPL first, pooled across men's T20 from Milestone 8):
 
 1. **Next ball:** probability of dot, 1, 2, 3, 4, 6, wicket, wide and no-ball outcomes.
 2. **Next over:** distribution of runs and wickets over the next six legal balls.
@@ -28,7 +28,7 @@ Deferred until after v1: live score ingestion, all-format support, user accounts
 
 IPL is the first dataset, not an architectural limit. From day one, every match and delivery carries `competition`, `format`, `gender`, `season` and `rules_version`, and ingestion is built as source adapters that emit the same canonical tables. That lets later versions add data without rewriting the feature, model or simulator layers:
 
-- **V2 — other T20 competitions:** T20 internationals, BBL, PSL, CPL, SA20, WPL and other Cricsheet leagues. Add competition embeddings/effects and competition-specific calibration; test whether pooled training improves IPL predictions or whether separate T20 models are better.
+- **V2 — other T20 competitions:** done as Milestone 8 for men's T20 (IPL + 16 leagues + men's T20Is, competition embedding, per-competition 2025 validation, IPL non-inferiority gate; see reports/milestone-8-pooled-t20.md). Women's T20 (incl. WPL) is a separate model later, per the men's/women's separation decision.
 - **V3 — ODI:** add 50-over phases, two-new-ball context, bowling allocation up to 10 overs and ODI-specific calibration. Player form can transfer across formats only through explicitly tested cross-format features.
 - **V4 — Test/first-class:** separate model and simulator rules for sessions/days, declarations, follow-on, draw probability, pitch deterioration and unlimited bowler overs. Test cricket should not be forced through the limited-overs simulator.
 - **Other sources:** Ari/Cricinfo tracking, weather, player profiles and any future licensed feed plug in as optional enrichment tables keyed to canonical match/delivery IDs, with source and licence recorded per field.
@@ -438,14 +438,34 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   frontend build is not in CI. Full report:
   `reports/milestone-7-web-app.md`; deployment: `DEPLOYMENT.md`.
 
+### Milestone 8 — Pooled men's T20
+
+- 18 Cricsheet men's T20 competitions (IPL + 16 leagues + men's T20Is),
+  canonical competition IDs, dedupe across downloads, checksum manifest;
+  The Hundred/women's/ODI/Test/non-official T20Is excluded.
+- Point-in-time features generalised: player career/form/matchup global
+  across competitions, venue/team priors per competition, competition
+  categorical + embedding; same-date snapshot isolation across
+  competitions.
+- Predeclared protocol: calendar-year splits, inner 2024, validate 2025
+  per competition + pooled, all vs restricted (full-member T20Is)
+  variants, IPL non-inferiority gate (bootstrap CI below +0.002 vs
+  Milestone 4) and per-major-competition baseline gate; dual-bundle
+  fallback if the IPL gate fails. 2026 sealed across all competitions.
+- Serving bundle format v3 (loader also accepts v2), API competition
+  parameter, live predictions for supported men's T20, frontend
+  competition selector, per-competition Model Report.
+- Results/gate verdict: `reports/milestone-8-pooled-t20.md`.
+
 ## 12. Decisions already made in this plan
 
-- IPL first, not all formats
+- IPL first, then pooled men's T20 (Milestone 8); women's/ODI/Test separate models later
+- Men's and women's models stay separate
 - Probabilities and distributions, not point predictions
 - Cricsheet-only core; weather/tracking as measured enrichments
 - LightGBM before neural network; neural network must earn its place
 - Form means context-adjusted recent residuals, separate from career skill
-- No live feed, accounts or betting features in v1
+- No accounts or betting features; live mode added after v1 with unofficial crawler feeds (personal use), paid feed deferred
 - Train on the Mac; serve a small API/frontend from the VPS
 - New public repository named `cricket-predictor`, because none of the existing
   repositories is a cricket project

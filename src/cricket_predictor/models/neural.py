@@ -49,6 +49,7 @@ import json
 import math
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -80,6 +81,7 @@ ENTITY_COLUMNS: tuple[tuple[str, int], ...] = (
     ("venue_id", 8),
     ("batting_team", 8),
     ("bowling_team", 8),
+    ("competition", 8),
 )
 UNKNOWN_INDEX = 0
 
@@ -137,8 +139,13 @@ def split_neural(
     and any season after 2025 are dropped, so 2026 can never enter.
     """
     full_train, validation = split_train_validation(df)
-    inner_train = full_train.filter(pl.col("season_start_year") <= INNER_TRAIN_MAX_SEASON)
-    inner_validation = full_train.filter(pl.col("season_start_year") == INNER_VALIDATION_SEASON)
+    year = (
+        pl.col("match_date").dt.year()
+        if df.schema.get("match_date") in (pl.Date, pl.Datetime)
+        else pl.col("season_start_year")
+    )
+    inner_train = full_train.filter(year <= INNER_TRAIN_MAX_SEASON)
+    inner_validation = full_train.filter(year == INNER_VALIDATION_SEASON)
     if inner_train.height == 0 or inner_validation.height == 0:
         raise ValueError("Inner train and inner validation splits must both be non-empty")
     return inner_train, inner_validation, full_train, validation
@@ -193,7 +200,7 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
     striker = _factorize(df["striker_id"].to_list())[order]
     bowler = _factorize(df["bowler_id"].to_list())[order]
     phases = df["phase"].to_list()
-    phase_one_hot = np.zeros((n_rows, len(PHASES)), dtype=np.float64)
+    phase_one_hot = np.zeros((n_rows, len(PHASES)), dtype=np.float32)
     for j, phase in enumerate(PHASES):
         phase_one_hot[:, j] = [1.0 if p == phase else 0.0 for p in phases]
     phase_one_hot = phase_one_hot[order]
@@ -202,11 +209,11 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
         [np.clip(runs, 0.0, 9.0) / 6.0, wicket, legal, phase_one_hot]
     )  # (n, 6); same_batter/same_bowler inserted per row below
 
-    seq_outcome_sorted = np.full((n_rows, SEQUENCE_LENGTH), PAD_OUTCOME_INDEX, dtype=np.int64)
+    seq_outcome_sorted = np.full((n_rows, SEQUENCE_LENGTH), PAD_OUTCOME_INDEX, dtype=np.int16)
     seq_numeric_sorted = np.zeros(
         (n_rows, SEQUENCE_LENGTH, len(SEQUENCE_NUMERIC_FEATURES)), dtype=np.float32
     )
-    seq_len_sorted = np.zeros(n_rows, dtype=np.int64)
+    seq_len_sorted = np.zeros(n_rows, dtype=np.int16)
 
     group_key = match_codes[order] * 100 + innings[order]
     boundaries = np.flatnonzero(np.diff(group_key)) + 1
@@ -236,7 +243,7 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
         padded_bowler = np.concatenate([np.full(pad, -1), bowler[start:end]])
         bowler_windows = np.lib.stride_tricks.sliding_window_view(padded_bowler, pad)[:length]
 
-        group_numeric = np.zeros((length, pad, len(SEQUENCE_NUMERIC_FEATURES)), dtype=np.float64)
+        group_numeric = np.zeros((length, pad, len(SEQUENCE_NUMERIC_FEATURES)), dtype=np.float32)
         group_numeric[:, :, 0:3] = numeric_windows[:, :, 0:3]
         group_numeric[:, :, 3] = striker_windows == striker[start:end, None]
         group_numeric[:, :, 4] = bowler_windows == bowler[start:end, None]
@@ -319,10 +326,11 @@ def _prepare_arrays(
     """Model-ready NumPy arrays for the rows of ``df`` selected by mask."""
     subset = df.filter(pl.Series(row_mask))
     return {
-        "tabular": encoder.transform(subset).astype(np.float32),
+        "tabular": encoder.transform(subset),
         "ids": {
             column: encode_ids(subset[column].to_list(), vocabs[column])
             for column, _ in ENTITY_COLUMNS
+            if column in vocabs
         },
         "seq_outcome": sequences["seq_outcome"][row_mask],
         "seq_numeric": sequences["seq_numeric"][row_mask],
@@ -351,22 +359,27 @@ def _build_model(
     torch = _require_torch()
     nn = torch.nn
 
+    # Entity columns present in the checkpoint: pre-Milestone-8 models have
+    # no competition embedding and must still load (bundle rollback path).
+    entity_columns = tuple((column, dim) for column, dim in ENTITY_COLUMNS if column in vocab_sizes)
+
     class NextBallNet(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.variant = variant
+            self.entity_columns = entity_columns
             self.embedding_dropout = config["embedding_dropout"]
             self.embeddings = nn.ModuleDict(
                 {
                     column: nn.Embedding(vocab_sizes[column] + 1, dim, padding_idx=UNKNOWN_INDEX)
-                    for column, dim in ENTITY_COLUMNS
+                    for column, dim in entity_columns
                 }
             )
             for embedding in self.embeddings.values():
                 nn.init.normal_(embedding.weight, std=0.05)
                 with torch.no_grad():
                     embedding.weight[UNKNOWN_INDEX].zero_()
-            embedding_dim = sum(dim for _, dim in ENTITY_COLUMNS)
+            embedding_dim = sum(dim for _, dim in entity_columns)
             input_dim = tabular_dim + embedding_dim
             if variant == "full":
                 self.outcome_embedding = nn.Embedding(
@@ -397,7 +410,7 @@ def _build_model(
 
         def forward(self, tabular, ids, seq_outcome, seq_numeric, seq_len):
             parts = [tabular]
-            for column, _ in ENTITY_COLUMNS:
+            for column, _ in self.entity_columns:
                 entity_ids = ids[column]
                 if self.training and self.embedding_dropout > 0:
                     drop = torch.rand_like(entity_ids, dtype=torch.float32)
@@ -425,24 +438,43 @@ def _build_model(
 
 
 def _to_tensors(data: dict) -> dict:
+    """Zero-copy tensors where possible (pooled arrays are gigabytes).
+
+    ``data`` may carry ``row_index``: tabular/ids/sequence arrays then
+    cover a superset of rows and ``y`` covers only the selected subset;
+    batch positions map through row_index. This lets inner/final phases
+    share one prepared array set instead of copying per split.
+    """
+
     torch = _require_torch()
-    return {
-        "tabular": torch.tensor(data["tabular"]),
-        "ids": {column: torch.tensor(values) for column, values in data["ids"].items()},
-        "seq_outcome": torch.tensor(data["seq_outcome"]),
-        "seq_numeric": torch.tensor(data["seq_numeric"]),
-        "seq_len": torch.tensor(data["seq_len"]),
-        "y": torch.tensor(data["y"]),
+
+    def _tensor(values) -> Any:
+        array = np.asarray(values)
+        if array.dtype in (np.float32, np.int64, np.int32, np.int16):
+            return torch.from_numpy(np.ascontiguousarray(array))
+        return torch.tensor(array)
+
+    tensors = {
+        "tabular": _tensor(data["tabular"]),
+        "ids": {column: _tensor(values) for column, values in data["ids"].items()},
+        "seq_outcome": _tensor(data["seq_outcome"]),
+        "seq_numeric": _tensor(data["seq_numeric"]),
+        "seq_len": _tensor(data["seq_len"]),
+        "y": torch.tensor(np.asarray(data["y"], dtype=np.int64)),
     }
+    if data.get("row_index") is not None:
+        tensors["row_index"] = torch.tensor(np.asarray(data["row_index"], dtype=np.int64))
+    return tensors
 
 
 def _batch(tensors: dict, index) -> tuple:
+    rows = tensors["row_index"][index] if "row_index" in tensors else index
     return (
-        tensors["tabular"][index],
-        {column: values[index] for column, values in tensors["ids"].items()},
-        tensors["seq_outcome"][index],
-        tensors["seq_numeric"][index],
-        tensors["seq_len"][index],
+        tensors["tabular"][rows],
+        {column: values[rows].long() for column, values in tensors["ids"].items()},
+        tensors["seq_outcome"][rows].long(),
+        tensors["seq_numeric"][rows],
+        tensors["seq_len"][rows].long(),
     )
 
 
@@ -621,11 +653,17 @@ def train_neural(
     started = time.monotonic()
 
     inner_train, inner_validation, full_train, validation = split_neural(df)
-    eligible = df.filter(
-        (pl.col("season_start_year") <= VALIDATION_SEASON) & (~pl.col("is_super_over"))
-    )
+    if df.schema.get("match_date") in (pl.Date, pl.Datetime):
+        eligible = df.filter(
+            (pl.col("match_date").dt.year() <= VALIDATION_SEASON) & (~pl.col("is_super_over"))
+        )
+        seasons = eligible["match_date"].dt.year().to_numpy()
+    else:
+        eligible = df.filter(
+            (pl.col("season_start_year") <= VALIDATION_SEASON) & (~pl.col("is_super_over"))
+        )
+        seasons = eligible["season_start_year"].to_numpy()
     sequences = build_sequences(eligible)
-    seasons = eligible["season_start_year"].to_numpy()
     masks = {
         "inner_train": seasons <= INNER_TRAIN_MAX_SEASON,
         "inner_validation": seasons == INNER_VALIDATION_SEASON,
@@ -651,7 +689,9 @@ def train_neural(
     # Inner phase: encoder/vocabularies fit on inner train only.
     inner_encoder = OneHotFeatureEncoder(feature_columns).fit(inner_train)
     inner_vocabs = {
-        column: build_vocab(inner_train[column].to_list()) for column, _ in ENTITY_COLUMNS
+        column: build_vocab(inner_train[column].to_list())
+        for column, _ in ENTITY_COLUMNS
+        if column in inner_train.columns
     }
     inner_vocab_sizes = {column: len(vocab) for column, vocab in inner_vocabs.items()}
     inner_data = {
@@ -663,7 +703,9 @@ def train_neural(
     # Final phase: encoder/vocabularies refit on all pre-2025 data.
     final_encoder = OneHotFeatureEncoder(feature_columns).fit(full_train)
     final_vocabs = {
-        column: build_vocab(full_train[column].to_list()) for column, _ in ENTITY_COLUMNS
+        column: build_vocab(full_train[column].to_list())
+        for column, _ in ENTITY_COLUMNS
+        if column in full_train.columns
     }
     final_vocab_sizes = {column: len(vocab) for column, vocab in final_vocabs.items()}
     final_data = {
@@ -1100,7 +1142,7 @@ def train_neural_from_parquet(
 
     df = (
         pl.scan_parquet(input_path)
-        .filter((pl.col("season_start_year") <= VALIDATION_SEASON) & (~pl.col("is_super_over")))
+        .filter((pl.col("match_date") < pl.date(2026, 1, 1)) & (~pl.col("is_super_over")))
         .collect()
     )
     outcome = train_neural(

@@ -1,0 +1,187 @@
+{
+  "competitions": [
+    {
+      "archive": "ipl_json.zip",
+      "bytes": 5214168,
+      "competition": "Indian Premier League",
+      "competition_id": "ipl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "46ff2f5e41147510a55502e52ea8761b216a319974cad907d6ff2d8c2d4be495",
+      "url": "https://cricsheet.org/downloads/ipl_json.zip"
+    },
+    {
+      "archive": "bbl_json.zip",
+      "bytes": 2753982,
+      "competition": "Big Bash League",
+      "competition_id": "bbl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "4124a7b6d36798b70ae461c234b83acdd55dcc20e2e77908a4a996b6a6d5e92e",
+      "url": "https://cricsheet.org/downloads/bbl_json.zip"
+    },
+    {
+      "archive": "psl_json.zip",
+      "bytes": 1510092,
+      "competition": "Pakistan Super League",
+      "competition_id": "psl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "59222dd5bec34d7a1d4510f49bbfad3a98bed21582865afe061c91defeeabef0",
+      "url": "https://cricsheet.org/downloads/psl_json.zip"
+    },
+    {
+      "archive": "cpl_json.zip",
+      "bytes": 1840153,
+      "competition": "Caribbean Premier League",
+      "competition_id": "cpl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "7faf3a13d85f9f33e9533c69b252a20052171868ea772b08fdfa5bd833f074c9",
+      "url": "https://cricsheet.org/downloads/cpl_json.zip"
+    },
+    {
+      "archive": "sat_json.zip",
+      "bytes": 533101,
+      "competition": "SA20",
+      "competition_id": "sat",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "6db3a8654554be05d3da5a28e687385c1a494636a741a926abf03cc90383fb55",
+      "url": "https://cricsheet.org/downloads/sat_json.zip"
+    },
+    {
+      "archive": "ilt_json.zip",
+      "bytes": 736874,
+      "competition": "International League T20",
+      "competition_id": "ilt",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "ed24a1adb59defdca3d762082f27f77b765a91fe39d9833b555aefbc12dc1b18",
+      "url": "https://cricsheet.org/downloads/ilt_json.zip"
+    },
+    {
+      "archive": "mlc_json.zip",
+      "bytes": 467530,
+      "competition": "Major League Cricket",
+      "competition_id": "mlc",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "0e54cad247f1f26e7ee803f6e69ce6100166e66022f3ac5818e227855502db0b",
+      "url": "https://cricsheet.org/downloads/mlc_json.zip"
+    },
+    {
+      "archive": "lpl_json.zip",
+      "bytes": 618151,
+      "competition": "Lanka Premier League",
+      "competition_id": "lpl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "092323a562e616c66cd7ada26b1f77e7f6a712de1ea6ea961b8def4f1431acbb",
+      "url": "https://cricsheet.org/downloads/lpl_json.zip"
+    },
+    {
+      "archive": "bpl_json.zip",
+      "bytes": 2001357,
+      "competition": "Bangladesh Premier League",
+      "competition_id": "bpl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "1950777526c9dd8f2270f22ff8da389f789a34328bab407783d64fbcf148db3f",
+      "url": "https://cricsheet.org/downloads/bpl_json.zip"
+    },
+    {
+      "archive": "ntb_json.zip",
+      "bytes": 6235442,
+      "competition": "T20 Blast",
+      "competition_id": "ntb",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "76d57069c4d2db9a844c9a6716f6d350fb9965d91f7889cfdb26d96fb59649ab",
+      "url": "https://cricsheet.org/downloads/ntb_json.zip"
+    },
+    {
+      "archive": "ssm_male_json.zip",
+      "bytes": 1085650,
+      "competition": "Super Smash",
+      "competition_id": "ssm",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "4fcbe7954998f5c969d46c37b19a33b39a80d71eb2a72467d7b1136f1f95222b",
+      "url": "https://cricsheet.org/downloads/ssm_male_json.zip"
+    },
+    {
+      "archive": "ctc_json.zip",
+      "bytes": 1255675,
+      "competition": "CSA T20 Challenge",
+      "competition_id": "ctc",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "f3144a7b39d05c0803a57d46d855e7436a362dc0bffc09e8a050dee3c27e2817",
+      "url": "https://cricsheet.org/downloads/ctc_json.zip"
+    },
+    {
+      "archive": "sma_json.zip",
+      "bytes": 3266677,
+      "competition": "Syed Mushtaq Ali Trophy",
+      "competition_id": "sma",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "638e989e7eb4a3b771e6685ae089fe1f5ef0fbe57db08280e3d81e384aac6493",
+      "url": "https://cricsheet.org/downloads/sma_json.zip"
+    },
+    {
+      "archive": "ipt_json.zip",
+      "bytes": 436213,
+      "competition": "Inter-Provincial Twenty20 Trophy",
+      "competition_id": "ipt",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "8208fe45b7931b7ee1a1b4b6073609a8ef760ef551cc0f49ca1305eba91e024c",
+      "url": "https://cricsheet.org/downloads/ipt_json.zip"
+    },
+    {
+      "archive": "mct_json.zip",
+      "bytes": 464803,
+      "competition": "Major Clubs T20 Tournament",
+      "competition_id": "mct",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "f05501449b319f4b24bca5583796f2e1fd103054830398d8301581e02198b470",
+      "url": "https://cricsheet.org/downloads/mct_json.zip"
+    },
+    {
+      "archive": "msl_json.zip",
+      "bytes": 231237,
+      "competition": "Mzansi Super League",
+      "competition_id": "msl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "b08f9401b68404caa6821716f2c323056f21d4f551ded5895512e7aedbaa3969",
+      "url": "https://cricsheet.org/downloads/msl_json.zip"
+    },
+    {
+      "archive": "npl_json.zip",
+      "bytes": 400066,
+      "competition": "Nepal Premier League",
+      "competition_id": "npl",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "ae33afe6e2326c1d2e0fe00c6c431dbf3735b7d3da6aa9b4358c678c0976d612",
+      "url": "https://cricsheet.org/downloads/npl_json.zip"
+    },
+    {
+      "archive": "t20s_male_json.zip",
+      "bytes": 14824607,
+      "competition": "Men's T20 Internationals",
+      "competition_id": "t20i",
+      "format": "T20",
+      "gender": "male",
+      "sha256": "c0badceef89d3b425022bbe1594189ef2a95c411c959373dd2374f3d044be16c",
+      "url": "https://cricsheet.org/downloads/t20s_male_json.zip"
+    }
+  ],
+  "downloaded_at_utc": "2026-12-27T20:07:09.855588+00:00",
+  "licence": "Open Data Commons Attribution License",
+  "source": "Cricsheet"
+}

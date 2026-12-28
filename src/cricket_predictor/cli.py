@@ -21,11 +21,14 @@ from cricket_predictor.features.build import build_features_from_parquet
 from cricket_predictor.ingest.cricsheet import (
     IPL_ARCHIVE_NAME,
     build_ipl_tables,
+    build_t20_tables,
     download_ipl_archive,
+    download_t20_archives,
     source_archive_sha256,
     write_tables,
 )
 from cricket_predictor.models.neural import train_neural_from_parquet
+from cricket_predictor.models.pooled import train_pooled
 from cricket_predictor.models.train import train_baselines_from_parquet
 from cricket_predictor.simulator.replay import (
     evaluate_simulator_from_parquet,
@@ -49,6 +52,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     all_parser.add_argument("--raw-dir", default="data/raw")
     all_parser.add_argument("--output-dir", default="data/processed")
+
+    download_t20 = subparsers.add_parser(
+        "download-t20", help="Download all pooled men's T20 Cricsheet archives"
+    )
+    download_t20.add_argument("--raw-dir", default="data/raw")
+
+    build_t20 = subparsers.add_parser(
+        "build-t20", help="Build canonical pooled men's T20 Parquet tables"
+    )
+    build_t20.add_argument("--raw-dir", default="data/raw")
+    build_t20.add_argument("--output-dir", default="data/processed-t20")
 
     features = subparsers.add_parser(
         "build-features", help="Build point-in-time features from canonical Parquet tables"
@@ -90,6 +104,19 @@ def _parser() -> argparse.ArgumentParser:
         default="artifacts/milestone-3/validation_predictions.parquet",
         help="Milestone 3 validation predictions for the logistic comparison",
     )
+    pooled = subparsers.add_parser(
+        "train-pooled",
+        help="Train Milestone 8 pooled men's T20 variants (2026 sealed)",
+    )
+    pooled.add_argument("--input", default="data/processed-t20/features.parquet")
+    pooled.add_argument("--output-dir", default="artifacts/milestone-8")
+    pooled.add_argument("--threads", type=int, default=4)
+    pooled.add_argument(
+        "--ipl-reference",
+        default="artifacts/milestone-4/validation_predictions.parquet",
+        help="Milestone 4 IPL 2025 predictions for the non-inferiority gate",
+    )
+
     evaluate = subparsers.add_parser(
         "evaluate-simulator",
         help="Replay eligible 2025 innings through the simulator (Milestone 5)",
@@ -157,11 +184,18 @@ def _parser() -> argparse.ArgumentParser:
 
     bundle = subparsers.add_parser(
         "build-bundle",
-        help="Build the Milestone 7 serving bundle from pipeline artifacts",
+        help="Build the pooled men's T20 serving bundle (format v3) from "
+        "Milestone 8 artifacts; pass --data-dir data/processed "
+        "--artifact-dir artifacts/milestone-4 for the legacy IPL-only v2 bundle",
     )
-    bundle.add_argument("--data-dir", default="data/processed")
-    bundle.add_argument("--artifact-dir", default="artifacts/milestone-4")
-    bundle.add_argument("--output-dir", default="artifacts/serving-bundle")
+    bundle.add_argument("--data-dir", default="data/processed-t20")
+    bundle.add_argument("--artifact-dir", default="artifacts/milestone-8")
+    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v3")
+    bundle.add_argument(
+        "--ipl-bundle-dir",
+        default=None,
+        help="Previous IPL-only bundle (required for dual-bundle design)",
+    )
 
     serve = subparsers.add_parser(
         "serve", help="Serve the web app API (requires the 'api' and 'neural' extras)"
@@ -177,6 +211,24 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "download-ipl":
         print(json.dumps(download_ipl_archive(args.raw_dir), indent=2, sort_keys=True))
+        return 0
+    if args.command == "download-t20":
+        manifest = download_t20_archives(args.raw_dir)
+        print(
+            json.dumps(
+                {
+                    "competitions": len(manifest["competitions"]),
+                    "bytes": sum(e["bytes"] for e in manifest["competitions"]),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "build-t20":
+        tables, build_report = build_t20_tables(args.raw_dir)
+        report = write_tables(tables, args.output_dir, extra_report=build_report)
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "build-features":
         report = build_features_from_parquet(args.input_dir, args.output_dir)
@@ -220,6 +272,29 @@ def main(argv: list[str] | None = None) -> int:
             "runtime_seconds": summary["runtime_seconds"],
         }
         print(json.dumps(headline, indent=2, sort_keys=True))
+        return 0
+    if args.command == "train-pooled":
+        summary = train_pooled(
+            args.input,
+            args.output_dir,
+            threads=args.threads,
+            ipl_reference_predictions=args.ipl_reference,
+        )
+        print(
+            json.dumps(
+                {
+                    "variants": {
+                        v: summary["variants"][v]["metrics"]["log_loss"]
+                        for v in summary["variants"]
+                    },
+                    "ipl_gate": summary["ipl_gate"],
+                    "shipping": summary["shipping"],
+                    "runtime_seconds": summary["runtime_seconds"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 0
     if args.command == "evaluate-simulator":
         summary = evaluate_simulator_from_parquet(
@@ -317,7 +392,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(headline, indent=2, sort_keys=True))
         return 0
     if args.command == "build-bundle":
-        summary = build_bundle(args.data_dir, args.artifact_dir, args.output_dir)
+        summary = build_bundle(
+            args.data_dir, args.artifact_dir, args.output_dir, ipl_bundle_dir=args.ipl_bundle_dir
+        )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
     if args.command == "serve":

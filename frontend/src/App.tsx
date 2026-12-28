@@ -80,9 +80,51 @@ function teamColour(name: string): string {
   return TEAM_COLOURS[name] ?? "var(--accent)";
 }
 
-function currentTeams(metadata: Metadata) {
-  const latest = metadata.teams[0]?.last_season;
-  return metadata.teams.filter((t) => t.last_season === latest);
+function competitionsOf(metadata: Metadata) {
+  return (
+    metadata.competitions ?? [
+      {
+        competition_id: "ipl",
+        name: "Indian Premier League",
+        teams: metadata.teams,
+        venues: metadata.venues,
+      },
+    ]
+  );
+}
+
+function competitionOf(metadata: Metadata, competitionId: string) {
+  const competitions = competitionsOf(metadata);
+  return (
+    competitions.find((c) => c.competition_id === competitionId) ??
+    competitions[0]
+  );
+}
+
+function currentTeams(metadata: Metadata, competitionId = "ipl") {
+  const teams = competitionOf(metadata, competitionId).teams;
+  // Current = played within ~13 months of the competition's most recent
+  // match. Exact season-string equality hides active teams in straddle
+  // seasons (BBL 2024/25 vs 2025/26) and internationals.
+  const seen = teams
+    .map((t) => (t.last_seen ? Date.parse(t.last_seen) : NaN))
+    .filter((v) => Number.isFinite(v));
+  if (seen.length) {
+    const latest = Math.max(...seen);
+    const current = teams.filter(
+      (t) => t.last_seen && latest - Date.parse(t.last_seen) <= 400 * 86400_000,
+    );
+    if (current.length >= 2) return current;
+  }
+  const latestSeason = teams[0]?.last_season;
+  const current = teams.filter((t) => t.last_season === latestSeason);
+  return current.length >= 2 ? current : teams.slice(0, Math.max(2, current.length));
+}
+
+function validCompetition(metadata: Metadata, id: string): string {
+  return competitionsOf(metadata).some((c) => c.competition_id === id)
+    ? id
+    : competitionsOf(metadata)[0].competition_id;
 }
 
 // --- Shareable URL state -------------------------------------------------
@@ -225,14 +267,17 @@ function PlayerSelect(props: {
 
 function TeamVenueFields(props: {
   metadata: Metadata;
+  competition: string;
   battingTeam: string;
   bowlingTeam: string;
   venueId: string;
+  setCompetition: (v: string) => void;
   setBattingTeam: (v: string) => void;
   setBowlingTeam: (v: string) => void;
   setVenueId: (v: string) => void;
 }) {
-  const teams = currentTeams(props.metadata);
+  const competition = competitionOf(props.metadata, props.competition);
+  const teams = currentTeams(props.metadata, props.competition);
   const teamField = (
     label: string,
     value: string,
@@ -255,11 +300,23 @@ function TeamVenueFields(props: {
   );
   return (
     <>
+      <Field label="Competition">
+        <select
+          value={props.competition}
+          onChange={(e) => props.setCompetition(e.target.value)}
+        >
+          {competitionsOf(props.metadata).map((c) => (
+            <option key={c.competition_id} value={c.competition_id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </Field>
       {teamField("Batting team", props.battingTeam, props.setBattingTeam)}
       {teamField("Bowling team", props.bowlingTeam, props.setBowlingTeam)}
       <Field label="Venue">
         <select value={props.venueId} onChange={(e) => props.setVenueId(e.target.value)}>
-          {props.metadata.venues.map((v) => (
+          {competition.venues.map((v) => (
             <option key={v.venue_id} value={v.venue_id}>
               {v.name}
               {v.city ? `, ${v.city}` : ""}
@@ -402,18 +459,23 @@ function ValidationList({ errors }: { errors: string[] }) {
   );
 }
 
-function useDefaults(metadata: Metadata) {
-  const teams = currentTeams(metadata);
+function useDefaults(metadata: Metadata, competitionId = "ipl") {
+  const teams = currentTeams(metadata, competitionId);
   const batting = teams[0];
   const bowling = teams[1] ?? teams[0];
-  const batters = [...metadata.players]
-    .filter((p) => p.balls_faced >= 500)
+  const byId = new Map(metadata.players.map((p) => [p.player_id, p]));
+  const squadPlayers = (team: typeof batting) =>
+    team.squad
+      .map((entry) => byId.get(entry.player_id))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  const batters = squadPlayers(batting)
+    .sort((a, b) => b.balls_faced - a.balls_faced)
     .slice(0, 5);
-  const bowlers = [...metadata.players]
-    .filter((p) => p.balls_bowled >= 500)
+  const bowlers = squadPlayers(bowling)
+    .sort((a, b) => b.balls_bowled - a.balls_bowled)
     .slice(0, 5);
-  const venue =
-    metadata.venues.find((v) => v.name.includes("Wankhede")) ?? metadata.venues[0];
+  const venues = competitionOf(metadata, competitionId).venues;
+  const venue = venues.find((v) => v.name.includes("Wankhede")) ?? venues[0];
   return { batting, bowling, batters, bowlers, venue };
 }
 
@@ -421,25 +483,47 @@ function validPlayer(metadata: Metadata, id: string, fallback: string): string {
   return metadata.players.some((p) => p.player_id === id) ? id : fallback;
 }
 
-function validTeam(metadata: Metadata, name: string, fallback: string): string {
-  return currentTeams(metadata).some((t) => t.name === name) ? name : fallback;
+function validTeam(
+  metadata: Metadata,
+  name: string,
+  fallback: string,
+  competitionId = "ipl",
+): string {
+  return currentTeams(metadata, competitionId).some((t) => t.name === name)
+    ? name
+    : fallback;
 }
 
-function validVenue(metadata: Metadata, id: string, fallback: string): string {
-  return metadata.venues.some((v) => v.venue_id === id) ? id : fallback;
+function validVenue(
+  metadata: Metadata,
+  id: string,
+  fallback: string,
+  competitionId = "ipl",
+): string {
+  return competitionOf(metadata, competitionId).venues.some(
+    (v) => v.venue_id === id,
+  )
+    ? id
+    : fallback;
 }
 
 function MatchupLab({ metadata }: { metadata: Metadata }) {
-  const defaults = useMemo(() => useDefaults(metadata), [metadata]);
   const params = useMemo(urlParams, []);
+  const [competition, setCompetitionState] = useState(() =>
+    validCompetition(metadata, paramStr(params, "m_comp", "ipl")),
+  );
+  const defaults = useMemo(
+    () => useDefaults(metadata, competition),
+    [metadata, competition],
+  );
   const [battingTeam, setBattingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "m_bat", defaults.batting.name), defaults.batting.name),
+    validTeam(metadata, paramStr(params, "m_bat", defaults.batting.name), defaults.batting.name, competition),
   );
   const [bowlingTeam, setBowlingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "m_bowl", defaults.bowling.name), defaults.bowling.name),
+    validTeam(metadata, paramStr(params, "m_bowl", defaults.bowling.name), defaults.bowling.name, competition),
   );
   const [venueId, setVenueId] = useState(() =>
-    validVenue(metadata, paramStr(params, "m_venue", defaults.venue.venue_id), defaults.venue.venue_id),
+    validVenue(metadata, paramStr(params, "m_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
   );
   const [striker, setStriker] = useState(() =>
     validPlayer(metadata, paramStr(params, "m_striker", defaults.batters[0].player_id), defaults.batters[0].player_id),
@@ -464,13 +548,13 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
 
   useEffect(() => {
     writeUrl("matchup", {
-      m_bat: battingTeam, m_bowl: bowlingTeam, m_venue: venueId,
+      m_comp: competition, m_bat: battingTeam, m_bowl: bowlingTeam, m_venue: venueId,
       m_striker: striker, m_nonstriker: nonStriker, m_bowler: bowler,
       m_innings: state.innings, m_over: state.over, m_ball: state.ball,
       m_score: state.score, m_wickets: state.wickets, m_target: state.target,
       m_sruns: strikerRuns, m_sballs: strikerBalls,
     });
-  }, [battingTeam, bowlingTeam, venueId, striker, nonStriker, bowler, state, strikerRuns, strikerBalls]);
+  }, [competition, battingTeam, bowlingTeam, venueId, striker, nonStriker, bowler, state, strikerRuns, strikerBalls]);
 
   const errors = stateErrors(battingTeam, bowlingTeam, state);
   if (striker === nonStriker) errors.push("Striker and non-striker must be different players.");
@@ -480,6 +564,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
   const mutation = useMutation<NextBallResult, Error, void>({
     mutationFn: () =>
       predictNextBall({
+        competition,
         batting_team: battingTeam,
         bowling_team: bowlingTeam,
         striker_id: striker,
@@ -505,10 +590,11 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
   const mostLikely = result
     ? [...result.distribution].sort((a, b) => b.probability - a.probability)[0]
     : null;
+  const compTeams = competitionOf(metadata, competition).teams;
   const battingSquadIds =
-    metadata.teams.find((t) => t.name === battingTeam)?.squad.map((p) => p.player_id) ?? [];
+    compTeams.find((t) => t.name === battingTeam)?.squad.map((p) => p.player_id) ?? [];
   const bowlingSquadIds =
-    metadata.teams.find((t) => t.name === bowlingTeam)?.squad.map((p) => p.player_id) ?? [];
+    compTeams.find((t) => t.name === bowlingTeam)?.squad.map((p) => p.player_id) ?? [];
 
   const presets = [
     {
@@ -540,7 +626,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         What happens on the <strong>next ball</strong> of this matchup? Pick the
         teams, players and match state — or start from a preset — and get the
         full probability distribution over outcomes. Player form and career
-        snapshots are as of the end of IPL 2025. Your inputs are in the URL,
+        snapshots are as of the end of 2025 across men's T20. Your inputs are in the URL,
         so you can share a scenario by copying the link.
       </p>
       <PresetBar presets={presets} />
@@ -548,6 +634,18 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         <div className="card form">
           <TeamVenueFields
             metadata={metadata}
+            competition={competition}
+            setCompetition={(next) => {
+              setCompetitionState(next);
+              const nextDefaults = useDefaults(metadata, next);
+              setBattingTeam(nextDefaults.batting.name);
+              setBowlingTeam(nextDefaults.bowling.name);
+              setVenueId(nextDefaults.venue.venue_id);
+              if (nextDefaults.batters[0]) setStriker(nextDefaults.batters[0].player_id);
+              if (nextDefaults.batters[1]) setNonStriker(nextDefaults.batters[1].player_id);
+              if (nextDefaults.bowlers[0]) setBowler(nextDefaults.bowlers[0].player_id);
+              mutation.reset();
+            }}
             battingTeam={battingTeam}
             bowlingTeam={bowlingTeam}
             venueId={venueId}
@@ -681,16 +779,22 @@ function WinGauge(props: { win: number; tie: number; loss: number; battingTeam: 
 }
 
 function Simulator({ metadata }: { metadata: Metadata }) {
-  const defaults = useMemo(() => useDefaults(metadata), [metadata]);
   const params = useMemo(urlParams, []);
+  const [competition, setCompetitionState] = useState(() =>
+    validCompetition(metadata, paramStr(params, "s_comp", "ipl")),
+  );
+  const defaults = useMemo(
+    () => useDefaults(metadata, competition),
+    [metadata, competition],
+  );
   const [battingTeam, setBattingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "s_bat", defaults.batting.name), defaults.batting.name),
+    validTeam(metadata, paramStr(params, "s_bat", defaults.batting.name), defaults.batting.name, competition),
   );
   const [bowlingTeam, setBowlingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "s_bowl", defaults.bowling.name), defaults.bowling.name),
+    validTeam(metadata, paramStr(params, "s_bowl", defaults.bowling.name), defaults.bowling.name, competition),
   );
   const [venueId, setVenueId] = useState(() =>
-    validVenue(metadata, paramStr(params, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id),
+    validVenue(metadata, paramStr(params, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
   );
   const [state, setState] = useState<MatchState>({
     innings: paramNum(params, "s_innings", 2) === 1 ? 1 : 2,
@@ -708,17 +812,18 @@ function Simulator({ metadata }: { metadata: Metadata }) {
 
   useEffect(() => {
     writeUrl("simulator", {
-      s_bat: battingTeam, s_bowl: bowlingTeam, s_venue: venueId,
+      s_comp: competition, s_bat: battingTeam, s_bowl: bowlingTeam, s_venue: venueId,
       s_innings: state.innings, s_over: state.over, s_ball: state.ball,
       s_score: state.score, s_wickets: state.wickets, s_target: state.target,
       s_sims: nSims,
     });
-  }, [battingTeam, bowlingTeam, venueId, state, nSims]);
+  }, [competition, battingTeam, bowlingTeam, venueId, state, nSims]);
 
   const errors = stateErrors(battingTeam, bowlingTeam, state);
 
-  const battingSquad = metadata.teams.find((t) => t.name === battingTeam)?.squad ?? [];
-  const bowlingSquad = metadata.teams.find((t) => t.name === bowlingTeam)?.squad ?? [];
+  const compTeams = competitionOf(metadata, competition).teams;
+  const battingSquad = compTeams.find((t) => t.name === battingTeam)?.squad ?? [];
+  const bowlingSquad = compTeams.find((t) => t.name === bowlingTeam)?.squad ?? [];
   // Bowling pool: squad members with a real bowling record, top six.
   const bowlingPool = useMemo(() => {
     const byId = new Map(metadata.players.map((p) => [p.player_id, p]));
@@ -731,6 +836,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
   const mutation = useMutation<SimulateResult, Error, void>({
     mutationFn: () =>
       simulate({
+        competition,
         batting_team: battingTeam,
         bowling_team: bowlingTeam,
         batting_order: battingSquad.slice(0, 11).map((p) => p.player_id),
@@ -787,6 +893,15 @@ function Simulator({ metadata }: { metadata: Metadata }) {
         <div className="card form">
           <TeamVenueFields
             metadata={metadata}
+            competition={competition}
+            setCompetition={(next) => {
+              setCompetitionState(next);
+              const nextDefaults = useDefaults(metadata, next);
+              setBattingTeam(nextDefaults.batting.name);
+              setBowlingTeam(nextDefaults.bowling.name);
+              setVenueId(nextDefaults.venue.venue_id);
+              mutation.reset();
+            }}
             battingTeam={battingTeam}
             bowlingTeam={bowlingTeam}
             venueId={venueId}
@@ -981,7 +1096,7 @@ function ModelReport() {
         its probabilities are honest, and what it can&apos;t do.
       </p>
       <p className="headline">
-        On held-out IPL 2025, the served model&apos;s next-ball log loss was{" "}
+        On held-out 2025, the served model&apos;s next-ball log loss was{" "}
         <strong>{served.log_loss.toFixed(4)}</strong> — better than logistic
         regression, and its 80% innings-total intervals contained the actual
         total <strong>{pct(Number(replay.coverage_80), 0)}</strong> of the
@@ -1087,6 +1202,36 @@ function ModelReport() {
           </table>
         </div>
       </div>
+      {report.per_competition && report.per_competition.length > 0 && (
+        <div className="card">
+          <h3>Validation by competition (2025)</h3>
+          <p className="note">
+            One pooled model across men's T20 leagues and internationals.
+            Log loss lower is better; phase/logistic are baselines trained
+            on pre-2025 data only.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th>Competition</th><th>Matches</th><th>Log loss ↓</th>
+                <th>ECE ↓</th><th>Phase</th><th>Logistic</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.per_competition.map((row) => (
+                <tr key={row.competition_id}>
+                  <td>{row.name}</td>
+                  <td>{row.matches}</td>
+                  <td>{row.log_loss.toFixed(4)}</td>
+                  <td>{row.ece.toFixed(4)}</td>
+                  <td>{row.phase_log_loss?.toFixed(4) ?? "—"}</td>
+                  <td>{row.logistic_log_loss?.toFixed(4) ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <div className="card">
         <h3>Data sources</h3>
         {report.data_sources.map((s) => (
@@ -1142,9 +1287,10 @@ function Live() {
   return (
     <section>
       <p className="lede">
-        Live scores refresh every 30 seconds. Predictions run only for IPL
-        T20 matches — the model is IPL-only, so other competitions are
-        score-only rather than fed through the wrong model. If the feed is
+        Live scores refresh every 30 seconds. Predictions run for supported
+        men's T20 competitions; women's, ODI, Test, 100-ball and
+        unrecognised competitions are score-only rather than fed through
+        the wrong model. If the feed is
         down, enter the state manually in the Matchup Lab / Match Simulator.
       </p>
       {list.isPending ? (
@@ -1277,7 +1423,7 @@ export default function App() {
       <header>
         <h1>Cricket Predictor</h1>
         <p>
-          Probabilistic IPL predictions — distributions, not certainties.
+          Probabilistic men's T20 predictions — distributions, not certainties.
           {metadataQuery.data && (
             <> Model {metadataQuery.data.model_version}, snapshots {metadataQuery.data.snapshot_as_of}.</>
           )}

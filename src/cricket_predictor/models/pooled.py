@@ -1,0 +1,659 @@
+"""Milestone 8: pooled men's T20 neural model training/evaluation.
+
+Predeclared protocol (written before any 2025 evaluation; see
+reports/milestone-8-pooled-t20.md):
+
+- Data: Cricsheet men's T20 only, 18 competitions (see competitions.py).
+  2026 is the sealed final test across all competitions and is filtered out
+  of the lazy scan, so it is never loaded.
+- Calendar-year splits: inner train <2024, inner validation 2024 (early
+  stopping + temperature), final train <2025, validation 2025 per
+  competition and pooled. Super overs excluded.
+- Variants: ``all`` (every men's T20 incl. associate T20Is) and
+  ``restricted`` (leagues + T20Is where both teams are ICC full members).
+  Both are evaluated on the identical full 2025 validation set.
+- Architecture: Milestone 4 full model (embeddings + tabular MLP + GRU)
+  plus a competition embedding. Team/competition identity enters through
+  embeddings only, not tabular one-hots (hundreds of teams would blow up
+  the tabular width); all other tabular features are unchanged.
+- Compute-adjusted hyperparameters fixed a priori for ~9x the IPL data:
+  batch 2048, max 8 inner epochs, patience 2; everything else as M4.
+  3-seed temperature-scaled ensemble, seeds 42/43/44.
+- Gates: (1) IPL non-inferiority — match-bootstrap 95% CI for
+  (pooled - IPL-only M4) log loss on IPL 2025 entirely below +0.002;
+  (2) pooled beats phase and logistic baselines on every major competition
+  (>=25 validation matches). If no pooled variant passes gate 1, serving
+  ships dual-bundle (IPL-only for IPL, pooled elsewhere).
+- Shipping variant: the pooled variant with lower pooled 2025 log loss
+  among those passing gate 1; if none passes, the lower pooled log loss
+  variant ships for non-IPL competitions in the dual design. (Selection on
+  validation is disclosed; 2026 remains the unbiased final test.)
+
+Runs checkpoint per seed under the output directory and resume, because a
+full run is hours on this VM.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+
+from cricket_predictor.competitions import FULL_MEMBER_TEAMS, split_team_key
+from cricket_predictor.evaluation.metrics import (
+    OUTCOME_CLASSES,
+    bootstrap_log_loss_diff,
+    encode_outcomes,
+    summarise,
+)
+from cricket_predictor.models.neural import (
+    DEFAULT_SEEDS,
+    ENTITY_COLUMNS,
+    NEURAL_CONFIG,
+    _predict_logits,
+    _require_torch,
+    _train_one,
+    apply_temperature,
+    build_sequences,
+    build_vocab,
+    encode_ids,
+    fit_temperature,
+    softmax,
+)
+from cricket_predictor.models.train import (
+    MODEL_FEATURE_COLUMNS,
+    OneHotFeatureEncoder,
+    conditional_mean_runs,
+)
+
+VARIANTS: tuple[str, ...] = ("all", "restricted")
+MAJOR_COMPETITION_MIN_MATCHES = 25
+IPL_NONINFERIORITY_MARGIN = 0.002
+IPL_REFERENCE_LOG_LOSS = 1.5955
+
+# Entity identity via embeddings only (see module docstring).
+POOLED_FEATURE_COLUMNS: list[str] = [
+    c for c in MODEL_FEATURE_COLUMNS if c not in ("batting_team", "bowling_team", "competition")
+]
+LOGISTIC_FEATURE_COLUMNS: list[str] = [
+    c for c in MODEL_FEATURE_COLUMNS if c not in ("batting_team", "bowling_team")
+]
+
+POOLED_CONFIG = {
+    **NEURAL_CONFIG,
+    "batch_size": 2048,
+    "max_epochs": 8,
+    "patience": 2,
+}
+
+_LOAD_COLUMNS = [
+    "delivery_id",
+    "match_id",
+    "competition_id",
+    "match_date",
+    "innings_index",
+    "delivery_index_in_innings",
+    "striker_id",
+    "bowler_id",
+    "venue_id",
+    "label_outcome_class",
+    "label_runs_total",
+    "label_wicket",
+    "label_is_legal",
+    *MODEL_FEATURE_COLUMNS,
+]
+
+
+def variant_mask(frame: pl.DataFrame, variant: str) -> np.ndarray:
+    """Rows included in a variant's training data (validation is always all)."""
+
+    if variant == "all":
+        return np.ones(frame.height, dtype=bool)
+    if variant != "restricted":
+        raise ValueError(f"Unknown variant {variant!r}")
+    competition = frame["competition_id"].to_numpy()
+    batting = np.array([split_team_key(v)[1] for v in frame["batting_team"].to_list()])
+    bowling = np.array([split_team_key(v)[1] for v in frame["bowling_team"].to_list()])
+    full = np.array(
+        [
+            b in FULL_MEMBER_TEAMS and w in FULL_MEMBER_TEAMS
+            for b, w in zip(batting, bowling, strict=True)
+        ]
+    )
+    return (competition != "t20i") | full
+
+
+def _encoder_to_json(encoder: OneHotFeatureEncoder) -> dict[str, Any]:
+    return {
+        "columns": encoder.columns,
+        "numeric_columns": encoder.numeric_columns,
+        "categorical_columns": encoder.categorical_columns,
+        "medians": encoder.medians_,
+        "means": encoder.means_,
+        "stds": encoder.stds_,
+        "categories": encoder.categories_,
+        "feature_names": encoder.feature_names_,
+    }
+
+
+def _phase_baseline(
+    frame: pl.DataFrame, train_mask: np.ndarray, validation_mask: np.ndarray
+) -> np.ndarray:
+    """Per-competition phase distribution from pre-2025 rows, pooled fallback."""
+
+    y = encode_outcomes(frame["label_outcome_class"].to_list())
+    phases = frame["phase"].to_list()
+    competitions = frame["competition_id"].to_list()
+    alpha = 1.0
+    global_counts = np.bincount(y[train_mask], minlength=len(OUTCOME_CLASSES)) + alpha
+    global_dist = global_counts / global_counts.sum()
+    by_key: dict[tuple[str, str], np.ndarray] = {}
+    grouped: dict[tuple[str, str], list[int]] = {}
+    for i in np.flatnonzero(train_mask):
+        grouped.setdefault((competitions[i], phases[i]), []).append(int(i))
+    for key, rows in grouped.items():
+        counts = np.bincount(y[rows], minlength=len(OUTCOME_CLASSES)) + alpha
+        by_key[key] = counts / counts.sum()
+    out = np.tile(global_dist, (int(validation_mask.sum()), 1))
+    for j, i in enumerate(np.flatnonzero(validation_mask)):
+        out[j] = by_key.get((competitions[i], phases[i]), global_dist)
+    return out
+
+
+def _logistic_baseline(
+    frame: pl.DataFrame,
+    train_mask: np.ndarray,
+    validation_mask: np.ndarray,
+    *,
+    epochs: int = 3,
+    chunk_rows: int = 200_000,
+) -> np.ndarray:
+    """Pooled multinomial logistic (SGD log-loss, chunked partial_fit).
+
+    Context baseline only: fixed a priori (alpha 1e-5, constant eta0
+    0.01, 3 epochs, averaged weights), competition one-hot included,
+    team identity excluded. (The default SGD schedule diverges at this
+    alpha; constant step is the standard stable choice.)
+    """
+
+    from sklearn.linear_model import SGDClassifier
+
+    train = frame.filter(pl.Series(train_mask))
+    encoder = OneHotFeatureEncoder(LOGISTIC_FEATURE_COLUMNS).fit(train)
+    y_all = encode_outcomes(frame["label_outcome_class"].to_list())
+    train_idx = np.flatnonzero(train_mask)
+    rng = np.random.default_rng(42)
+    model = SGDClassifier(
+        loss="log_loss",
+        alpha=1e-5,
+        learning_rate="constant",
+        eta0=0.01,
+        max_iter=1,
+        tol=None,
+        average=True,
+        random_state=42,
+        n_jobs=1,
+    )
+    classes = np.arange(len(OUTCOME_CLASSES))
+    for _epoch in range(epochs):
+        order = rng.permutation(train_idx)
+        for start in range(0, len(order), chunk_rows):
+            rows = order[start : start + chunk_rows]
+            chunk = frame[rows.tolist()]
+            model.partial_fit(encoder.transform(chunk), y_all[rows], classes=classes)
+    validation = frame.filter(pl.Series(validation_mask))
+    proba = np.empty((validation.height, len(OUTCOME_CLASSES)), dtype=np.float64)
+    for start in range(0, validation.height, chunk_rows):
+        chunk = validation.slice(start, chunk_rows)
+        proba[start : start + chunk.height] = model.predict_proba(encoder.transform(chunk))
+    # SGD classes_ is 0..9 by construction (classes passed to partial_fit).
+    order = [list(model.classes_).index(i) for i in classes]
+    return proba[:, order]
+
+
+def _per_competition_metrics(
+    frame: pl.DataFrame,
+    validation_mask: np.ndarray,
+    predictions: dict[str, np.ndarray],
+    mean_runs: np.ndarray,
+) -> dict[str, Any]:
+    validation = frame.filter(pl.Series(validation_mask))
+    y = encode_outcomes(validation["label_outcome_class"].to_list())
+    runs = validation["label_runs_total"].to_numpy().astype(np.float64)
+    competitions = validation["competition_id"].to_numpy()
+    match_ids = validation["match_id"].to_numpy()
+    out: dict[str, Any] = {}
+    for competition_id in sorted(set(competitions.tolist())):
+        rows = competitions == competition_id
+        entry: dict[str, Any] = {
+            "matches": int(len(set(match_ids[rows].tolist()))),
+            "deliveries": int(rows.sum()),
+            "models": {},
+        }
+        for name, proba in predictions.items():
+            metrics = summarise(y[rows], proba[rows], runs[rows], mean_runs)
+            entry["models"][name] = {
+                k: metrics[k] for k in ("log_loss", "brier_wicket", "brier_boundary", "binned_ece")
+            }
+        out[competition_id] = entry
+    return out
+
+
+def _prepare_all(
+    frame: pl.DataFrame,
+    encoder: OneHotFeatureEncoder,
+    vocabs: dict[str, dict],
+    sequences: dict[str, np.ndarray],
+) -> dict[str, Any]:
+    """Model arrays for every eligible row, shared across splits."""
+
+    return {
+        "tabular": encoder.transform(frame),
+        "ids": {
+            column: encode_ids(frame[column].to_list(), vocabs[column]).astype(np.int32)
+            for column, _ in ENTITY_COLUMNS
+        },
+        "seq_outcome": sequences["seq_outcome"],
+        "seq_numeric": sequences["seq_numeric"],
+        "seq_len": sequences["seq_len"],
+        "y_all": encode_outcomes(frame["label_outcome_class"].to_list()),
+    }
+
+
+def _view(prepared: dict[str, Any], mask: np.ndarray) -> dict[str, Any]:
+    """Split view over shared prepared arrays (no per-split copies)."""
+
+    rows = np.flatnonzero(mask)
+    return {**prepared, "row_index": rows, "y": prepared["y_all"][rows]}
+
+
+def train_pooled(
+    features_path: str | Path = "data/processed-t20/features.parquet",
+    output_dir: str | Path = "artifacts/milestone-8",
+    *,
+    variants: tuple[str, ...] = VARIANTS,
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    threads: int | None = 4,
+    config: dict | None = None,
+    ipl_reference_predictions: str | Path | None = (
+        "artifacts/milestone-4/validation_predictions.parquet"
+    ),
+    baselines: bool = True,
+) -> dict[str, Any]:
+    torch = _require_torch()
+    if threads is not None:
+        torch.set_num_threads(threads)
+    config = {**POOLED_CONFIG, **(config or {})}
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+
+    frame = (
+        pl.scan_parquet(features_path)
+        .filter((pl.col("match_date") < pl.date(2026, 1, 1)) & (~pl.col("is_super_over")))
+        .select(_LOAD_COLUMNS)
+        .collect()
+    )
+    # Downcast numerics and categorise strings: the pooled frame is
+    # millions of rows wide and training must fit in a few GB.
+    frame = frame.with_columns(
+        [
+            pl.col(name).cast(pl.Float32)
+            for name, dtype in frame.schema.items()
+            if dtype in (pl.Float64, pl.Int64, pl.Int32)
+            and name not in ("innings_index", "delivery_index_in_innings")
+        ]
+        + [
+            pl.col(name).cast(pl.Categorical)
+            for name, dtype in frame.schema.items()
+            if dtype == pl.String and name != "delivery_id"
+        ]
+    )
+    # Defensive: feature files built before the 7+ fold carry a "7+" label.
+    frame = frame.with_columns(
+        pl.when(pl.col("label_outcome_class") == "7+")
+        .then(pl.lit("6"))
+        .otherwise(pl.col("label_outcome_class"))
+        .alias("label_outcome_class")
+    )
+    years = frame["match_date"].dt.year().to_numpy()
+    validation_mask = years == 2025
+    print(
+        f"eligible rows {frame.height:,}; validation 2025 {int(validation_mask.sum()):,}",
+        flush=True,
+    )
+    sequences = build_sequences(frame)
+    y_val = encode_outcomes(
+        frame.filter(pl.Series(validation_mask))["label_outcome_class"].to_list()
+    )
+    runs_val = (
+        frame.filter(pl.Series(validation_mask))["label_runs_total"].to_numpy().astype(np.float64)
+    )
+    full_train_frame = frame.filter(pl.Series(years < 2025))
+    mean_runs = conditional_mean_runs(
+        full_train_frame,
+        encode_outcomes(full_train_frame["label_outcome_class"].to_list()),
+    )
+    del full_train_frame
+
+    results: dict[str, Any] = {
+        "config": {k: list(v) if isinstance(v, tuple) else v for k, v in config.items()},
+        "seeds": list(seeds),
+        "eligible_rows": frame.height,
+        "validation_rows": int(validation_mask.sum()),
+        "variants": {},
+    }
+    predictions: dict[str, np.ndarray] = {}
+
+    for variant in variants:
+        variant_started = time.monotonic()
+        included = variant_mask(frame, variant)
+        masks = {
+            "inner_train": included & (years < 2024),
+            "inner_validation": included & (years == 2024),
+            "full_train": included & (years < 2025),
+            "validation": validation_mask,
+        }
+        variant_dir = output / variant
+        variant_dir.mkdir(parents=True, exist_ok=True)
+
+        # Inner phase: early stopping + temperature.
+        inner_train_frame = frame.filter(pl.Series(masks["inner_train"])).select(
+            [*POOLED_FEATURE_COLUMNS, *[c for c, _ in ENTITY_COLUMNS]]
+        )
+        inner_encoder = OneHotFeatureEncoder(POOLED_FEATURE_COLUMNS).fit(inner_train_frame)
+        inner_vocabs = {
+            column: build_vocab(inner_train_frame[column].to_list()) for column, _ in ENTITY_COLUMNS
+        }
+        inner_vocab_sizes = {c: len(v) for c, v in inner_vocabs.items()}
+        inner_tabular_dim = len(inner_encoder.feature_names_)
+        del inner_train_frame
+        gc.collect()
+        inner_prepared = _prepare_all(frame, inner_encoder, inner_vocabs, sequences)
+        inner_data = {
+            name: _view(inner_prepared, masks[name]) for name in ("inner_train", "inner_validation")
+        }
+        inner_runs = []
+        for seed in seeds:
+            run_path = variant_dir / f"inner_seed{seed}.json"
+            if run_path.is_file():
+                inner_runs.append(json.loads(run_path.read_text()))
+                print(f"{variant} inner seed={seed} resumed", flush=True)
+                continue
+            run = _train_one(
+                seed,
+                "full",
+                inner_data["inner_train"],
+                inner_data["inner_validation"],
+                inner_tabular_dim,
+                inner_vocab_sizes,
+                config,
+                max_epochs=config["max_epochs"],
+                patience=config["patience"],
+                label=f"{variant} inner",
+            )
+            entry = {
+                "seed": seed,
+                "best_epoch": run["best_epoch"],
+                "inner_log_loss": run["validation_log_loss"],
+                "temperature": fit_temperature(
+                    run["validation_logits"], inner_data["inner_validation"]["y"]
+                ),
+                "runtime_seconds": run["runtime_seconds"],
+                "history": run["history"],
+            }
+            run_path.write_text(json.dumps(entry, indent=2) + "\n")
+            inner_runs.append(entry)
+            del run
+            gc.collect()
+        del inner_data, inner_prepared, inner_encoder, inner_vocabs
+        gc.collect()
+        selected_epochs = int(np.median([r["best_epoch"] for r in inner_runs]))
+        print(
+            f"{variant}: inner best epochs {[r['best_epoch'] for r in inner_runs]}, "
+            f"selected {selected_epochs}",
+            flush=True,
+        )
+
+        # Final phase: retrain on all pre-2025 variant rows.
+        final_train_frame = frame.filter(pl.Series(masks["full_train"])).select(
+            [*POOLED_FEATURE_COLUMNS, *[c for c, _ in ENTITY_COLUMNS]]
+        )
+        final_encoder = OneHotFeatureEncoder(POOLED_FEATURE_COLUMNS).fit(final_train_frame)
+        final_vocabs = {
+            column: build_vocab(final_train_frame[column].to_list()) for column, _ in ENTITY_COLUMNS
+        }
+        final_vocab_sizes = {c: len(v) for c, v in final_vocabs.items()}
+        tabular_dim = len(final_encoder.feature_names_)
+        (variant_dir / "encoder.json").write_text(
+            json.dumps(_encoder_to_json(final_encoder), indent=2, sort_keys=True) + "\n"
+        )
+        (variant_dir / "vocabs.json").write_text(json.dumps(final_vocabs, sort_keys=True) + "\n")
+        del final_train_frame
+        gc.collect()
+        final_prepared = _prepare_all(frame, final_encoder, final_vocabs, sequences)
+        final_data = {
+            name: _view(final_prepared, masks[name]) for name in ("full_train", "validation")
+        }
+        final_runs = []
+        validation_logits = []
+        for inner_run, seed in zip(inner_runs, seeds, strict=True):
+            run_path = variant_dir / f"final_seed{seed}.json"
+            logits_path = variant_dir / f"validation_logits_seed{seed}.npy"
+            checkpoint_path = variant_dir / f"full_seed{seed}.pt"
+            if run_path.is_file() and logits_path.is_file() and checkpoint_path.is_file():
+                final_runs.append(json.loads(run_path.read_text()))
+                validation_logits.append(np.load(logits_path))
+                print(f"{variant} final seed={seed} resumed", flush=True)
+                continue
+            run = _train_one(
+                seed,
+                "full",
+                final_data["full_train"],
+                None,
+                tabular_dim,
+                final_vocab_sizes,
+                config,
+                max_epochs=selected_epochs,
+                patience=config["patience"],
+                label=f"{variant} final",
+            )
+            logits = _predict_logits(run["model"], final_data["validation"])
+            torch.save(run["model"].state_dict(), checkpoint_path)
+            np.save(logits_path, logits.astype(np.float32))
+            entry = {
+                "seed": seed,
+                "temperature": inner_run["temperature"],
+                "runtime_seconds": run["runtime_seconds"],
+                "validation_log_loss_raw": summarise(y_val, softmax(logits), runs_val, mean_runs)[
+                    "log_loss"
+                ],
+            }
+            run_path.write_text(json.dumps(entry, indent=2) + "\n")
+            final_runs.append(entry)
+            validation_logits.append(logits)
+            del run
+            gc.collect()
+        del final_data, final_prepared
+        gc.collect()
+
+        raw_ensemble = np.mean([softmax(logits) for logits in validation_logits], axis=0)
+        scaled_ensemble = np.mean(
+            [
+                apply_temperature(logits, run["temperature"])
+                for logits, run in zip(validation_logits, final_runs, strict=True)
+            ],
+            axis=0,
+        )
+        predictions[f"pooled_{variant}"] = scaled_ensemble
+        variant_metrics = summarise(y_val, scaled_ensemble, runs_val, mean_runs)
+        results["variants"][variant] = {
+            "train_rows": int(masks["full_train"].sum()),
+            "inner_train_rows": int(masks["inner_train"].sum()),
+            "inner_validation_rows": int(masks["inner_validation"].sum()),
+            "selected_epochs": selected_epochs,
+            "inner_runs": [{k: v for k, v in r.items() if k != "history"} for r in inner_runs],
+            "final_runs": final_runs,
+            "tabular_dim": tabular_dim,
+            "vocab_sizes": final_vocab_sizes,
+            "metrics": {k: v for k, v in variant_metrics.items() if k != "calibration_by_class"},
+            "metrics_raw_log_loss": summarise(y_val, raw_ensemble, runs_val, mean_runs)["log_loss"],
+            "calibration_by_class": variant_metrics["calibration_by_class"],
+            "runtime_seconds": time.monotonic() - variant_started,
+        }
+        print(
+            f"{variant}: pooled 2025 log loss {variant_metrics['log_loss']:.4f}",
+            flush=True,
+        )
+
+    if baselines:
+        predictions["phase"] = _phase_baseline(frame, years < 2025, validation_mask)
+        print("phase baseline done", flush=True)
+        predictions["logistic"] = _logistic_baseline(frame, years < 2025, validation_mask)
+        print("logistic baseline done", flush=True)
+        results["baselines"] = {
+            name: {
+                k: v
+                for k, v in summarise(y_val, predictions[name], runs_val, mean_runs).items()
+                if k != "calibration_by_class"
+            }
+            for name in ("phase", "logistic")
+        }
+
+    results["per_competition"] = _per_competition_metrics(
+        frame, validation_mask, predictions, mean_runs
+    )
+
+    # IPL non-inferiority gate vs the Milestone 4 IPL-only ensemble.
+    validation = frame.filter(pl.Series(validation_mask))
+    ipl_rows = (validation["competition_id"] == "ipl").to_numpy()
+    results["ipl_gate"] = {}
+    reference = None
+    if ipl_reference_predictions is not None:
+        ref_path = Path(ipl_reference_predictions)
+        if ref_path.is_file():
+            ref_frame = pl.read_parquet(ref_path)
+            columns = [f"m4_full_p_{outcome}" for outcome in OUTCOME_CLASSES]
+            ipl_validation = validation.filter(pl.col("competition_id") == "ipl")
+            joined = ipl_validation.select("delivery_id").join(
+                ref_frame.select(["delivery_id", *columns]), on="delivery_id", how="left"
+            )
+            if (
+                joined.height == ipl_validation.height
+                and joined[columns[0]].null_count() == 0
+                and ref_frame["delivery_id"].n_unique() == ref_frame.height
+            ):
+                reference = joined.select(columns).to_numpy().astype(np.float64)
+    if reference is not None:
+        ref_ipl = reference
+        ref_log_loss = summarise(y_val[ipl_rows], ref_ipl, runs_val[ipl_rows], mean_runs)[
+            "log_loss"
+        ]
+        results["ipl_reference_log_loss"] = ref_log_loss
+        for variant in variants:
+            proba = predictions[f"pooled_{variant}"][ipl_rows]
+            boot = bootstrap_log_loss_diff(
+                y_val[ipl_rows],
+                proba,
+                ref_ipl,
+                validation["match_id"].to_numpy()[ipl_rows],
+            )
+            results["ipl_gate"][variant] = {
+                **boot,
+                "margin": IPL_NONINFERIORITY_MARGIN,
+                "passed": bool(boot["ci_95_high"] < IPL_NONINFERIORITY_MARGIN),
+            }
+
+    # Baseline gate per major competition.
+    results["baseline_gate"] = {}
+    for variant in variants:
+        failures = []
+        for competition_id, entry in results["per_competition"].items():
+            if entry["matches"] < MAJOR_COMPETITION_MIN_MATCHES:
+                continue
+            pooled_ll = entry["models"][f"pooled_{variant}"]["log_loss"]
+            for baseline in ("phase", "logistic"):
+                if (
+                    baseline in entry["models"]
+                    and pooled_ll >= entry["models"][baseline]["log_loss"]
+                ):
+                    failures.append(
+                        {
+                            "competition_id": competition_id,
+                            "baseline": baseline,
+                            "pooled_log_loss": pooled_ll,
+                            "baseline_log_loss": entry["models"][baseline]["log_loss"],
+                        }
+                    )
+        results["baseline_gate"][variant] = {
+            "major_min_matches": MAJOR_COMPETITION_MIN_MATCHES,
+            "passed": not failures,
+            "failures": failures,
+        }
+
+    # Non-IPL log loss: the dual design's pooled model serves non-IPL only,
+    # so variant selection there uses non-IPL validation rows.
+    non_ipl_rows = ~ipl_rows
+    results["non_ipl_log_loss"] = {
+        variant: summarise(
+            y_val[non_ipl_rows],
+            predictions[f"pooled_{variant}"][non_ipl_rows],
+            runs_val[non_ipl_rows],
+            mean_runs,
+        )["log_loss"]
+        for variant in variants
+    }
+    if reference is None:
+        print(
+            "WARNING: IPL reference predictions missing/incomplete; "
+            "IPL gate unmeasured, shipping defaults to dual bundle",
+            flush=True,
+        )
+
+    # Shipping decision per predeclared rule: a single pooled model ships
+    # only if it passes both the IPL non-inferiority gate and the baseline
+    # gate; otherwise the dual design ships (IPL-only for IPL).
+    baseline_passing = [
+        v for v in variants if results["baseline_gate"].get(v, {}).get("passed", True)
+    ]
+    passing = [v for v in baseline_passing if results["ipl_gate"].get(v, {}).get("passed")]
+    if passing:
+        shipping = min(passing, key=lambda v: results["variants"][v]["metrics"]["log_loss"])
+        rule = "lower pooled 2025 log loss among variants passing both gates"
+    else:
+        pool = baseline_passing or list(variants)
+        shipping = min(pool, key=lambda v: results["non_ipl_log_loss"][v])
+        rule = (
+            "no variant passed both gates: dual bundle (IPL-only for IPL), "
+            "lower non-IPL 2025 log loss among baseline-gate passers"
+            if baseline_passing
+            else "no variant passed the baseline gate: dual bundle, lower "
+            "non-IPL 2025 log loss (baseline gate failure reported, not hidden)"
+        )
+        if reference is None:
+            rule += "; IPL gate unmeasured (reference predictions missing)"
+    results["shipping"] = {
+        "variant": shipping,
+        "dual_bundle": not passing,
+        "rule": rule,
+    }
+    results["runtime_seconds"] = time.monotonic() - started
+    results["torch_version"] = torch.__version__
+
+    # Persist predictions + metrics (artifacts only, never committed).
+    prediction_frame = validation.select(
+        ["delivery_id", "match_id", "competition_id", "match_date", "label_outcome_class"]
+    )
+    for name, proba in predictions.items():
+        for i, outcome in enumerate(OUTCOME_CLASSES):
+            prediction_frame = prediction_frame.with_columns(
+                pl.Series(f"{name}_p_{outcome}", proba[:, i])
+            )
+    prediction_frame.write_parquet(output / "validation_predictions.parquet")
+    (output / "metrics.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")
+    return results

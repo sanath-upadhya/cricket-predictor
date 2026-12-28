@@ -32,7 +32,15 @@ BOWLERS = [f"bowler-{i}" for i in range(6)]
 
 
 class _FakeSnapshots:
-    def bundle_for(self, batting_order, bowling_pool, venue_id, batting_team, bowling_team):
+    def bundle_for(
+        self,
+        batting_order,
+        bowling_pool,
+        venue_id,
+        batting_team,
+        bowling_team,
+        competition_id="ipl",
+    ):
         return SnapshotBundle(
             batter={p: {} for p in batting_order},
             bowler={p: {} for p in bowling_pool},
@@ -135,12 +143,14 @@ def _espn_header():
     }
 
 
-def test_parse_header_ipl_predictions_vs_score_only():
+def test_parse_header_supported_t20_predictions():
     matches = parse_header(_espn_header())
     by_id = {m["id"]: m for m in matches}
     assert by_id["1:10"]["predictions_available"] is True
-    assert by_id["2:20"]["predictions_available"] is False
-    assert "IPL-only" in by_id["2:20"]["predictions_reason"]
+    assert by_id["1:10"]["competition_id"] == "ipl"
+    # Milestone 8: BBL is a supported pooled competition now.
+    assert by_id["2:20"]["predictions_available"] is True
+    assert by_id["2:20"]["competition_id"] == "bbl"
 
 
 def _player(pid, name, batting, active, runs=0, balls=0, pos=None):

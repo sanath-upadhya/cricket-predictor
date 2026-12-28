@@ -22,11 +22,13 @@ Crawler notes (verified 2026-12-27 from the dev VM):
   to a clear "feed unavailable/delayed" state; the rest of the app is
   unaffected.
 
-Predictions are only produced for IPL T20 matches (the competition the
-served model was trained/validated on). Every other competition is
-score-only with an explicit reason; the IPL model is never run on
-other competitions. Live inference only: nothing here persists live
-data or tunes anything on it (2026 remains the sealed final test).
+Predictions are produced for supported men's T20 competitions (the
+pooled Milestone 8 model: IPL, other men's T20 leagues and men's T20
+internationals). Women's, ODI, Test, 100-ball and unrecognised
+competitions are score-only with an explicit reason; a model is never
+run outside its validated competition set. Live inference only: nothing
+here persists live data or tunes anything on it (2026 remains the
+sealed final test).
 """
 
 from __future__ import annotations
@@ -43,6 +45,8 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any, Protocol
 
+from cricket_predictor.competitions import COMPETITIONS, competition_name
+
 logger = logging.getLogger("cricket_predictor.live")
 
 HEADER_URL = (
@@ -54,9 +58,9 @@ SUMMARY_URL = (
 )
 USER_AGENT = "cricket-predictor-personal/0.3 (+https://cricket.sanathupadhya.com)"
 FEED_SOURCE_NOTE = (
-    "Live scores via an unofficial ESPNcricinfo feed (personal use); "
-    "may break or be delayed. Predictions use the IPL model and are "
-    "only shown for IPL matches."
+    "Live scores via an unofficial feed (personal use); may break or "
+    "be delayed. Predictions use the pooled men's T20 model and are "
+    "only shown for supported men's T20 competitions."
 )
 
 # IPL team name aliases seen in feeds vs bundle (Cricsheet) names.
@@ -132,6 +136,34 @@ def _is_ipl(competition: str, description: str = "") -> bool:
     return "indian premier league" in text or bool(re.search(r"\bipl\b", text))
 
 
+def detect_competition(competition: str, description: str = "") -> str | None:
+    """Map feed series/match text to a canonical competition_id, or None.
+
+    Women's and 100-ball competitions deliberately return None (separate
+    models later); alias matching uses word boundaries so e.g. "IPL" does
+    not fire inside other words.
+    """
+
+    text = f"{competition} {description}".lower().replace("-", " ")
+    # Vetoes: women's/youth/A-team/legends/100-ball are outside the
+    # validated men's T20 set even when a league alias also appears.
+    if re.search(
+        r"\bwomen\b|\bwt20\b|\bwpl\b|\bwbbl\b|the hundred|"
+        r"under 19|\bu19\b|\byouth\b|\ba team\b|\blegends?\b",
+        text,
+    ):
+        return None
+    # Asia Cup is a men's T20 international tournament only in T20 years.
+    if "asia cup" in text and ("t20" in text or "twenty20" in text):
+        return "t20i"
+    for entry in COMPETITIONS:
+        for alias in entry.feed_aliases:
+            alias = alias.replace("-", " ")
+            if re.search(rf"\b{re.escape(alias)}\b", text):
+                return entry.competition_id
+    return None
+
+
 def _format_hint(competition: str, description: str, summary: str = "") -> str:
     text = f"{competition} {description} {summary}".lower()
     if "t20" in text or "twenty20" in text:
@@ -147,14 +179,17 @@ def predictions_reason(match: dict[str, Any]) -> tuple[bool, str]:
     """Whether predictions may be shown, and why not if not."""
     if match.get("state") != "in":
         return False, "Match is not in play."
-    if not match.get("is_ipl"):
+    competition_id = match.get("competition_id")
+    if competition_id is None and match.get("is_ipl"):
+        competition_id = "ipl"
+    if competition_id is None:
         return (
             False,
             "Predictions are not available for this competition yet "
-            "(the served model is IPL-only).",
+            "(supported: men's T20 leagues and men's T20 internationals).",
         )
-    if match.get("format") not in (None, "T20"):
-        return False, "Predictions are only available for IPL T20 matches."
+    if match.get("format") not in (None, "", "T20", "unknown"):
+        return False, "Predictions are only available for men's T20 matches."
     return True, ""
 
 
@@ -181,6 +216,7 @@ def parse_header(payload: Any) -> list[dict[str, Any]]:
                 "state": state,  # pre | in | post
                 "status_text": event.get("summary", ""),
                 "format": _format_hint(competition, description),
+                "competition_id": detect_competition(competition, description),
                 "is_ipl": _is_ipl(competition, description),
                 "teams": [
                     {
@@ -361,6 +397,7 @@ def parse_summary(payload: Any, *, match_id: str) -> dict[str, Any]:
         "state": state,
         "status_text": status.get("summary", ""),
         "format": fmt,
+        "competition_id": detect_competition(league_name, description),
         "is_ipl": _is_ipl(league_name, description),
         "teams": [
             {"name": t["name"], "abbreviation": t["abbreviation"], "score": t["score"]}
@@ -531,9 +568,10 @@ class LiveFeedService:
     def _detail_with_fallback(self, owners, match_id):
         detail = self._fetch_with_fallback(owners, lambda a: a.get_match(match_id))
         complete = bool(detail.get("striker") and detail.get("current_bowler"))
-        if complete or not detail.get("is_ipl"):
+        if complete or not detail.get("predictions_available"):
             return detail
-        # Incomplete IPL state: try other sources, matching by team pair.
+        # Incomplete supported-competition state: try other sources,
+        # matching by team pair.
         wanted = {t["name"].lower() for t in detail.get("teams", [])}
         for adapter in self.adapters:
             if adapter in owners:
@@ -581,15 +619,21 @@ class NameMapper:
 
     def __init__(self, metadata: dict[str, Any]) -> None:
         self.metadata = metadata
-        self._players_by_exact: dict[str, str] = {}
+        self._players_by_exact: dict[str, list[str]] = {}
         self._players_by_key: dict[tuple[str, str], list[str]] = {}
         for player in metadata.get("players", []):
             exact = " ".join(_normalize(player["name"]))
-            self._players_by_exact[exact] = player["player_id"]
+            self._players_by_exact.setdefault(exact, []).append(player["player_id"])
             for key in _name_keys(player["name"]):
                 self._players_by_key.setdefault(key, []).append(player["player_id"])
         self._venues = metadata.get("venues", [])
         self._teams = {t["name"] for t in metadata.get("teams", [])}
+        self._teams_by_competition = {
+            entry["competition_id"]: {t["name"] for t in entry.get("teams", [])}
+            for entry in metadata.get("competitions", [])
+        }
+        for names in self._teams_by_competition.values():
+            self._teams |= names
 
     def player_id(self, feed_player: dict[str, Any] | None) -> str | None:
         if not feed_player:
@@ -598,8 +642,9 @@ class NameMapper:
             if not candidate:
                 continue
             exact = " ".join(_normalize(candidate))
-            if exact in self._players_by_exact:
-                return self._players_by_exact[exact]
+            ids = self._players_by_exact.get(exact, [])
+            if len(ids) == 1:
+                return ids[0]
         for candidate in (feed_player.get("name"), feed_player.get("batting_name")):
             if not candidate:
                 continue
@@ -616,14 +661,21 @@ class NameMapper:
         for venue in self._venues:
             if " ".join(_normalize(venue["name"])) == needle:
                 return venue["venue_id"]
-        # Fall back to the ground name before the city suffix.
-        ground = needle.split(",")[0].strip()
+        # Fall back to the ground name before the city suffix
+        # ("Eden Gardens, Kolkata" -> "Eden Gardens").
+        ground = " ".join(_normalize(feed_venue.split(",")[0]))
         matches = [
             v for v in self._venues if " ".join(_normalize(v["name"])).startswith(ground) and ground
         ]
         return matches[0]["venue_id"] if len(matches) == 1 else None
 
-    def team_name(self, feed_team: str) -> str:
+    def team_name(self, feed_team: str, competition_id: str | None = None) -> str:
+        known = self._teams_by_competition.get(competition_id or "", set())
+        if known:
+            if feed_team in known:
+                return feed_team
+            alias = TEAM_ALIASES.get(" ".join(_normalize(feed_team)))
+            return alias if alias in known else feed_team
         if feed_team in self._teams:
             return feed_team
         alias = TEAM_ALIASES.get(" ".join(_normalize(feed_team)))
@@ -641,7 +693,7 @@ def live_predictions(
     *,
     n_sims: int = LIVE_SIMS,
 ) -> dict[str, Any]:
-    """Next-ball + simulation summary for an IPL live state.
+    """Next-ball + simulation summary for a supported men's T20 live state.
 
     Returns a dict with ``available`` False and a reason when the state
     is incomplete (e.g. between innings, striker unknown); the caller
@@ -656,14 +708,23 @@ def live_predictions(
             "available": False,
             "reason": "Waiting for a complete live state (striker/bowler).",
         }
+    if innings.get("number", 1) > 2:
+        return {"available": False, "reason": "Super over: predictions not available."}
     if innings["wickets"] >= 10 or innings["legal_balls"] >= 120:
         return {"available": False, "reason": "Innings complete."}
     if innings["target_runs"] and innings["score"] >= innings["target_runs"]:
         return {"available": False, "reason": "Target reached."}
 
+    competition_id = match.get("competition_id") or ("ipl" if match.get("is_ipl") else None)
+    supported = getattr(service, "supported_competitions", None)
+    if competition_id is None or (supported is not None and competition_id not in supported):
+        return {
+            "available": False,
+            "reason": "Predictions are not available for this competition in the served bundle.",
+        }
     mapper = NameMapper(service.metadata)
-    batting_team = mapper.team_name(innings["batting_team"])
-    bowling_team = mapper.team_name(innings["bowling_team"])
+    batting_team = mapper.team_name(innings["batting_team"], competition_id)
+    bowling_team = mapper.team_name(innings["bowling_team"], competition_id)
     venue_id = mapper.venue_id(match.get("venue", ""))
 
     def mapped(player: dict[str, Any] | None, fallback: str) -> tuple[str, bool]:
@@ -686,6 +747,10 @@ def live_predictions(
     for required in (striker_id, non_striker_id):
         if required not in order:
             order.append(required)
+    if len(order) > 11:
+        # Keep the current pair inside the simulated XI.
+        tail = [pid for pid in order if pid not in (striker_id, non_striker_id)]
+        order = tail[:9] + [striker_id, non_striker_id]
     # Remaining batters in feed order; pad from the bundle squad via the
     # service's own ordering if the feed order is short.
     pool: list[str] = []
@@ -698,7 +763,7 @@ def live_predictions(
     if bowler_id not in pool:
         pool.insert(0, bowler_id)
     # The simulator needs >=5 bowlers; top up from the bundle squad.
-    squad = service._squad_ids(bowling_team)  # noqa: SLF001 - same package glue
+    squad = service._squad_ids(bowling_team, competition_id)  # noqa: SLF001
     for player_id in squad:
         if len(pool) >= 6:
             break
@@ -710,6 +775,7 @@ def live_predictions(
         filler += 1
 
     state = {
+        "competition": competition_id,
         "batting_team": batting_team,
         "bowling_team": bowling_team,
         "venue_id": venue_id,
@@ -737,21 +803,29 @@ def live_predictions(
             "bowler_wickets": match["current_bowler"]["bowling_wickets"],
         }
     )
-    batter_figures = [
-        {"player_id": pid, "runs": p["runs"], "balls": p["balls_faced"]}
-        for pid, p in zip(order, match.get("batting_order", []), strict=False)
-        if p.get("batted")
-    ]
-    bowler_figures = [
-        {
-            "player_id": pid,
-            "legal_balls": p["bowling_legal_balls"],
-            "runs_conceded": p["bowling_runs_conceded"],
-            "wickets": p["bowling_wickets"],
-        }
-        for pid, p in zip(pool, match.get("bowling_pool", []), strict=False)
-        if p.get("bowled")
-    ]
+    batter_figures = []
+    for player in match.get("batting_order", []):
+        if not player.get("batted"):
+            continue
+        pid = mapper.player_id(player)
+        if pid and pid in order:
+            batter_figures.append(
+                {"player_id": pid, "runs": player["runs"], "balls": player["balls_faced"]}
+            )
+    bowler_figures = []
+    for player in match.get("bowling_pool", []):
+        if not player.get("bowled"):
+            continue
+        pid = mapper.player_id(player)
+        if pid and pid in pool:
+            bowler_figures.append(
+                {
+                    "player_id": pid,
+                    "legal_balls": player["bowling_legal_balls"],
+                    "runs_conceded": player["bowling_runs_conceded"],
+                    "wickets": player["bowling_wickets"],
+                }
+            )
     previous_id = mapper.player_id(match.get("previous_bowler"))
     simulation = service.simulate_innings(
         {
@@ -907,6 +981,7 @@ def parse_cricbuzz_list(html: str) -> list[dict[str, Any]]:
                     "state": _cb_state(str(info.get("state", ""))),
                     "status_text": info.get("status", ""),
                     "format": _cb_format(str(info.get("matchFormat", ""))),
+                    "competition_id": detect_competition(competition, description),
                     "is_ipl": _is_ipl(competition, description),
                     "teams": [
                         {
@@ -1049,6 +1124,7 @@ def parse_cricbuzz_match(
         "state": _cb_state(str(header.get("state", ""))),
         "status_text": header.get("status", ""),
         "format": _cb_format(str(header.get("matchFormat", ""))),
+        "competition_id": detect_competition(competition, description),
         "is_ipl": _is_ipl(competition, description),
         "teams": [
             {
@@ -1157,9 +1233,14 @@ def _html_match(match_id, slug, text, source):
         else ("post" if re.search(r"won by|Match drawn|Match tied", text) else "pre")
     )
     fmt = _slug_format(slug)
-    is_ipl = "indian-premier-league" in slug or bool(re.search(r"\bIPL\b", text))
-    competition = "Indian Premier League" if is_ipl else ""
-    avail, reason = predictions_reason({"state": state, "is_ipl": is_ipl, "format": fmt})
+    is_ipl = "indian-premier-league" in slug or bool(re.search(r"(?<![a-z])ipl(?![a-z])", slug))
+    # Slug only: page chunks contain unrelated matches/leagues and must
+    # not determine (or veto) this match's competition.
+    competition_id = detect_competition(slug.replace("-", " "))
+    competition = competition_name(competition_id) if competition_id else ""
+    avail, reason = predictions_reason(
+        {"state": state, "is_ipl": is_ipl, "competition_id": competition_id, "format": fmt}
+    )
     return {
         "id": match_id,
         "competition": competition,
@@ -1173,6 +1254,7 @@ def _html_match(match_id, slug, text, source):
             re.search(r"[^.]*won by[^.]*", text).group(0).strip() if "won by" in text else state
         ),
         "format": fmt,
+        "competition_id": competition_id,
         "is_ipl": is_ipl,
         "teams": teams,
         "predictions_available": avail,

@@ -88,11 +88,20 @@ class _BoundedCache:
 
 
 class SerializedSnapshots:
-    """Prior-match snapshots loaded from the bundle's npz state."""
+    """Prior-match snapshots loaded from the bundle's npz state.
+
+    Accepts a state directory containing snapshots.{npz,index.json}
+    (bundle v3: state/pooled or state/ipl) or a whole v2 bundle dir.
+    Both snapshot layouts are supported: v2 venue_team cartesian, and
+    v3 venue/team split by competition context.
+    """
 
     def __init__(self, bundle_dir: Path) -> None:
-        index = json.loads((bundle_dir / "state" / "snapshots_index.json").read_text())
-        arrays = np.load(bundle_dir / "state" / "snapshots.npz")
+        state_dir = bundle_dir
+        if not (state_dir / "snapshots_index.json").is_file():
+            state_dir = bundle_dir / "state"
+        index = json.loads((state_dir / "snapshots_index.json").read_text())
+        arrays = np.load(state_dir / "snapshots.npz")
         self._unknown = index["unknown_key"]
         self._batter = (
             index["batter_columns"],
@@ -109,11 +118,30 @@ class SerializedSnapshots:
             arrays["matchup"],
             {(b, w): i + 1 for i, (b, w) in enumerate(index["matchup_keys"])},
         )
-        self._venue_team = (
-            index["venue_team_columns"],
-            arrays["venue_team"],
-            {tuple(k): i for i, k in enumerate(index["venue_team_keys"])},
-        )
+        if "venue_team_keys" in index:
+            self._venue_team = (
+                index["venue_team_columns"],
+                arrays["venue_team"],
+                {tuple(k): i for i, k in enumerate(index["venue_team_keys"])},
+            )
+            self._venue = None
+        else:
+            self._venue_team = None
+            self._venue = (
+                index["venue_columns"],
+                arrays["venue"],
+                {tuple(k): i for i, k in enumerate(index["venue_keys"])},
+            )
+            self._team_batting = (
+                index["team_batting_columns"],
+                arrays["team_batting"],
+                {tuple(k): i for i, k in enumerate(index["team_keys"])},
+            )
+            self._team_bowling = (
+                index["team_bowling_columns"],
+                arrays["team_bowling"],
+                {tuple(k): i for i, k in enumerate(index["team_keys"])},
+            )
 
     @staticmethod
     def _row(spec: Any, key: Any, default_row: int = 0) -> dict[str, Any]:
@@ -121,7 +149,26 @@ class SerializedSnapshots:
         row = matrix[index.get(key, default_row)]
         return {column: float(row[j]) for j, column in enumerate(columns)}
 
-    def bundle_for(self, batting_order, bowling_pool, venue_id, batting_team, bowling_team):
+    def bundle_for(
+        self,
+        batting_order,
+        bowling_pool,
+        venue_id,
+        batting_team,
+        bowling_team,
+        competition_id: str = "ipl",
+    ):
+        if self._venue_team is not None:
+            venue_team = self._row(
+                self._venue_team,
+                (venue_id or self._unknown, batting_team, bowling_team),
+            )
+        else:
+            venue_team = {
+                **self._row(self._venue, (competition_id, venue_id or self._unknown)),
+                **self._row(self._team_batting, (competition_id, batting_team)),
+                **self._row(self._team_bowling, (competition_id, bowling_team)),
+            }
         return SnapshotBundle(
             batter={p: self._row(self._batter, p) for p in batting_order},
             bowler={p: self._row(self._bowler, p) for p in bowling_pool},
@@ -130,10 +177,7 @@ class SerializedSnapshots:
                 for b in batting_order
                 for w in bowling_pool
             },
-            venue_team=self._row(
-                self._venue_team,
-                (venue_id or self._unknown, batting_team, bowling_team),
-            ),
+            venue_team=venue_team,
         )
 
 
@@ -148,14 +192,17 @@ def _load_event_table(bundle_dir: Path) -> EventTable:
     return EventTable(events)
 
 
-def _load_predictor(bundle_dir: Path, threads: int) -> NeuralEnsemblePredictor:
-    """Neural ensemble from serialised encoder/vocabs + checkpoints."""
+def _load_predictor(model_dir: Path, threads: int) -> NeuralEnsemblePredictor:
+    """Neural ensemble from serialised encoder/vocabs + checkpoints.
+
+    ``model_dir`` contains encoder.json/vocabs.json/metrics.json and
+    full_seed*.pt (v2: <bundle>/model; v3: <bundle>/models/<route>).
+    """
     from cricket_predictor.models.neural import NEURAL_CONFIG, _build_model, _require_torch
     from cricket_predictor.models.train import OneHotFeatureEncoder
 
     torch = _require_torch()
     torch.set_num_threads(threads)
-    model_dir = bundle_dir / "model"
     metrics = json.loads((model_dir / "metrics.json").read_text())
     encoder_data = json.loads((model_dir / "encoder.json").read_text())
     encoder = OneHotFeatureEncoder(encoder_data["columns"])
@@ -175,7 +222,8 @@ def _load_predictor(bundle_dir: Path, threads: int) -> NeuralEnsemblePredictor:
     config = {**NEURAL_CONFIG, **metrics["config"]}
     config["hidden_dims"] = tuple(config["hidden_dims"])
     models, temperatures = [], []
-    for run in metrics["variants"]["full"]["final_runs"]:
+    final_runs = metrics.get("final_runs") or metrics["variants"]["full"]["final_runs"]
+    for run in final_runs:
         checkpoint = model_dir / f"full_seed{run['seed']}.pt"
         model = _build_model(
             metrics["tabular_dim"],
@@ -212,24 +260,56 @@ class PredictorService:
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(var, str(threads))
 
-        if predictor is None:
-            predictor = _load_predictor(self.bundle_dir, threads)
-        self.sim_predictor = predictor
-        # Separate assembler state for next-ball so simulations (which
-        # hold their lock for seconds) never block it.
-        if isinstance(predictor, NeuralEnsemblePredictor):
-            self.ball_predictor = NeuralEnsemblePredictor(
-                predictor.models,
-                predictor.temperatures,
-                predictor.encoder,
-                predictor.vocabs,
-                chunk_size=predictor.chunk_size,
-            )
+        # Routes: "pooled" (v3) and optionally "ipl" (dual design or v2).
+        self._routes: dict[str, dict[str, Any]] = {}
+        if predictor is not None:
+            self._routes["pooled"] = {"sim": predictor, "ball": predictor}
+            if snapshot_provider is not None:
+                self._routes["pooled"]["snapshots"] = snapshot_provider
+        elif self.manifest.get("bundle_format_version", 2) == 3:
+            pooled = _load_predictor(self.bundle_dir / "models" / "pooled", threads)
+            self._routes["pooled"] = {
+                "sim": pooled,
+                "ball": NeuralEnsemblePredictor(
+                    pooled.models,
+                    pooled.temperatures,
+                    pooled.encoder,
+                    pooled.vocabs,
+                    chunk_size=pooled.chunk_size,
+                ),
+                "snapshots": SerializedSnapshots(self.bundle_dir / "state" / "pooled"),
+            }
+            if self.manifest.get("dual_bundle"):
+                ipl = _load_predictor(self.bundle_dir / "models" / "ipl", threads)
+                self._routes["ipl"] = {
+                    "sim": ipl,
+                    "ball": NeuralEnsemblePredictor(
+                        ipl.models,
+                        ipl.temperatures,
+                        ipl.encoder,
+                        ipl.vocabs,
+                        chunk_size=ipl.chunk_size,
+                    ),
+                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / "ipl"),
+                }
         else:
-            self.ball_predictor = predictor
-
+            legacy = _load_predictor(self.bundle_dir / "model", threads)
+            self._routes["ipl"] = {
+                "sim": legacy,
+                "ball": NeuralEnsemblePredictor(
+                    legacy.models,
+                    legacy.temperatures,
+                    legacy.encoder,
+                    legacy.vocabs,
+                    chunk_size=legacy.chunk_size,
+                ),
+                "snapshots": SerializedSnapshots(self.bundle_dir),
+            }
+        default_route = "pooled" if "pooled" in self._routes else "ipl"
+        self.sim_predictor = self._routes[default_route]["sim"]
+        self.ball_predictor = self._routes[default_route]["ball"]
         if snapshot_provider is None:
-            snapshot_provider = SerializedSnapshots(self.bundle_dir)
+            snapshot_provider = self._routes[default_route].get("snapshots")
         if event_table is None:
             event_table = _load_event_table(self.bundle_dir)
         if metadata is None:
@@ -237,16 +317,49 @@ class PredictorService:
         self.snapshot_provider = snapshot_provider
         self.event_table = event_table
         self.metadata = metadata
+        self._legacy_metadata = "competitions" not in self.metadata
+        if self._legacy_metadata:
+            self.metadata["competitions"] = [
+                {
+                    "competition_id": "ipl",
+                    "name": "Indian Premier League",
+                    "teams": self.metadata.get("teams", []),
+                    "venues": self.metadata.get("venues", []),
+                }
+            ]
+        self.model_version = self.metadata.get("model_version", MODEL_VERSION)
 
         self._ball_lock = threading.Lock()
         self._sim_lock = threading.Lock()
         self._ball_cache = _BoundedCache(512)
         self._sim_cache = _BoundedCache(32)
 
-    def _squad_ids(self, team: str) -> list[str]:
-        for entry in self.metadata["teams"]:
-            if entry["name"] == team:
-                return [p["player_id"] for p in entry["squad"]]
+    @property
+    def supported_competitions(self) -> set[str]:
+        return {c["competition_id"] for c in self.metadata.get("competitions", [])}
+
+    def _route(self, competition: str) -> dict[str, Any]:
+        if competition not in self.supported_competitions:
+            raise ValueError(
+                f"Competition {competition!r} is not supported by the served bundle "
+                f"(supported: {sorted(self.supported_competitions)})"
+            )
+        if competition == "ipl" and "ipl" in self._routes:
+            return self._routes["ipl"]
+        if "pooled" in self._routes:
+            return self._routes["pooled"]
+        return self._routes["ipl"]
+
+    def _squad_ids(self, team: str, competition: str = "ipl") -> list[str]:
+        for entry in self.metadata.get("competitions", []):
+            if entry["competition_id"] == competition:
+                for team_entry in entry.get("teams", []):
+                    if team_entry["name"] == team:
+                        return [p["player_id"] for p in team_entry["squad"]]
+        if self._legacy_metadata:
+            for entry in self.metadata.get("teams", []):
+                if entry["name"] == team:
+                    return [p["player_id"] for p in entry["squad"]]
         return []
 
     def _player_name(self, player_id: str) -> str:
@@ -264,6 +377,7 @@ class PredictorService:
     def _context(
         self,
         *,
+        competition: str = "ipl",
         batting_team: str,
         bowling_team: str,
         batting_order: list[str],
@@ -274,12 +388,23 @@ class PredictorService:
         season_start_year: int = 2025,
         bowling_plan: tuple[str | None, ...] | None = None,
     ) -> InningsContext:
-        bundle = self.snapshot_provider.bundle_for(
-            batting_order, bowling_pool, venue_id, batting_team, bowling_team
+        route = self._route(competition)
+        provider = route.get("snapshots") or self.snapshot_provider
+        bundle = provider.bundle_for(
+            batting_order,
+            bowling_pool,
+            venue_id,
+            batting_team,
+            bowling_team,
+            competition_id=competition,
         )
+        from cricket_predictor.competitions import rules_version_for
+
         return InningsContext(
             batting_team=batting_team,
             bowling_team=bowling_team,
+            competition=competition,
+            rules_version=rules_version_for(competition, season_start_year),
             batting_order=tuple(batting_order),
             bowling_pool=tuple(bowling_pool),
             venue_id=venue_id,
@@ -290,9 +415,11 @@ class PredictorService:
             snapshot=bundle,
         )
 
-    def _order_with(self, team: str, first: list[str], size: int = 11) -> list[str]:
+    def _order_with(
+        self, team: str, first: list[str], size: int = 11, competition: str = "ipl"
+    ) -> list[str]:
         order = list(dict.fromkeys(first))
-        for player_id in self._squad_ids(team):
+        for player_id in self._squad_ids(team, competition):
             if player_id not in order:
                 order.append(player_id)
         filler = 0
@@ -301,9 +428,11 @@ class PredictorService:
             filler += 1
         return order[:size]
 
-    def _pool_with(self, team: str, first: list[str], size: int = 6) -> list[str]:
+    def _pool_with(
+        self, team: str, first: list[str], size: int = 6, competition: str = "ipl"
+    ) -> list[str]:
         pool = list(dict.fromkeys(first))
-        for player_id in self._squad_ids(team):
+        for player_id in self._squad_ids(team, competition):
             if player_id not in pool:
                 pool.append(player_id)
         filler = 0
@@ -319,10 +448,16 @@ class PredictorService:
         cached = self._ball_cache.get(key)
         if cached is not None:
             return cached
+        competition = request.get("competition") or "ipl"
+        route = self._route(competition)
         batting_order = self._order_with(
-            request["batting_team"], [request["striker_id"], request["non_striker_id"]]
+            request["batting_team"],
+            [request["striker_id"], request["non_striker_id"]],
+            competition=competition,
         )
-        bowling_pool = self._pool_with(request["bowling_team"], [request["bowler_id"]])
+        bowling_pool = self._pool_with(
+            request["bowling_team"], [request["bowler_id"]], competition=competition
+        )
         legal_balls = request["over"] * 6 + request["ball_in_over"]
         plan = None
         if legal_balls % 6 == 0:
@@ -330,6 +465,7 @@ class PredictorService:
                 request["bowler_id"] if over == request["over"] else None for over in range(20)
             )
         context = self._context(
+            competition=competition,
             batting_team=request["batting_team"],
             bowling_team=request["bowling_team"],
             batting_order=batting_order,
@@ -369,13 +505,14 @@ class PredictorService:
             },
         )
         state = SimulationState([context], [1], [initial])
+        ball_predictor = route["ball"]
         with self._ball_lock:
-            prepare = getattr(self.ball_predictor, "prepare", None)
+            prepare = getattr(ball_predictor, "prepare", None)
             if callable(prepare):
                 prepare([context])
             state.ensure_bowler(np.array([0]))
             probabilities = np.asarray(
-                self.ball_predictor.predict(state, np.array([0])), dtype=np.float64
+                ball_predictor.predict(state, np.array([0])), dtype=np.float64
             )[0]
         probabilities = probabilities / probabilities.sum()
         distribution = [
@@ -396,7 +533,7 @@ class PredictorService:
                     f"Unknown {label} id; treated as a debutant with league-average priors."
                 )
         result = {
-            "model_version": MODEL_VERSION,
+            "model_version": self.model_version,
             "distribution": distribution,
             "expected_runs": expected_runs,
             "wicket_probability": float(probabilities[OUTCOME_CLASSES.index("wicket")]),
@@ -419,7 +556,13 @@ class PredictorService:
             return cached
         n_sims = int(request.get("n_sims", DEFAULT_SIMS))
         seed = int(request.get("seed", 42))
-        batting_order = self._order_with(request["batting_team"], list(request["batting_order"]))
+        competition = request.get("competition") or "ipl"
+        route = self._route(competition)
+        batting_order = self._order_with(
+            request["batting_team"],
+            list(request["batting_order"]),
+            competition=competition,
+        )
         # Respect the caller's pool exactly: it is the attack being modelled.
         bowling_pool = list(dict.fromkeys(request["bowling_pool"]))
         legal_balls = request["over"] * 6 + request["ball_in_over"]
@@ -430,6 +573,7 @@ class PredictorService:
                 for over in range(20)
             )
         context = self._context(
+            competition=competition,
             batting_team=request["batting_team"],
             bowling_team=request["bowling_team"],
             batting_order=batting_order,
@@ -476,7 +620,7 @@ class PredictorService:
         with self._sim_lock:
             result = simulate(
                 [context],
-                self.sim_predictor,
+                route["sim"],
                 self.event_table,
                 n_sims=n_sims,
                 seed=seed,
@@ -484,7 +628,7 @@ class PredictorService:
             )
             over_result = simulate(
                 [context],
-                self.sim_predictor,
+                route["sim"],
                 self.event_table,
                 n_sims=n_sims,
                 seed=seed,
@@ -497,7 +641,7 @@ class PredictorService:
         over_wickets = over_result.final_wickets[over_rows] - over_result.initial_wickets[over_rows]
         summary = innings_summary(result, 0)
         response = {
-            "model_version": MODEL_VERSION,
+            "model_version": self.model_version,
             "n_sims": n_sims,
             "seed": seed,
             "innings": summary,

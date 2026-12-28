@@ -27,6 +27,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -71,19 +72,20 @@ class ReplayInnings:
 def load_tables(data_dir: str | Path) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Load matches/deliveries/features with 2026 filtered in the scan."""
     data = Path(data_dir)
+    # Calendar cutoff: 2026 sealed across all competitions.
     matches = (
         pl.scan_parquet(data / "matches.parquet")
-        .filter(pl.col("season").str.slice(0, 4).cast(pl.Int64, strict=False) <= VALIDATION_SEASON)
+        .filter(pl.col("match_date") < pl.date(2026, 1, 1))
         .collect()
     )
     deliveries = (
         pl.scan_parquet(data / "deliveries.parquet")
-        .filter(pl.col("season").str.slice(0, 4).cast(pl.Int64, strict=False) <= VALIDATION_SEASON)
+        .filter(pl.col("match_date") < pl.date(2026, 1, 1))
         .collect()
     )
     features = (
         pl.scan_parquet(data / "features.parquet")
-        .filter(pl.col("season_start_year") <= VALIDATION_SEASON)
+        .filter(pl.col("match_date") < pl.date(2026, 1, 1))
         .collect()
     )
     return matches, deliveries, features
@@ -94,14 +96,25 @@ def build_replay_innings(
     deliveries: pl.DataFrame,
     season_year: int = VALIDATION_SEASON,
     eligible_only: bool = True,
+    max_innings_per_competition: int | None = None,
+    seed: int = 42,
 ) -> list[ReplayInnings]:
-    """Contexts + actuals for one season's innings (snapshots attached)."""
-    season_matches = matches.filter(
-        pl.col("season").str.slice(0, 4).cast(pl.Int64, strict=False) == season_year
-    ).sort(["match_date", "match_id"])
+    """Contexts + actuals for one calendar year's innings.
+
+    Snapshots are attached as of each match date. With
+    ``max_innings_per_competition`` the eligible innings are sampled
+    deterministically (seeded) per competition, for pooled replay where
+    every 2025 innings across 18 competitions is compute-bound.
+    """
+    if "competition_id" not in matches.columns:
+        matches = matches.with_columns(pl.lit("ipl").alias("competition_id"))
+    season_matches = matches.filter(pl.col("match_date").dt.year() == season_year).sort(
+        ["match_date", "match_id"]
+    )
+    season_ids = season_matches["match_id"].to_list()
     deliveries_by_match: dict[str, list[dict[str, Any]]] = {}
     for row in (
-        deliveries.filter(~pl.col("is_super_over"))
+        deliveries.filter((~pl.col("is_super_over")) & pl.col("match_id").is_in(season_ids))
         .sort(["match_id", "innings_index", "delivery_index_in_innings"])
         .to_dicts()
     ):
@@ -158,10 +171,11 @@ def build_replay_innings(
             context = InningsContext(
                 batting_team=batting_team,
                 bowling_team=bowling_team,
+                competition=match.get("competition_id") or "ipl",
                 batting_order=tuple(order_full),
                 bowling_pool=tuple(pool_full),
                 venue_id=match["venue_id"],
-                season_start_year=season_year,
+                season_start_year=int(str(match.get("season") or season_year)[:4]),
                 rules_version=match["rules_version"],
                 toss_decision=match["toss_decision"],
                 batting_team_won_toss=match["toss_winner"] == batting_team,
@@ -210,6 +224,19 @@ def build_replay_innings(
                     batting_order_actual_length=actual_order_length,
                 )
             )
+    if max_innings_per_competition is not None:
+        rng = np.random.default_rng(seed)
+        by_competition: dict[str, list[ReplayInnings]] = {}
+        for innings in replay:
+            by_competition.setdefault(innings.context.competition, []).append(innings)
+        sampled: list[ReplayInnings] = []
+        for competition_id in sorted(by_competition):
+            group = by_competition[competition_id]
+            if len(group) > max_innings_per_competition:
+                chosen = rng.choice(len(group), size=max_innings_per_competition, replace=False)
+                group = [group[i] for i in sorted(chosen.tolist())]
+            sampled.extend(group)
+        replay = sampled
     _attach_snapshots(replay, matches, deliveries)
     return replay
 
@@ -236,6 +263,7 @@ def _attach_snapshots(
                     context.venue_id,
                     context.batting_team,
                     context.bowling_team,
+                    competition_id=context.competition,
                 )
                 object.__setattr__(context, "snapshot", bundle)
             remaining.discard(match["match_id"])
@@ -270,7 +298,21 @@ def validate_assembler(
     categorical_mismatches: dict[str, int] = {}
     sequence_mismatches = 0
     rows_checked = 0
-    sampled = replay[:n_innings]
+    # Sample across competitions first (one innings each), then fill.
+    sampled: list[ReplayInnings] = []
+    seen_competitions: set[str] = set()
+    for innings in replay:
+        if innings.context.competition not in seen_competitions:
+            sampled.append(innings)
+            seen_competitions.add(innings.context.competition)
+        if len(sampled) >= n_innings:
+            break
+    if len(sampled) < n_innings:
+        for innings in replay:
+            if innings not in sampled:
+                sampled.append(innings)
+            if len(sampled) >= n_innings:
+                break
     for innings in sampled:
         context = innings.context
         assembler.prepare([context])
@@ -466,6 +508,7 @@ def _summarise_replay_innings(
     totals = result.final_score[rows].astype(np.float64)
     summary: dict[str, Any] = {
         "match_id": innings.context.match_id,
+        "competition_id": innings.context.competition,
         "innings_number": innings.context.innings_number,
         "actual_runs": innings.actual_runs,
         "actual_wickets": innings.actual_wickets,
@@ -607,7 +650,9 @@ def evaluate_simulator_from_parquet(
     matches, deliveries, features = load_tables(data_dir)
     replay = build_replay_innings(matches, deliveries)
     validation = validate_assembler(replay, deliveries, features)
-    event_table = EventTable.from_deliveries(deliveries)
+    # Pre-2025 calendar cutoff: straddle seasons (BBL 2024/25) must not
+    # leak January 2025 validation deliveries into the event table.
+    event_table = EventTable.from_deliveries(deliveries, max_match_date=date(2025, 1, 1))
     phase_predictor = PhaseBaselinePredictor.from_features(features)
     neural_predictor = NeuralEnsemblePredictor.from_artifacts(
         Path(data_dir) / "features.parquet", neural_artifact_dir, threads=threads
@@ -716,7 +761,7 @@ def render_simulator_report(outcome: dict[str, Any]) -> str:
         "substitutions are deferred.",
         "- Predictors: phase baseline (M1), logistic regression (M2) and the "
         "neural ensemble (M4, production candidate) behind one batch protocol. "
-        "Model predictors rebuild the 128 Milestone 2 features per simulated "
+        "Model predictors rebuild the Milestone 2 features per simulated "
         "state: match/current-match columns from the simulated state, "
         "career/form/matchup/venue/team columns from the prior-match snapshot "
         "bundle as of the match date (fixed during the match by Milestone 2 "
@@ -868,7 +913,9 @@ def simulate_match_from_parquet(
     if not selected:
         raise ValueError(f"Innings {innings_number} of match {match_id} not found")
     innings = selected[0]
-    event_table = EventTable.from_deliveries(deliveries)
+    # Pre-2025 calendar cutoff: straddle seasons (BBL 2024/25) must not
+    # leak January 2025 validation deliveries into the event table.
+    event_table = EventTable.from_deliveries(deliveries, max_match_date=date(2025, 1, 1))
     if predictor_name == "phase":
         predictor: Any = PhaseBaselinePredictor.from_features(features)
     elif predictor_name == "logistic":

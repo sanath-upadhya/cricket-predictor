@@ -6,8 +6,9 @@ is its own Compose project publishing a port on `127.0.0.1` only, and Caddy
 forwards the subdomain to it. Hold'em is 3000, Churn of Ages 3200, the contact
 sender 3300; **Cricket Predictor is 3400**.
 
-Prerequisites: the Milestone 7 PR in `cricket-predictor` and the cricket site
-PR in `server-edge` are merged. You need SSH access to the server and access
+Prerequisites: the cricket site PR in `server-edge` is merged (done for
+the live site); for the pooled model, the Milestone 8 PR is merged and
+tag `v0.4.0` cut (see the v3 safe sequence below). You need SSH access to the server and access
 to the Cloudflare DNS settings for sanathupadhya.com. The only placeholder
 below is `<server>` (your SSH host). Server access follows your usual
 pattern: connect as `sanath@<server>`, then `sudo -i` on the box for root
@@ -35,21 +36,26 @@ dig +short cricket.sanathupadhya.com
 The bundle (model weights, fitted encoder/vocabularies, end-of-2025 player
 snapshots, simulator event table, picker metadata) is **not** in the public
 repo and is not baked into the Docker image. It can only be built where the
-pipeline artifacts already are (`data/processed/` and
-`artifacts/milestone-4/` present, with the project's `.venv`) — a fresh
+pipeline artifacts already are (`data/processed-t20/` and
+`artifacts/milestone-8/` present, with the project's `.venv`) — a fresh
 clone has neither, so `build-bundle` will not run there:
 
 ```bash
 cd ~/path/to/cricket-predictor   # a checkout WITH pipeline artifacts
 git pull --ff-only origin main
-.venv/bin/cricket-predictor build-bundle
-du -sh artifacts/serving-bundle
+.venv/bin/cricket-predictor build-bundle   # pooled v3 -> artifacts/serving-bundle-v3
+du -sh artifacts/serving-bundle-v3
+cat artifacts/serving-bundle-v3/manifest.json | head -20
 ```
 
-Expected: about **3.7 MB**, built in well under a minute. If you don't have
-such a checkout handy, use a prebuilt bundle supplied as a zip instead
-(unzip it so you have an `artifacts/serving-bundle/` directory) — that is
-how the first production deploy was done. (Building on the server instead
+Check the manifest before uploading: `bundle_format_version: 3`, the
+expected `model_version`, `pooled_variant`, and `dual_bundle` flag. (The
+legacy IPL-only v2 bundle, ~3.7 MB, is
+`build-bundle --data-dir data/processed --artifact-dir artifacts/milestone-4
+--output-dir artifacts/serving-bundle`.) If you don't have such a
+checkout handy, use a prebuilt bundle supplied as a zip instead (unzip
+it so you have a `serving-bundle/` directory, and check its manifest the
+same way) — that is how the first production deploy was done. (Building on the server instead
 would mean running the whole data + training pipeline there; don't.) The
 bundle contains no 2026 data — that season is the sealed final test, and
 the builder filters it out of every input.
@@ -59,7 +65,8 @@ the builder filters it out of every input.
 From your Mac, copy the bundle to `/tmp` as `sanath`:
 
 ```bash
-scp -r artifacts/serving-bundle sanath@<server>:/tmp/
+scp -r artifacts/serving-bundle-v3 sanath@<server>:/tmp/serving-bundle
+# (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)
 ```
 
 Then on the server, as root via `sudo -i`, clone and move it into place:
@@ -103,7 +110,8 @@ Verify locally on the server before touching Caddy:
 
 ```bash
 curl -s http://127.0.0.1:3400/api/healthz
-# {"status":"ok","model_version":"m4-neural-ensemble-v1","bundle_loaded":true}
+# {"status":"ok","model_version":"m8-pooled-t20-v1","bundle_loaded":true}
+# (dual bundle: "m8-pooled-t20-dual-v1"; legacy v2: "m4-neural-ensemble-v1")
 
 curl -s http://127.0.0.1:3400/api/model-report | head -c 200; echo
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3400/   # 200
@@ -117,15 +125,20 @@ curl -s http://127.0.0.1:3400/api/metadata > /tmp/meta.json
 python3 - <<'PY'
 import json
 meta = json.load(open("/tmp/meta.json"))
-bat, bowl = meta["teams"][0], meta["teams"][1]
+comps = meta.get("competitions") or []
+comp = next((c for c in comps if c["competition_id"] == "ipl"), comps[0] if comps else None)
+teams = comp["teams"] if comp else meta["teams"]
+venues = comp["venues"] if comp and comp.get("venues") else meta["venues"]
+bat, bowl = teams[0], teams[1]
 by_id = {p["player_id"]: p for p in meta["players"]}
 pool = sorted((p["player_id"] for p in bowl["squad"]),
               key=lambda pid: -by_id.get(pid, {}).get("balls_bowled", 0))[:6]
 print(json.dumps({
+    "competition": comp["competition_id"] if comp else "ipl",
     "batting_team": bat["name"], "bowling_team": bowl["name"],
     "striker_id": bat["squad"][0]["player_id"],
     "non_striker_id": bat["squad"][1]["player_id"],
-    "bowler_id": pool[0], "venue_id": meta["venues"][0]["venue_id"],
+    "bowler_id": pool[0], "venue_id": venues[0]["venue_id"],
     "innings_number": 2, "over": 15, "ball_in_over": 2,
     "score": 140, "wickets": 4, "target_runs": 181,
     "striker_runs": 52, "striker_balls": 30,
@@ -267,12 +280,72 @@ Two things remain manual, by design:
   `systemctl daemon-reload` if they changed. This keeps a bad compose
   change from reaching the deployer unattended.
 - **Model bundle updates**: build or obtain the new bundle (step 2),
-  `scp -r artifacts/serving-bundle sanath@<server>:/tmp/`, then on the
+  `scp -r artifacts/serving-bundle-v3 sanath@<server>:/tmp/serving-bundle
+# (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)`, then on the
   server (root via `sudo -i`) keep the old one
   (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
   replace it, `chmod -R a+rX artifacts/serving-bundle`, and
   `docker compose restart cricket`. Bundle changes don't need a release
   tag unless code changed too.
+
+### Milestone 8 bundle (format v3) safe sequence
+
+The v0.4.0 image reads **both** bundle formats (v2 IPL-only and v3
+pooled), but the old image cannot read v3. So order matters:
+
+1. Merge the PR and cut tag `v0.4.0` first. Confirm the **new image**
+   actually deployed before touching the bundle — health alone cannot
+   distinguish old image from new. On the server (`ssh sanath@<server>`,
+   then `sudo -i`): `systemctl start cricket-deploy.service` to force a
+   check, then `journalctl -u cricket-deploy.service -n 20` should show
+   the new image deployed / health OK, and
+   `docker compose images` should show the v0.4.0 image. Also
+   `cd /opt/cricket && git pull --ff-only origin main` for any repo
+   changes (compose/deploy script), per "Repo changes" above. Verify
+   health (`model_version` still the IPL one, site works, IPL-only).
+2. From wherever the prebuilt bundle zip was unpacked (or a checkout
+   with pipeline artifacts, step 2), check
+   `serving-bundle/manifest.json` (`bundle_format_version: 3`, expected
+   variant/dual flag), then upload to a fresh path:
+   `scp -r serving-bundle sanath@<server>:/tmp/serving-bundle-v3`
+   (if `/tmp/serving-bundle-v3` already exists on the server from a
+   prior attempt, remove it first — `scp -r` into an existing directory
+   nests).
+3. On the server (`ssh sanath@<server>`, then `sudo -i`), validate
+   before replacing anything, keep the old bundle, swap, and wait for
+   health:
+
+   ```bash
+   cd /opt/cricket
+   test -f /tmp/serving-bundle-v3/manifest.json
+   grep -E 'bundle_format_version|model_version|dual_bundle' /tmp/serving-bundle-v3/manifest.json
+   rm -rf artifacts/serving-bundle.prev
+   cp -r artifacts/serving-bundle artifacts/serving-bundle.prev
+   rm -rf artifacts/serving-bundle
+   mv /tmp/serving-bundle-v3 artifacts/serving-bundle
+   chmod -R a+rX artifacts/serving-bundle
+   docker compose up --detach --wait
+   curl -s http://127.0.0.1:3400/api/healthz
+   # {"status":"ok","model_version":"m8-pooled-t20-v1","bundle_loaded":true}
+   # (dual bundle: "m8-pooled-t20-dual-v1")
+   ```
+
+4. Verify https://cricket.sanathupadhya.com — competition selector in
+   Matchup Lab/Simulator, per-competition table in Model Report, and a
+   live supported men's T20 match showing predictions.
+5. Rollback (bundle only; the new image reads the old bundle):
+
+   ```bash
+   cd /opt/cricket
+   rm -rf artifacts/serving-bundle.bad
+   mv artifacts/serving-bundle artifacts/serving-bundle.bad
+   cp -r artifacts/serving-bundle.prev artifacts/serving-bundle
+   chmod -R a+rX artifacts/serving-bundle
+   docker compose up --detach --wait
+   curl -s http://127.0.0.1:3400/api/healthz
+   ```
+
+   Keep `.prev` until the new bundle has served through a live match.
 
 Caddy needs no reload for app updates (same port). Only `server-edge`
 changes go through its `scripts/deploy.sh` / auto-deploy timer.
@@ -290,15 +363,18 @@ CRICKET_IMAGE=ghcr.io/sanath-upadhya/cricket-predictor:vX.Y.Z \
 curl -s http://127.0.0.1:3400/api/healthz
 ```
 
-Note the timer will re-deploy `:latest` on its next cycle if it differs
+**Warning:** pinning a pre-v0.4.0 image while a v3 bundle is in place
+crash-loops (old image cannot read v3) — restore the previous bundle
+first or in the same step. Note the timer will re-deploy `:latest` on its next cycle if it differs
 from what's running — so a manual rollback only sticks if you also stop
 the timer (`systemctl stop cricket-deploy.timer`) or, better, cut a fixed
 release. (`cricket-predictor:rollback` also exists locally: it's the image
 that was running before the last automatic deploy.)
 
-If a bad bundle is the problem, restore the previous
-`artifacts/serving-bundle` directory (`artifacts/serving-bundle.prev`),
-`chmod -R a+rX` it, and `docker compose restart cricket`. To take the site
+If a bad bundle is the problem, restore the previous bundle with the
+rollback commands in the Milestone 8 sequence above (move the bad one
+aside, copy `artifacts/serving-bundle.prev` into place,
+`chmod -R a+rX`, `docker compose up --detach --wait`). To take the site
 down entirely without touching the other apps: `docker compose down` in
 `/opt/cricket` (Caddy will answer 502 for cricket.* only), and remove the
 site file via a `server-edge` PR if it should stay down.
@@ -308,7 +384,9 @@ site file via a `server-edge` PR if it should stay down.
 - **Container unhealthy / exits at startup, log says the bundle is missing
   files:** the bundle wasn't copied, or was copied to the wrong place. It
   must be at `/opt/cricket/artifacts/serving-bundle/` containing
-  `manifest.json`, `model/`, `state/`, `data/`. Re-run step 3's `scp`.
+  `manifest.json`, `models/` (v3) or `model/` (v2), `state/`, `data/`.
+  Re-run step 3's `scp`. A v3 bundle on a pre-v0.4.0 image also fails
+  this way — deploy the image first (see the v3 safe sequence above).
   To use a different host path, set `CRICKET_BUNDLE_DIR` for compose.
 - **Container crash-loops with `PermissionError` on
   `/bundle/manifest.json`:** the bundle files aren't readable by the
