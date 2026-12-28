@@ -457,6 +457,23 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   competition selector, per-competition Model Report.
 - Results/gate verdict: `reports/milestone-8-pooled-t20.md`.
 
+### Milestone 9 — Exact DP chase win probability
+
+- Forward state-merging dynamic programming over aggregated chase
+  states (score/wickets/legal balls/pair identity + figure buckets),
+  branching over all detailed events from the simulator event table;
+  epsilon pruning with tracked discarded mass; representative
+  highest-probability path row per merged state for model features.
+- Endgame window only (default last 12 legal balls, env-tunable);
+  earlier chases keep the Monte Carlo estimate, labelled
+  `monte-carlo` vs `exact-dp` in API/UI. Totals/next-over/batter/
+  bowler distributions remain Monte Carlo.
+- Backward DP with synthetic/historical representative figures and
+  full-state branching were measured and rejected (bias / explosion);
+  see `reports/milestone-9-exact-dp.md`.
+- Queue after this: particle filtering for live mode, then the
+  what-if simulator with common random numbers.
+
 ## 12. Decisions already made in this plan
 
 - IPL first, then pooled men's T20 (Milestone 8); women's/ODI/Test separate models later

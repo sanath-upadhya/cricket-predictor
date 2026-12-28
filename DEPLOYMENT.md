@@ -285,7 +285,9 @@ Two things remain manual, by design:
   server (root via `sudo -i`) keep the old one
   (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
   replace it, `chmod -R a+rX artifacts/serving-bundle`, and
-  `docker compose restart cricket`. Bundle changes don't need a release
+  `docker compose up --detach --force-recreate --wait` (plain
+  `docker compose up` does not recreate the container, and the app
+  reads the bundle only at startup). Bundle changes don't need a release
   tag unless code changed too.
 
 ### Milestone 8 bundle (format v3) safe sequence
@@ -324,9 +326,15 @@ pooled), but the old image cannot read v3. So order matters:
    rm -rf artifacts/serving-bundle
    mv /tmp/serving-bundle-v3 artifacts/serving-bundle
    chmod -R a+rX artifacts/serving-bundle
-   docker compose up --detach --wait
+   docker compose up --detach --force-recreate --wait
    curl -s http://127.0.0.1:3400/api/healthz
    # {"status":"ok","model_version":"m8-pooled-t20-v1","bundle_loaded":true}
+
+   `--force-recreate` is required after a bundle swap: plain
+   `docker compose up` does not recreate the container when the compose
+   configuration is unchanged, and the app reads the bundle only at
+   startup, so the old model would keep serving (this bit the v0.4.0
+   deploy). The same applies to every bundle rollback below.
    # (dual bundle: "m8-pooled-t20-dual-v1")
    ```
 
@@ -341,7 +349,7 @@ pooled), but the old image cannot read v3. So order matters:
    mv artifacts/serving-bundle artifacts/serving-bundle.bad
    cp -r artifacts/serving-bundle.prev artifacts/serving-bundle
    chmod -R a+rX artifacts/serving-bundle
-   docker compose up --detach --wait
+   docker compose up --detach --force-recreate --wait
    curl -s http://127.0.0.1:3400/api/healthz
    ```
 
@@ -359,7 +367,7 @@ back manually to a previous release, pin the image on the server (root via
 ```bash
 cd /opt/cricket
 CRICKET_IMAGE=ghcr.io/sanath-upadhya/cricket-predictor:vX.Y.Z \
-  docker compose up --detach --wait
+  docker compose up --detach --force-recreate --wait
 curl -s http://127.0.0.1:3400/api/healthz
 ```
 
@@ -374,7 +382,8 @@ that was running before the last automatic deploy.)
 If a bad bundle is the problem, restore the previous bundle with the
 rollback commands in the Milestone 8 sequence above (move the bad one
 aside, copy `artifacts/serving-bundle.prev` into place,
-`chmod -R a+rX`, `docker compose up --detach --wait`). To take the site
+`chmod -R a+rX`, `docker compose up --detach --force-recreate --wait`).
+To take the site
 down entirely without touching the other apps: `docker compose down` in
 `/opt/cricket` (Caddy will answer 502 for cricket.* only), and remove the
 site file via a `server-edge` PR if it should stay down.
@@ -392,7 +401,7 @@ site file via a `server-edge` PR if it should stay down.
   `/bundle/manifest.json`:** the bundle files aren't readable by the
   container's non-root user. Run
   `chmod -R a+rX /opt/cricket/artifacts/serving-bundle` and
-  `docker compose up --detach --wait`.
+  `docker compose up --detach --force-recreate --wait`.
 - **A release didn't deploy:** check the Actions run for the tag finished
   green, then `journalctl -u cricket-deploy.service -n 50` on the server.
   `docker pull` failures usually mean the GHCR package is still private

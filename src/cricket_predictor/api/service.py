@@ -29,6 +29,7 @@ import numpy as np
 from cricket_predictor.api.bundle import check_bundle
 from cricket_predictor.api.report_data import MODEL_REPORT, MODEL_VERSION
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.simulator.dp import chase_win_probability_exact, warm_branch_cache
 from cricket_predictor.simulator.engine import (
     EventTable,
     InitialState,
@@ -333,6 +334,23 @@ class PredictorService:
         self._sim_lock = threading.Lock()
         self._ball_cache = _BoundedCache(512)
         self._sim_cache = _BoundedCache(32)
+        self._dp_cache = _BoundedCache(64)
+        # Exact DP chase win probability (Milestone 9): endgame window
+        # only, because the aggregated state count grows exponentially
+        # in balls remaining. Env-tunable; disable with
+        # CRICKET_EXACT_DP=0.
+        self._dp_enabled = os.environ.get("CRICKET_EXACT_DP", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self._dp_max_balls_left = int(os.environ.get("CRICKET_DP_MAX_BALLS_LEFT", "12"))
+        self._dp_epsilon = float(os.environ.get("CRICKET_DP_EPSILON", "1e-7"))
+        self._dp_max_states = int(os.environ.get("CRICKET_DP_MAX_STATES", "30000"))
+        self._dp_max_discarded = float(os.environ.get("CRICKET_DP_MAX_DISCARDED", "0.01"))
+        if self._dp_enabled:
+            warm_branch_cache(self.event_table)
 
     @property
     def supported_competitions(self) -> set[str]:
@@ -635,11 +653,50 @@ class PredictorService:
                 initial_states=[initial],
                 stop_after_over=True,
             )
+            dp_result = None
+            balls_left = context.total_legal_balls - legal_balls
+            if (
+                self._dp_enabled
+                and context.target_runs is not None
+                and 0 < balls_left <= self._dp_max_balls_left
+            ):
+                dp_key = _cache_key(
+                    {k: v for k, v in request.items() if k not in ("n_sims", "seed")}
+                )
+                dp_result = self._dp_cache.get(dp_key)
+                if dp_result is None:
+                    try:
+                        candidate = chase_win_probability_exact(
+                            context,
+                            route["sim"],
+                            self.event_table,
+                            initial,
+                            epsilon=self._dp_epsilon,
+                            max_states=self._dp_max_states,
+                        )
+                    except Exception:  # DP must never break simulation
+                        candidate = None
+                    if candidate is not None and candidate.discarded_mass <= self._dp_max_discarded:
+                        dp_result = candidate
+                        self._dp_cache.put(dp_key, dp_result)
         rows = result.rows_for_context(0)
         over_rows = over_result.rows_for_context(0)
         over_runs = over_result.final_score[over_rows] - over_result.initial_score[over_rows]
         over_wickets = over_result.final_wickets[over_rows] - over_result.initial_wickets[over_rows]
         summary = innings_summary(result, 0)
+        if context.target_runs is not None:
+            if dp_result is not None:
+                summary["chase_mc"] = summary["chase"]
+                summary["chase"] = {
+                    "win": dp_result.win,
+                    "tie": dp_result.tie,
+                    "loss": dp_result.loss,
+                }
+                summary["chase_method"] = "exact-dp"
+                summary["chase_discarded_mass"] = dp_result.discarded_mass
+                summary["chase_dp_states"] = dp_result.total_states
+            else:
+                summary["chase_method"] = "monte-carlo"
         response = {
             "model_version": self.model_version,
             "n_sims": n_sims,

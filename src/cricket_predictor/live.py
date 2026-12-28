@@ -57,11 +57,26 @@ SUMMARY_URL = (
     "https://site.web.api.espn.com/apis/site/v2/sports/cricket/{league}/summary?event={event}"
 )
 USER_AGENT = "cricket-predictor-personal/0.3 (+https://cricket.sanathupadhya.com)"
-FEED_SOURCE_NOTE = (
-    "Live scores via an unofficial feed (personal use); may break or "
-    "be delayed. Predictions use the pooled men's T20 model and are "
-    "only shown for supported men's T20 competitions."
-)
+_SOURCE_DISPLAY_NAMES = {
+    "cricbuzz-unofficial": "Cricbuzz",
+    "espncricinfo-unofficial": "ESPNcricinfo",
+    "sportskeeda-unofficial": "Sportskeeda",
+    "crex-unofficial": "Crex",
+}
+
+
+def feed_source_note(source: str) -> str:
+    """Source-aware unofficial-feed note for API payloads."""
+    display = _SOURCE_DISPLAY_NAMES.get(source, "an unofficial")
+    article = "an unofficial" if display == "an unofficial" else f"an unofficial {display}"
+    return (
+        f"Live scores via {article} feed (personal use); may break or "
+        "be delayed. Predictions use the pooled men's T20 model and are "
+        "only shown for supported men's T20 competitions."
+    )
+
+
+FEED_SOURCE_NOTE = feed_source_note("unofficial")
 
 # IPL team name aliases seen in feeds vs bundle (Cricsheet) names.
 TEAM_ALIASES = {
@@ -468,6 +483,7 @@ class LiveFeedService:
         self._cache: dict[str, dict[str, Any]] = {}
         self._failures = 0
         self._next_attempt = 0.0
+        self._last_source = self.adapter.name
 
     def _get(self, key: str, fetch: Callable[[], Any]) -> dict[str, Any]:
         now = self._clock()
@@ -516,8 +532,8 @@ class LiveFeedService:
             "feed_delayed": delayed or age > self.ttl * 2,
             "age_seconds": round(age, 1),
             "fetched_at": entry["fetched_at"],
-            "source": self.adapter.name,
-            "note": FEED_SOURCE_NOTE,
+            "source": self._last_source,
+            "note": feed_source_note(self._last_source),
             "data": entry["value"],
         }
 
@@ -527,8 +543,8 @@ class LiveFeedService:
             "feed_delayed": True,
             "age_seconds": None,
             "fetched_at": None,
-            "source": self.adapter.name,
-            "note": FEED_SOURCE_NOTE,
+            "source": self._last_source,
+            "note": feed_source_note(self._last_source),
             "error": reason,
             "data": None,
         }
@@ -546,7 +562,9 @@ class LiveFeedService:
         errors = []
         for adapter in adapters:
             try:
-                return call(adapter)
+                result = call(adapter)
+                self._last_source = adapter.name
+                return result
             except FeedError as exc:
                 errors.append(f"{adapter.name}: {exc}")
         raise FeedError("; ".join(errors) or "no live sources configured")
@@ -582,6 +600,7 @@ class LiveFeedService:
                     if wanted and names & wanted:
                         alt = adapter.get_match(cand["id"])
                         if alt.get("striker") and alt.get("current_bowler"):
+                            self._last_source = adapter.name
                             return alt
             except FeedError:
                 continue
