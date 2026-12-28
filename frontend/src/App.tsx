@@ -953,8 +953,11 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                 Median total <strong>{num(fs.median, 0)}</strong>, with an 80%
                 interval of <strong>{num(fs.p10, 0)}–{num(fs.p90, 0)}</strong>
                 {chase && (
-                  <> — {battingTeam} win <strong>{pct(chase.win, 0)}</strong> of
-                  simulations, tie {pct(chase.tie, 0)}, {bowlingTeam} win{" "}
+                  <> — {battingTeam} win <strong>{pct(chase.win, 0)}</strong>
+                  {result.innings.chase_method === "exact-dp"
+                    ? " (exact DP, no sampling error)"
+                    : " of simulations"}
+                  , tie {pct(chase.tie, 0)}, {bowlingTeam} win{" "}
                   {pct(chase.loss, 0)}</>
                 )}
                 .
@@ -962,6 +965,15 @@ function Simulator({ metadata }: { metadata: Metadata }) {
               {chase && (
                 <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
                   battingTeam={battingTeam} bowlingTeam={bowlingTeam} />
+              )}
+              {chase && result.innings.chase_method === "exact-dp" && (
+                <p className="note">
+                  Win/tie/loss computed exactly by dynamic programming over
+                  aggregated match states (discarded probability mass{" "}
+                  {pct(result.innings.chase_discarded_mass ?? 0, 2)}); totals
+                  and batter/bowler distributions still come from the{" "}
+                  {result.n_sims.toLocaleString()} simulations.
+                </p>
               )}
               <div className="stats">
                 <div>
@@ -1367,6 +1379,13 @@ function Live() {
                       {chase && d.innings && (
                         <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
                           battingTeam={d.innings.batting_team} bowlingTeam={d.innings.bowling_team} />
+                      )}
+                      {chase && sim.innings.chase_method === "exact-dp" && (
+                        <p className="note">
+                          Win probability computed exactly by dynamic
+                          programming (no sampling error; discarded mass{" "}
+                          {pct(sim.innings.chase_discarded_mass ?? 0, 2)}).
+                        </p>
                       )}
                       {pred.next_ball && (
                         <>

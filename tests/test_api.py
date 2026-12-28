@@ -192,6 +192,40 @@ def test_simulate_chase(client: TestClient) -> None:
     assert sum(b["probability"] for b in body["final_score_histogram"]) == pytest.approx(1.0)
 
 
+def test_simulate_chase_method_labelling(client: TestClient) -> None:
+    base = {
+        "batting_team": "Team A",
+        "bowling_team": "Team B",
+        "batting_order": BATTERS,
+        "bowling_pool": BOWLERS,
+        "venue_id": "v1",
+        "innings_number": 2,
+        "target_runs": 181,
+        "striker_id": BATTERS[0],
+        "non_striker_id": BATTERS[1],
+        "current_bowler_id": BOWLERS[0],
+        "n_sims": 200,
+        "seed": 7,
+    }
+    # Endgame (12 balls left): exact DP replaces the MC chase estimate.
+    endgame = client.post(
+        "/api/simulate",
+        json={**base, "over": 18, "ball_in_over": 0, "score": 156, "wickets": 6},
+    ).json()
+    assert endgame["innings"]["chase_method"] == "exact-dp"
+    assert endgame["innings"]["chase_discarded_mass"] < 0.01
+    chase = endgame["innings"]["chase"]
+    assert chase["win"] + chase["tie"] + chase["loss"] == pytest.approx(1.0)
+    assert "chase_mc" in endgame["innings"]
+    # Earlier chase: Monte Carlo, labelled as such.
+    early = client.post(
+        "/api/simulate",
+        json={**base, "over": 10, "ball_in_over": 0, "score": 90, "wickets": 2},
+    ).json()
+    assert early["innings"]["chase_method"] == "monte-carlo"
+    assert "chase_discarded_mass" not in early["innings"]
+
+
 def test_simulate_caps_and_validation(client: TestClient) -> None:
     base = {
         "batting_team": "Team A",

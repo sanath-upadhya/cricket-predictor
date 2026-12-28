@@ -76,6 +76,10 @@ export interface SimulateResult {
     additional_runs: Distribution;
     final_wickets: Distribution;
     chase?: { win: number; tie: number; loss: number };
+    chase_mc?: { win: number; tie: number; loss: number };
+    chase_method?: "exact-dp" | "monte-carlo";
+    chase_discarded_mass?: number;
+    chase_dp_states?: number;
   };
   final_score_histogram: HistogramBin[];
   next_over: {

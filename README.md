@@ -17,8 +17,10 @@ protocol and milestone gates.
 
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
 and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
-(weather/tracking ablations), 7 (web app) and 8 (pooled men's T20) are
-complete; see
+(weather/tracking ablations), 7 (web app), 8 (pooled men's T20) and 9 (exact DP chase win
+probability) are complete; see
+[reports/milestone-9-exact-dp.md](reports/milestone-9-exact-dp.md) for
+the DP design/validation and
 [reports/milestone-8-pooled-t20.md](reports/milestone-8-pooled-t20.md)
 for the pooled data audit, protocol, per-competition 2025 validation and
 gate verdict. The app
