@@ -439,6 +439,9 @@ affects the Live screen). Environment variables, all optional, no secrets:
 - `CRICKET_LIVE_TTL_SECONDS=30` — shared cache TTL / upstream poll floor
   (minimum 15).
 - `CRICKET_LIVE_SIMS=1500` — Monte Carlo sims per live state (cached).
+- `CRICKET_PARTICLE_FILTER=0` disables the latent-conditions particle
+  filter for live predictions (default on; Milestone 10 gate passed).
+- `CRICKET_PARTICLE_FILTER_PARTICLES=1024` — particle count.
 
 These have in-code defaults, so no compose change or server `git pull`
 is needed for the v0.3.0 release; set them in `docker-compose.yml`

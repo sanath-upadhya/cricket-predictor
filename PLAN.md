@@ -471,8 +471,27 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
 - Backward DP with synthetic/historical representative figures and
   full-state branching were measured and rejected (bias / explosion);
   see `reports/milestone-9-exact-dp.md`.
-- Queue after this: particle filtering for live mode, then the
-  what-if simulator with common random numbers.
+- Queue after this: particle filtering for live mode (Milestone 10),
+  then the what-if simulator with common random numbers.
+
+### Milestone 10 — Particle filtering for live mode
+
+- Two latent factors (match-level scoring environment, innings-level
+  wicket propensity) shifting outcome log-probabilities; loadings and
+  prior scales estimated on 2024 only (empirical Bayes + sequential
+  replay); bootstrap particle filter with systematic resampling and
+  Liu-West roughening; simulation draws one factor pair per sim;
+  exact DP at posterior-mean factor, labelled.
+- Live history is not reconstructable from the feeds (only recent
+  commentary fragments), so the filter starts from the prior at first
+  sight and updates only on unambiguous observed state transitions;
+  balls-observed is reported in API/UI.
+- Predeclared gate on all 262,122 held-out 2025 deliveries: filtered
+  log loss 1.565604 vs static 1.565695, difference -0.000091,
+  match-bootstrap 95% CI [-0.000157, -0.000025], ECE improves.
+  Gate passed; enabled by default (`CRICKET_PARTICLE_FILTER=0` off).
+  See `reports/milestone-10-particle-filtering.md`.
+- Queue after this: what-if simulator with common random numbers.
 
 ## 12. Decisions already made in this plan
 

@@ -40,6 +40,7 @@ export interface Metadata {
 }
 
 export interface NextBallResult {
+  conditions?: ConditionsSummary | null;
   model_version: string;
   distribution: { outcome: string; probability: number }[];
   expected_runs: number;
@@ -80,7 +81,9 @@ export interface SimulateResult {
     chase_method?: "exact-dp" | "monte-carlo";
     chase_discarded_mass?: number;
     chase_dp_states?: number;
+    chase_conditions?: string;
   };
+  conditions?: ConditionsSummary | null;
   final_score_histogram: HistogramBin[];
   next_over: {
     runs: Distribution;
@@ -188,6 +191,19 @@ export interface LiveTeam {
   score: string;
 }
 
+export interface ConditionsSummary {
+  enabled: boolean;
+  method: string;
+  balls_observed: number;
+  particles: number;
+  ess: number;
+  scoring_mean: number;
+  scoring_interval: [number, number];
+  wicket_mean: number;
+  wicket_interval: [number, number];
+  label: string;
+}
+
 export interface LiveMatchSummary {
   id: string;
   competition: string;
@@ -247,6 +263,7 @@ export interface LiveFeedPayload<T> {
     n_sims?: number;
     next_ball?: NextBallResult;
     simulation?: SimulateResult;
+    conditions?: ConditionsSummary | null;
     mapping?: Record<string, string | boolean>;
   };
 }

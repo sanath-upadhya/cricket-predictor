@@ -46,6 +46,12 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from cricket_predictor.competitions import COMPETITIONS, competition_name
+from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.simulator.particle_filter import (
+    ParticleFilter,
+    particle_count,
+    particle_filter_enabled,
+)
 
 logger = logging.getLogger("cricket_predictor.live")
 
@@ -706,6 +712,95 @@ class NameMapper:
 LIVE_SIMS = int(os.environ.get("CRICKET_LIVE_SIMS", "1500"))
 
 
+# --- Particle-filter registry (Milestone 10) --------------------------------
+# One filter per live match, keyed by the feed's match id. History is
+# never fabricated: a match first seen mid-innings starts from the
+# prior, and the filter updates only on subsequently observed,
+# unambiguous state transitions between polls. Ball-by-ball history is
+# not reconstructable from the feeds (Cricbuzz commentary and ESPN
+# commentaries expose only the most recent ~20 deliveries, with
+# ambiguous outcome codes, and no pre-ball model state), so replay
+# validation numbers are an upper bound on live benefit.
+
+
+class _FilterEntry:
+    def __init__(self, n_particles: int) -> None:
+        self.filter = ParticleFilter(n_particles=n_particles)
+        self.last_state: dict[str, Any] | None = None
+        self.last_static: list[float] | None = None
+        self.updated_at = time.monotonic()
+
+
+_FILTER_REGISTRY: dict[str, _FilterEntry] = {}
+_FILTER_LOCK = threading.Lock()
+_FILTER_TTL_SECONDS = 6 * 3600
+_FILTER_MAX_ENTRIES = 64
+
+
+def _filter_entry(match_id: str) -> _FilterEntry:
+    now = time.monotonic()
+    with _FILTER_LOCK:
+        stale = [k for k, v in _FILTER_REGISTRY.items() if now - v.updated_at > _FILTER_TTL_SECONDS]
+        for key in stale:
+            del _FILTER_REGISTRY[key]
+        entry = _FILTER_REGISTRY.get(match_id)
+        if entry is None:
+            if len(_FILTER_REGISTRY) >= _FILTER_MAX_ENTRIES:
+                oldest = min(_FILTER_REGISTRY, key=lambda k: _FILTER_REGISTRY[k].updated_at)
+                del _FILTER_REGISTRY[oldest]
+            entry = _FilterEntry(particle_count())
+            _FILTER_REGISTRY[match_id] = entry
+        entry.updated_at = now
+        return entry
+
+
+def _infer_transition(
+    previous: dict[str, Any], current: dict[str, Any]
+) -> int | tuple[int, ...] | None:
+    """Outcome class(es) for a single observed delivery, else ``None``.
+
+    Only unambiguous one-delivery deltas update the filter. Multi-ball
+    gaps, regressions and ambiguous extras return ``None``; history is
+    never invented to fill a gap.
+    """
+    if current["innings_number"] != previous["innings_number"]:
+        return None
+    d_legal = current["legal_balls"] - previous["legal_balls"]
+    d_runs = current["score"] - previous["score"]
+    d_wickets = current["wickets"] - previous["wickets"]
+    if d_legal == 1 and d_wickets == 0 and 0 <= d_runs <= 6:
+        return OUTCOME_CLASSES.index(str(d_runs))
+    if d_legal == 1 and d_wickets == 1 and d_runs == 0:
+        return OUTCOME_CLASSES.index("wicket")
+    if d_legal == 0 and d_wickets == 0 and d_runs == 1:
+        # A wide or a no-ball with no runs off the bat.
+        return (OUTCOME_CLASSES.index("wide"), OUTCOME_CLASSES.index("no_ball"))
+    return None
+
+
+def _update_filter(entry: _FilterEntry, current: dict[str, Any]) -> None:
+    previous = entry.last_state
+    if previous is None:
+        return
+    if current["innings_number"] > previous["innings_number"]:
+        entry.filter.transition_innings()
+        return
+    if (
+        current["innings_number"] < previous["innings_number"]
+        or current["score"] < previous["score"]
+        or current["wickets"] < previous["wickets"]
+        or current["legal_balls"] < previous["legal_balls"]
+    ):
+        # Feed regression/correction: reset rather than learn from it.
+        entry.filter.reset()
+        return
+    outcome = _infer_transition(previous, current)
+    if outcome is not None and entry.last_static is not None:
+        import numpy as np
+
+        entry.filter.update(np.asarray(entry.last_static, dtype=float), outcome)
+
+
 def live_predictions(
     service: Any,
     match: dict[str, Any],
@@ -805,9 +900,37 @@ def live_predictions(
         "wickets": innings["wickets"],
         "target_runs": innings["target_runs"],
     }
+    conditions = None
+    latent_next: dict[str, Any] = {}
+    latent_sim: dict[str, Any] = {}
+    filter_entry = None
+    if particle_filter_enabled():
+        filter_entry = _filter_entry(
+            str(match.get("id") or f"{state['batting_team']}-{state['bowling_team']}")
+        )
+        current_state = {
+            "innings_number": state["innings_number"],
+            "score": state["score"],
+            "wickets": state["wickets"],
+            "legal_balls": innings["legal_balls"],
+        }
+        with _FILTER_LOCK:
+            _update_filter(filter_entry, current_state)
+            summary = filter_entry.filter.summary(enabled=True).to_dict()
+            latent_next = {
+                "_latent_factors": filter_entry.filter.particles.tolist(),
+                "_latent_weights": filter_entry.filter.weights.tolist(),
+                "_latent_summary": summary,
+            }
+            latent_sim = {
+                "_latent_factors": filter_entry.filter.sample_factors(n_sims).tolist(),
+                "_latent_summary": summary,
+            }
+        conditions = summary
     next_ball = service.next_ball(
         {
             **state,
+            **latent_next,
             "striker_id": striker_id,
             "non_striker_id": non_striker_id,
             "bowler_id": bowler_id,
@@ -822,6 +945,16 @@ def live_predictions(
             "bowler_wickets": match["current_bowler"]["bowling_wickets"],
         }
     )
+    if filter_entry is not None:
+        static = next_ball.get("static_distribution") or next_ball["distribution"]
+        with _FILTER_LOCK:
+            filter_entry.last_static = [row["probability"] for row in static]
+            filter_entry.last_state = {
+                "innings_number": state["innings_number"],
+                "score": state["score"],
+                "wickets": state["wickets"],
+                "legal_balls": innings["legal_balls"],
+            }
     batter_figures = []
     for player in match.get("batting_order", []):
         if not player.get("batted"):
@@ -859,6 +992,7 @@ def live_predictions(
             "bowler_figures": bowler_figures,
             "n_sims": n_sims,
             "seed": 42,
+            **latent_sim,
         }
     )
     return {
@@ -866,6 +1000,7 @@ def live_predictions(
         "n_sims": n_sims,
         "next_ball": next_ball,
         "simulation": simulation,
+        "conditions": conditions,
         "mapping": {
             "striker_known": striker_known,
             "non_striker_known": non_striker_known,

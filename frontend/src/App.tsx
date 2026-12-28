@@ -1384,7 +1384,19 @@ function Live() {
                         <p className="note">
                           Win probability computed exactly by dynamic
                           programming (no sampling error; discarded mass{" "}
-                          {pct(sim.innings.chase_discarded_mass ?? 0, 2)}).
+                          {pct(sim.innings.chase_discarded_mass ?? 0, 2)}
+                          {sim.innings.chase_conditions === "posterior-mean"
+                            ? "; at the estimated conditions for this match"
+                            : ""}).
+                        </p>
+                      )}
+                      {pred.conditions?.enabled && (
+                        <p className="note">
+                          {pred.conditions.label} — estimated from{" "}
+                          {pred.conditions.balls_observed} ball
+                          {pred.conditions.balls_observed === 1 ? "" : "s"} observed
+                          live in this match (particle filter; balls bowled
+                          before you opened this page are not reconstructed).
                         </p>
                       )}
                       {pred.next_ball && (

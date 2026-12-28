@@ -41,6 +41,7 @@ from cricket_predictor.simulator.engine import (
     simulate,
     summarise_distribution,
 )
+from cricket_predictor.simulator.particle_filter import FactorPredictor, adjust_probabilities
 from cricket_predictor.simulator.predictors import NeuralEnsemblePredictor
 from cricket_predictor.simulator.snapshots import SnapshotBundle
 
@@ -533,6 +534,21 @@ class PredictorService:
                 ball_predictor.predict(state, np.array([0])), dtype=np.float64
             )[0]
         probabilities = probabilities / probabilities.sum()
+        static_probabilities = probabilities
+        latent_factors = request.get("_latent_factors")
+        if latent_factors:
+            factors = np.asarray(latent_factors, dtype=np.float64)
+            weights = np.asarray(
+                request.get("_latent_weights") or [1.0 / len(factors)] * len(factors),
+                dtype=np.float64,
+            )
+            weights = weights / weights.sum()
+            adjusted = adjust_probabilities(
+                np.broadcast_to(probabilities, (len(factors), len(OUTCOME_CLASSES))),
+                factors,
+            )
+            probabilities = weights @ adjusted
+            probabilities = probabilities / probabilities.sum()
         distribution = [
             {"outcome": outcome, "probability": float(probabilities[i])}
             for i, outcome in enumerate(OUTCOME_CLASSES)
@@ -560,8 +576,14 @@ class PredictorService:
                 + probabilities[OUTCOME_CLASSES.index("6")]
             ),
             "warnings": warnings,
-            "state": request,
+            "state": {k: v for k, v in request.items() if not k.startswith("_")},
         }
+        if latent_factors:
+            result["conditions"] = request.get("_latent_summary")
+            result["static_distribution"] = [
+                {"outcome": outcome, "probability": float(static_probabilities[i])}
+                for i, outcome in enumerate(OUTCOME_CLASSES)
+            ]
         self._ball_cache.put(key, result)
         return result
 
@@ -635,10 +657,18 @@ class PredictorService:
             current_bowler_id=current_bowler if legal_balls % 6 else None,
             previous_bowler_id=request.get("previous_bowler_id"),
         )
+        latent_factors = request.get("_latent_factors")
+        sim_predictor = route["sim"]
+        if latent_factors:
+            factors = np.asarray(latent_factors, dtype=np.float64)
+            if len(factors) != n_sims:
+                rng = np.random.default_rng(seed)
+                factors = factors[rng.integers(0, len(factors), size=n_sims)]
+            sim_predictor = FactorPredictor(route["sim"], factors)
         with self._sim_lock:
             result = simulate(
                 [context],
-                route["sim"],
+                sim_predictor,
                 self.event_table,
                 n_sims=n_sims,
                 seed=seed,
@@ -646,7 +676,7 @@ class PredictorService:
             )
             over_result = simulate(
                 [context],
-                route["sim"],
+                sim_predictor,
                 self.event_table,
                 n_sims=n_sims,
                 seed=seed,
@@ -665,10 +695,16 @@ class PredictorService:
                 )
                 dp_result = self._dp_cache.get(dp_key)
                 if dp_result is None:
+                    dp_predictor = route["sim"]
+                    if latent_factors:
+                        # Exact DP at the posterior-mean factor; it does
+                        # not integrate over the full posterior.
+                        mean_factor = np.asarray(latent_factors, dtype=np.float64).mean(axis=0)
+                        dp_predictor = FactorPredictor(route["sim"], mean_factor)
                     try:
                         candidate = chase_win_probability_exact(
                             context,
-                            route["sim"],
+                            dp_predictor,
                             self.event_table,
                             initial,
                             epsilon=self._dp_epsilon,
@@ -695,6 +731,8 @@ class PredictorService:
                 summary["chase_method"] = "exact-dp"
                 summary["chase_discarded_mass"] = dp_result.discarded_mass
                 summary["chase_dp_states"] = dp_result.total_states
+                if latent_factors:
+                    summary["chase_conditions"] = "posterior-mean"
             else:
                 summary["chase_method"] = "monte-carlo"
         response = {
@@ -720,8 +758,10 @@ class PredictorService:
                 {**bowler_summary(result, 0, bowler_id), "name": self._player_name(bowler_id)}
                 for bowler_id in bowling_pool
             ],
-            "state": request,
+            "state": {k: v for k, v in request.items() if not k.startswith("_")},
         }
+        if latent_factors:
+            response["conditions"] = request.get("_latent_summary")
         self._sim_cache.put(key, response)
         return response
 
