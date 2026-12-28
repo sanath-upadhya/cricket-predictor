@@ -18,8 +18,11 @@ protocol and milestone gates.
 Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
 and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
 (weather/tracking ablations), 7 (web app), 8 (pooled men's T20), 9 (exact DP chase win
-probability) and 10 (particle filtering over latent match conditions
-for live mode) are complete; see
+probability), 10 (particle filtering over latent match conditions
+for live mode) and 11 (what-if counterfactual simulator with common
+random numbers) are complete; see
+[reports/milestone-11-what-if.md](reports/milestone-11-what-if.md) for
+the what-if design/edits/validation,
 [reports/milestone-10-particle-filtering.md](reports/milestone-10-particle-filtering.md)
 for the filter design/gate verdict (passed narrowly, enabled by
 default), [reports/milestone-9-exact-dp.md](reports/milestone-9-exact-dp.md) for
@@ -27,9 +30,11 @@ the DP design/validation and
 [reports/milestone-8-pooled-t20.md](reports/milestone-8-pooled-t20.md)
 for the pooled data audit, protocol, per-competition 2025 validation and
 gate verdict. The app
-(FastAPI + React: Matchup Lab, Match Simulator, Model Report, Live)
+(FastAPI + React: Live, Matchup Lab, Match Simulator, What-If, Model Report)
 serves the pooled men's T20 ensemble from a locally built bundle
-(bundle format v3; the loader still accepts the IPL-only v2 bundle); see
+(bundle format v4 with the what-if historical match index; the loader
+still accepts v3 pooled and IPL-only v2 bundles, with What-If
+unavailable on those); see
 [reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
 [DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
 its gate, so both stay off by default; see
@@ -361,7 +366,7 @@ cricket-predictor train-pooled          # needs the neural extra; all vs
                                         # without it the gate is unmeasured
                                         # and shipping defaults to dual.
 cricket-predictor build-bundle --data-dir data/processed-t20 \
-  --artifact-dir artifacts/milestone-8  # bundle format v3
+  --artifact-dir artifacts/milestone-8  # bundle format v4 (with what-if history)
 # Dual-bundle design only (pooled model failed the IPL gate): first copy
 # the current v2 bundle aside (cp -r artifacts/serving-bundle \
 # artifacts/serving-bundle-v2), then add
@@ -372,9 +377,10 @@ cricket-predictor build-bundle --data-dir data/processed-t20 \
 # validation_predictions.parquet, and per-variant checkpoints.
 ```
 
-The bundle loader also accepts the previous IPL-only (v2) bundle, so a
-release can deploy before the new bundle is swapped in; see
-DEPLOYMENT.md for the safe sequence.
+The bundle loader also accepts the previous pooled (v3) and IPL-only
+(v2) bundles, so a release can deploy before the new bundle is swapped
+in (What-If stays unavailable until the v4 swap); see DEPLOYMENT.md
+for the safe sequence.
 
 ## Web app (Milestone 7)
 
@@ -384,7 +390,7 @@ committed, no 2026 data), then serve API + built frontend:
 
 ```bash
 cricket-predictor build-bundle --data-dir data/processed-t20 \
-  --artifact-dir artifacts/milestone-8 --output-dir artifacts/serving-bundle-v3
+  --artifact-dir artifacts/milestone-8 --output-dir artifacts/serving-bundle-v4
 cd frontend && npm ci && npm run build && cd ..
 python -m pip install -e ".[api,neural]"   # CPU torch: see below
 cricket-predictor serve --port 3400        # http://127.0.0.1:3400

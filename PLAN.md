@@ -493,6 +493,33 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   See `reports/milestone-10-particle-filtering.md`.
 - Queue after this: what-if simulator with common random numbers.
 
+### Milestone 11 — What-if counterfactual simulator
+
+- Historical match browser over bundle format v4: compact encoded
+  pre-2026 history (9,516 matches / 2,183,425 deliveries, 7,999
+  eligible two-full-innings matches) + per-match prior-context
+  aggregates; loader still accepts v3/v2 with What-If unavailable.
+- Branch at any delivery; exact point-in-time snapshots as of the
+  match date reconstructed from the encoded prefix (verified equal to
+  the Milestone 2 prior state); branch state replayed through the
+  simulator engine (figures/recent histories/GRU sequence exact).
+- Structured edits: dismiss batter at branch / at a score, flip the
+  branch delivery outcome, change target, swap not-yet-batted
+  batting-order positions, change a future over's bowler. Deferred:
+  toss/batting-first flip, swapping already-batted positions,
+  rain-shortened/no-result matches, super-over branches.
+- Paired simulation with common random numbers (same uniform streams
+  per simulation index/step in both branches; paired delta + CI),
+  whole-match (innings-1 branch simulates the chase with per-sim
+  targets), exact DP headline for last-12-balls chases, particle-
+  filter conditions posterior from actual balls before the branch.
+- Rule-based natural-language parser with confirmation UI; never
+  guesses silently. Honesty copy: model counterfactual, oracle
+  bowling allocation, early branch = wide distributions.
+- See `reports/milestone-11-what-if.md`.
+- Queue after this: men's ODI model (separate), then women's T20,
+  Test; sealed-2026 final test at design freeze.
+
 ## 12. Decisions already made in this plan
 
 - IPL first, then pooled men's T20 (Milestone 8); women's/ODI/Test separate models later

@@ -152,6 +152,10 @@ class FeatureAssembler:
         total_balls = self.total_balls[ctx]
         legal_remaining = np.maximum(total_balls - legal, 0)
         target = self.target[ctx]
+        override = getattr(state, "target_override", None)
+        if override is not None:
+            row_target = override[rows]
+            target = np.where(np.isnan(row_target), target, row_target)
         is_chase = ~np.isnan(target)
         runs_required = np.where(is_chase, np.maximum(target - score, 0), np.nan)
 

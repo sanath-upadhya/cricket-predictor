@@ -126,6 +126,8 @@ def _clone_rows(state: SimulationState, rows: np.ndarray) -> SimulationState:
     new.schedule_start_over = state.schedule_start_over
     for name in _STATE_ARRAYS:
         setattr(new, name, getattr(state, name)[rows].copy())
+    override = getattr(state, "target_override", None)
+    new.target_override = None if override is None else override[rows].copy()
     new.n = len(rows)
     return new
 

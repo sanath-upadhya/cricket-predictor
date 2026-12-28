@@ -6,6 +6,10 @@ Endpoints (all under /api, same origin as the frontend):
 - GET  /api/metadata           teams/players/venues/seasons for pickers
 - POST /api/predict/next-ball  next-ball outcome distribution
 - POST /api/simulate           innings + next-over Monte Carlo distributions
+- GET  /api/whatif/matches     historical match browser (bundle v4)
+- GET  /api/whatif/matches/{id} innings timelines for branch picking
+- POST /api/whatif/parse       rule-based NL edit parsing (confirmation)
+- POST /api/whatif/simulate    paired counterfactual simulation (CRN)
 - GET  /api/model-report       validation metrics, calibration, limitations
 
 No auth in v1: rate limiting lives at Caddy (server-edge), simulation
@@ -142,6 +146,22 @@ class SimulateRequest(BaseModel):
         return self
 
 
+class WhatIfParseRequest(BaseModel):
+    match_id: str
+    innings: int = Field(default=1, ge=1, le=2)
+    branch_index: int = Field(default=0, ge=0, le=400)
+    text: str = Field(min_length=1, max_length=300)
+
+
+class WhatIfSimulateRequest(BaseModel):
+    match_id: str
+    innings: int = Field(default=1, ge=1, le=2)
+    branch_index: int = Field(default=0, ge=0, le=400)
+    edit: dict[str, Any]
+    n_sims: int = Field(default=2000, ge=MIN_SIMS, le=MAX_SIMS)
+    seed: int = Field(default=20261228, ge=0, le=2**31 - 1)
+
+
 def create_app(
     service: PredictorService | None = None,
     static_dir: str | Path | None = None,
@@ -275,6 +295,68 @@ def create_app(
                 "reason": match.get("predictions_reason", ""),
             }
         return payload
+
+    @app.get("/api/whatif/matches")
+    async def whatif_matches(
+        competition: str | None = None,
+        team: str | None = None,
+        year: int | None = None,
+        q: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.to_thread(
+                lambda: service.whatif_search(
+                    competition=competition,
+                    team=team,
+                    year=year,
+                    query=q,
+                    limit=limit,
+                    offset=offset,
+                )
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/whatif/matches/{match_id}")
+    async def whatif_match(match_id: str) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.to_thread(service.whatif_detail, match_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/whatif/parse")
+    async def whatif_parse(request: WhatIfParseRequest) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.to_thread(service.whatif_parse, request.model_dump())
+        except LookupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/whatif/simulate")
+    async def whatif_simulate(request: WhatIfSimulateRequest) -> dict[str, Any]:
+        service = get_service()
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(service.whatif_simulate, request.model_dump()),
+                timeout=SIM_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="What-if simulation timed out; try fewer simulations.",
+            ) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/model-report")
     async def model_report() -> dict[str, Any]:

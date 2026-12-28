@@ -291,3 +291,10 @@ footer a { color: var(--accent); }
 .live-badge.predictions { color: #fff; background: var(--accent); border-color: var(--accent); }
 .feed-status { color: var(--muted); font-size: 0.88rem; }
 .feed-status.delayed { color: var(--error); }
+
+/* What-If match browser */
+.match-list { list-style: none; margin: 0.5rem 0; padding: 0; max-height: 22rem; overflow-y: auto; }
+.match-list li { margin: 0.25rem 0; }
+.match-list button { width: 100%; text-align: left; }
+.match-list button.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.caption { color: var(--muted); font-size: 0.92rem; }

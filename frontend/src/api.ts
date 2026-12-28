@@ -37,6 +37,7 @@ export interface Metadata {
   seasons: string[];
   default_sims: number;
   max_sims: number;
+  whatif_available?: boolean;
 }
 
 export interface NextBallResult {
@@ -274,3 +275,179 @@ export const fetchLiveMatch = (id: string) =>
   request<LiveFeedPayload<LiveMatchDetail>>(
     `/api/live/matches/${encodeURIComponent(id)}`,
   );
+
+export interface WhatIfMatchSummary {
+  match_id: string;
+  competition: string;
+  date: string;
+  season: string;
+  event: string | null;
+  venue: string | null;
+  team1: string;
+  team2: string;
+  winner: string | null;
+  outcome_result: string | null;
+  outcome_by_runs: number | null;
+  outcome_by_wickets: number | null;
+  eligible: boolean;
+  innings: {
+    number: number;
+    batting_team: string;
+    total: number;
+    wickets: number;
+    legal_balls: number;
+    target: number | null;
+  }[];
+}
+
+export interface WhatIfMatchDetail extends WhatIfMatchSummary {
+  toss_winner: string | null;
+  toss_decision: string | null;
+  innings_detail: {
+    number: number;
+    batting_team: string;
+    bowling_team: string;
+    total: number;
+    wickets: number;
+    legal_balls: number;
+    target: number | null;
+    deliveries: {
+      index: number;
+      over: number;
+      legal_balls_after: number;
+      striker: string;
+      striker_id: string;
+      bowler: string;
+      bowler_id: string;
+      runs_batter: number;
+      runs_total: number;
+      is_wide: boolean;
+      is_no_ball: boolean;
+      wicket: boolean;
+      dismissal: string | null;
+      score_after: number;
+      wickets_after: number;
+    }[];
+    overs: {
+      over: number;
+      runs: number;
+      wickets: number;
+      score_after: number;
+      wickets_after: number;
+    }[];
+    batting_order: { player_id: string; name: string }[];
+    bowling_pool: { player_id: string; name: string }[];
+    batter_scores: {
+      player_id: string;
+      name: string;
+      runs: number;
+      balls: number;
+      out: boolean;
+    }[];
+  }[];
+}
+
+export type WhatIfEdit = Record<string, unknown> & { type: string };
+
+export interface WhatIfParseResult {
+  parsed: boolean;
+  message?: string;
+  examples?: string[];
+  edit?: WhatIfEdit;
+  description?: string;
+  innings?: number;
+  branch_index?: number;
+}
+
+export interface WhatIfBranchSummary {
+  total: Distribution;
+  wickets: Distribution;
+  innings1_total?: Distribution;
+  win_probability?: Record<string, number>;
+}
+
+export interface WhatIfResult {
+  match_id: string;
+  competition: string;
+  date: string;
+  innings: number;
+  branch_index: number;
+  branch_state: {
+    score: number;
+    wickets: number;
+    legal_balls: number;
+    striker: string;
+    non_striker: string;
+    next_delivery: {
+      striker: string;
+      bowler: string;
+      bowler_id: string;
+      runs_batter: number;
+      runs_total: number;
+    } | null;
+  };
+  edit: WhatIfEdit & { description: string };
+  n_sims: number;
+  seed: number;
+  common_random_numbers: boolean;
+  chase_method: "exact-dp" | "monte-carlo";
+  dp: {
+    discarded_mass: number[];
+    states: number[];
+    conditions: string;
+    note: string;
+  } | null;
+  conditions: {
+    enabled: boolean;
+    balls_observed: number;
+    label?: string;
+    note: string;
+  };
+  unedited: WhatIfBranchSummary;
+  edited: WhatIfBranchSummary;
+  delta: {
+    total_runs: Distribution;
+    probability_edited_total_higher: number;
+    probability_edited_total_equal: number;
+    win_probability?: {
+      team: string;
+      mean_change: number;
+      standard_error: number;
+      ci95: [number, number];
+      probability_result_flips: number;
+    };
+  };
+  actual: {
+    winner: string | null;
+    outcome_result: string | null;
+    outcome_by_runs: number | null;
+    outcome_by_wickets: number | null;
+    innings: {
+      number: number;
+      batting_team: string;
+      total: number;
+      wickets: number;
+      target: number | null;
+    }[];
+  };
+  assumptions: string[];
+}
+
+export const fetchWhatIfMatches = (params: Record<string, string>) => {
+  const query = new URLSearchParams(params).toString();
+  return request<{ total: number; limit: number; offset: number; matches: WhatIfMatchSummary[] }>(
+    `/api/whatif/matches${query ? `?${query}` : ""}`,
+  );
+};
+export const fetchWhatIfMatch = (id: string) =>
+  request<WhatIfMatchDetail>(`/api/whatif/matches/${encodeURIComponent(id)}`);
+export const parseWhatIf = (body: Record<string, unknown>) =>
+  request<WhatIfParseResult>("/api/whatif/parse", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const simulateWhatIf = (body: Record<string, unknown>) =>
+  request<WhatIfResult>("/api/whatif/simulate", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
