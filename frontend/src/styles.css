@@ -209,6 +209,18 @@ section > h2 {
   background: color-mix(in srgb, var(--secondary) 6%, var(--card));
 }
 
+.presets .share-btn {
+  margin-left: auto;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.presets .share-btn:hover {
+  border-color: var(--accent);
+  color: #fff;
+  background: var(--accent);
+}
+
 /* --- Grid & Cards ----------------------------------------------------- */
 
 .grid {
