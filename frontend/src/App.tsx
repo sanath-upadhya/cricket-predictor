@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -56,17 +56,17 @@ const OUTCOME_SHORT: Record<string, string> = {
 
 // IPL team colours (accent only; unknown teams fall back to the app accent).
 const TEAM_COLOURS: Record<string, string> = {
-  "Chennai Super Kings": "#f9cd05",
+  "Chennai Super Kings": "#eab308",
   "Mumbai Indians": "#004ba0",
   "Royal Challengers Bengaluru": "#d4213d",
   "Royal Challengers Bangalore": "#d4213d",
-  "Kolkata Knight Riders": "#3a225d",
+  "Kolkata Knight Riders": "#4c1d95",
   "Delhi Capitals": "#17479e",
   "Delhi Daredevils": "#17479e",
   "Punjab Kings": "#d71920",
   "Kings XI Punjab": "#d71920",
-  "Rajasthan Royals": "#ea1a85",
-  "Sunrisers Hyderabad": "#f26522",
+  "Rajasthan Royals": "#db2777",
+  "Sunrisers Hyderabad": "#ea580c",
   "Gujarat Titans": "#b4975a",
   "Lucknow Super Giants": "#0057a8",
   "Deccan Chargers": "#2f5aa6",
@@ -78,7 +78,39 @@ const TEAM_COLOURS: Record<string, string> = {
 };
 
 function teamColour(name: string): string {
-  return TEAM_COLOURS[name] ?? "var(--accent)";
+  return TEAM_COLOURS[name] ?? "#1e3a5f";
+}
+
+function hexToRgb(hex: string): [number, number, number] | null {
+  const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+  if (!m) return null;
+  return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+}
+
+function colourDistance(a: string, b: string): number {
+  const ra = hexToRgb(a);
+  const rb = hexToRgb(b);
+  if (!ra || !rb) return 999;
+  return Math.hypot(ra[0] - rb[0], ra[1] - rb[1], ra[2] - rb[2]);
+}
+
+// Ensures batting and bowling teams never share indistinguishable colours
+// (e.g. RCB vs PBKS both red, or MI vs DC both blue).
+function teamColourPair(battingTeam: string, bowlingTeam: string): [string, string] {
+  const c1 = teamColour(battingTeam);
+  const c2 = teamColour(bowlingTeam);
+  if (colourDistance(c1, c2) >= 115) return [c1, c2];
+  const candidates = ["#1e3a5f", "#c2410c", "#15803d", "#0284c7", "#7c3aed"];
+  const fallback = candidates.find((cand) => colourDistance(c1, cand) >= 140) ?? "#1e3a5f";
+  return [c1, fallback];
+}
+
+function formatVenueLabel(name: string, city?: string | null): string {
+  if (!city) return name;
+  const trimmed = city.trim();
+  if (!trimmed) return name;
+  if (name.toLowerCase().includes(trimmed.toLowerCase())) return name;
+  return `${name}, ${trimmed}`;
 }
 
 function competitionsOf(metadata: Metadata) {
@@ -209,8 +241,17 @@ function PlayerSelect(props: {
   squadIds?: string[];
   squadLabel?: string;
 }) {
+  const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const { squad, rest } = useMemo(() => {
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const selectedPlayer = useMemo(
+    () => props.metadata.players.find((p) => p.player_id === props.value),
+    [props.metadata, props.value],
+  );
+
+  const { squad, rest, flat } = useMemo(() => {
     const pool = props.metadata.players.filter((p) =>
       props.kind === "batter"
         ? p.balls_faced >= 100
@@ -224,45 +265,128 @@ function PlayerSelect(props: {
       : pool;
     const squadSet = new Set(props.squadIds ?? []);
     const squad = matched.filter((p) => squadSet.has(p.player_id));
-    const rest = matched.filter((p) => !squadSet.has(p.player_id)).slice(0, 200);
-    const selected = props.metadata.players.find((p) => p.player_id === props.value);
+    const rest = matched.filter((p) => !squadSet.has(p.player_id)).slice(0, 150);
     if (
-      selected &&
-      !squad.some((p) => p.player_id === selected.player_id) &&
-      !rest.some((p) => p.player_id === selected.player_id)
+      !needle &&
+      selectedPlayer &&
+      !squad.some((p) => p.player_id === selectedPlayer.player_id) &&
+      !rest.some((p) => p.player_id === selectedPlayer.player_id)
     ) {
-      rest.unshift(selected);
+      rest.unshift(selectedPlayer);
     }
-    return { squad, rest };
-  }, [props.metadata, props.kind, props.value, props.squadIds, filter]);
+    return { squad, rest, flat: [...squad, ...rest] };
+  }, [props.metadata, props.kind, props.squadIds, filter, selectedPlayer]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setFilter("");
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  const choose = (id: string) => {
+    props.onChange(id);
+    setOpen(false);
+    setFilter("");
+  };
+
   return (
-    <span className="player-select">
-      <input
-        type="search"
-        placeholder="Type to filter players…"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        aria-label="Filter players"
-      />
-      <select value={props.value} onChange={(e) => props.onChange(e.target.value)}>
-        {squad.length > 0 && (
-          <optgroup label={props.squadLabel ?? "Team squad"}>
-            {squad.map((p) => (
-              <option key={p.player_id} value={p.player_id}>
-                {p.name}
-              </option>
-            ))}
-          </optgroup>
-        )}
-        <optgroup label={squad.length > 0 ? "All other players" : "Players"}>
-          {rest.map((p) => (
-            <option key={p.player_id} value={p.player_id}>
-              {p.name}
-            </option>
-          ))}
-        </optgroup>
-      </select>
-    </span>
+    <div className="combobox" ref={rootRef}>
+      <div className="combobox-input-wrap">
+        <input
+          type="text"
+          role="combobox"
+          aria-expanded={open}
+          aria-autocomplete="list"
+          placeholder="Search player…"
+          value={open ? filter : (selectedPlayer?.name ?? "")}
+          onFocus={() => {
+            setOpen(true);
+            setFilter("");
+            setHighlightedIndex(0);
+          }}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            setOpen(true);
+            setHighlightedIndex(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setOpen(true);
+              setHighlightedIndex((i) => Math.min(i + 1, Math.max(0, flat.length - 1)));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setHighlightedIndex((i) => Math.max(0, i - 1));
+            } else if (e.key === "Enter" && open && flat[highlightedIndex]) {
+              e.preventDefault();
+              choose(flat[highlightedIndex].player_id);
+            } else if (e.key === "Escape") {
+              setOpen(false);
+              setFilter("");
+            }
+          }}
+        />
+        <span className="combobox-chevron" aria-hidden="true">▾</span>
+      </div>
+      {open && (
+        <div className="combobox-menu" role="listbox">
+          {flat.length === 0 ? (
+            <div className="combobox-empty">No matching players</div>
+          ) : (
+            <>
+              {squad.length > 0 && (
+                <>
+                  <div className="combobox-group">{props.squadLabel ?? "Team squad"}</div>
+                  {squad.map((p, idx) => (
+                    <button
+                      key={p.player_id}
+                      type="button"
+                      role="option"
+                      aria-selected={p.player_id === props.value}
+                      className={`combobox-option${p.player_id === props.value ? " selected" : ""}${idx === highlightedIndex ? " highlighted" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        choose(p.player_id);
+                      }}
+                    >
+                      <span>{p.name}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {rest.length > 0 && (
+                <>
+                  <div className="combobox-group">{squad.length > 0 ? "All other players" : "Players"}</div>
+                  {rest.map((p, idx) => {
+                    const flatIdx = squad.length + idx;
+                    return (
+                      <button
+                        key={p.player_id}
+                        type="button"
+                        role="option"
+                        aria-selected={p.player_id === props.value}
+                        className={`combobox-option${p.player_id === props.value ? " selected" : ""}${flatIdx === highlightedIndex ? " highlighted" : ""}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          choose(p.player_id);
+                        }}
+                      >
+                        <span>{p.name}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -279,16 +403,18 @@ function TeamVenueFields(props: {
 }) {
   const competition = competitionOf(props.metadata, props.competition);
   const teams = currentTeams(props.metadata, props.competition);
+  const [batColour, bowlColour] = teamColourPair(props.battingTeam, props.bowlingTeam);
   const teamField = (
     label: string,
     value: string,
+    colour: string,
     set: (v: string) => void,
   ) => (
     <Field label={label}>
       <span className="team-select">
         <span
           className="team-swatch"
-          style={{ background: teamColour(value) }}
+          style={{ background: colour }}
           aria-hidden="true"
         />
         <select value={value} onChange={(e) => set(e.target.value)}>
@@ -313,14 +439,13 @@ function TeamVenueFields(props: {
           ))}
         </select>
       </Field>
-      {teamField("Batting team", props.battingTeam, props.setBattingTeam)}
-      {teamField("Bowling team", props.bowlingTeam, props.setBowlingTeam)}
+      {teamField("Batting team", props.battingTeam, batColour, props.setBattingTeam)}
+      {teamField("Bowling team", props.bowlingTeam, bowlColour, props.setBowlingTeam)}
       <Field label="Venue">
         <select value={props.venueId} onChange={(e) => props.setVenueId(e.target.value)}>
           {competition.venues.map((v) => (
             <option key={v.venue_id} value={v.venue_id}>
-              {v.name}
-              {v.city ? `, ${v.city}` : ""}
+              {formatVenueLabel(v.name, v.city)}
             </option>
           ))}
         </select>
@@ -583,11 +708,6 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
       }),
   });
   const result = mutation.data;
-  const chart = result?.distribution.map((d) => ({
-    outcome: OUTCOME_SHORT[d.outcome] ?? d.outcome,
-    probability: d.probability * 100,
-    key: d.outcome,
-  }));
   const mostLikely = result
     ? [...result.distribution].sort((a, b) => b.probability - a.probability)[0]
     : null;
@@ -632,7 +752,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
       </p>
       <PresetBar presets={presets} />
       <div className="grid">
-        <div className="card form">
+        <div className="card form form-card">
           <TeamVenueFields
             metadata={metadata}
             competition={competition}
@@ -675,14 +795,16 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
             <input type="number" value={strikerBalls} min={0} max={140}
               onChange={(e) => setStrikerBalls(Number(e.target.value))} />
           </Field>
-          <ValidationList errors={errors} />
-          <button className="primary" onClick={() => mutation.mutate()}
-            disabled={mutation.isPending || errors.length > 0}>
-            {mutation.isPending ? "Predicting…" : "Predict next ball"}
-          </button>
-          {mutation.isError && (
-            <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
-          )}
+          <div className="form-actions">
+            <ValidationList errors={errors} />
+            <button className="primary" onClick={() => mutation.mutate()}
+              disabled={mutation.isPending || errors.length > 0}>
+              {mutation.isPending ? "Predicting…" : "Predict next ball"}
+            </button>
+            {mutation.isError && (
+              <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
+            )}
+          </div>
         </div>
         <div className="card">
           {mutation.isPending ? (
@@ -695,6 +817,20 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
                 wicket {pct(result.wicket_probability)} — about{" "}
                 <strong>{num(result.expected_runs, 2)} runs</strong> expected off this ball.
               </p>
+              <div className="stats">
+                <div>
+                  <span>Expected runs</span>
+                  <strong>{num(result.expected_runs, 2)}</strong>
+                </div>
+                <div>
+                  <span>Boundary chance</span>
+                  <strong style={{ color: "var(--secondary)" }}>{pct(result.boundary_probability, 1)}</strong>
+                </div>
+                <div>
+                  <span>Wicket chance</span>
+                  <strong style={{ color: "var(--error)" }}>{pct(result.wicket_probability, 1)}</strong>
+                </div>
+              </div>
               <div className="prob-bars">
                 {result.distribution.map((d) => (
                   <div className="prob-row" key={d.outcome}>
@@ -708,8 +844,8 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
                             d.outcome === "wicket"
                               ? "var(--error)"
                               : d.outcome === "4" || d.outcome === "6"
-                                ? "var(--accent)"
-                                : "#2e6da4",
+                                ? "var(--secondary)"
+                                : "var(--accent)",
                         }}
                       />
                     </span>
@@ -717,23 +853,6 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
                   </div>
                 ))}
               </div>
-              <ResponsiveContainer width="100%" height={240}>
-                <BarChart data={chart} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="outcome" interval={0} angle={-25} textAnchor="end" height={50}
-                    tick={{ fill: "currentColor", fontSize: 12 }} />
-                  <YAxis unit="%" tick={{ fill: "currentColor", fontSize: 12 }} />
-                  <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(1)}%`} />
-                  <Bar dataKey="probability" name="Probability">
-                    {chart?.map((entry) => (
-                      <Cell
-                        key={entry.key}
-                        fill={entry.key === "wicket" ? "#c0392b" : entry.key === "4" || entry.key === "6" ? "#1e8449" : "#2e6da4"}
-                      />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
               <Help title="How to read this">
                 <p>
                   Each bar is the model's probability for that outcome on the
@@ -762,18 +881,19 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
 }
 
 function WinGauge(props: { win: number; tie: number; loss: number; battingTeam: string; bowlingTeam: string }) {
+  const [batColour, bowlColour] = teamColourPair(props.battingTeam, props.bowlingTeam);
   return (
     <div className="win-gauge">
       <div className="win-bar" role="img"
         aria-label={`Win ${pct(props.win, 0)}, tie ${pct(props.tie, 0)}, loss ${pct(props.loss, 0)}`}>
-        <span className="win-seg" style={{ width: `${props.win * 100}%`, background: teamColour(props.battingTeam) }} />
+        <span className="win-seg" style={{ width: `${props.win * 100}%`, background: batColour }} />
         <span className="win-seg tie" style={{ width: `${props.tie * 100}%` }} />
-        <span className="win-seg" style={{ width: `${props.loss * 100}%`, background: teamColour(props.bowlingTeam) }} />
+        <span className="win-seg" style={{ width: `${props.loss * 100}%`, background: bowlColour }} />
       </div>
       <div className="win-legend">
-        <span><i style={{ background: teamColour(props.battingTeam) }} /> {props.battingTeam} win {pct(props.win, 0)}</span>
+        <span><i style={{ background: batColour }} /> {props.battingTeam} win {pct(props.win, 0)}</span>
         <span><i className="tie-swatch" /> Tie {pct(props.tie, 0)}</span>
-        <span><i style={{ background: teamColour(props.bowlingTeam) }} /> {props.bowlingTeam} win {pct(props.loss, 0)}</span>
+        <span><i style={{ background: bowlColour }} /> {props.bowlingTeam} win {pct(props.loss, 0)}</span>
       </div>
     </div>
   );
@@ -931,21 +1051,23 @@ function Simulator({ metadata }: { metadata: Metadata }) {
               {battingTeam}: {battingSquad.slice(0, 11).map((p) => p.name).join(", ")}.
             </p>
           </details>
-          <ValidationList errors={errors} />
-          <button className="primary" onClick={() => mutation.mutate()}
-            disabled={mutation.isPending || errors.length > 0}>
-            {mutation.isPending ? "Simulating…" : "Run simulation"}
-          </button>
-          {mutation.isPending && (
-            <p className="loading">
-              <span className="spinner" aria-hidden="true" /> Playing out{" "}
-              {nSims.toLocaleString()} innings — usually a few seconds
-              {nSims >= 5000 ? " (5,000 can take ~10s)" : ""}…
-            </p>
-          )}
-          {mutation.isError && (
-            <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
-          )}
+          <div className="form-actions">
+            <ValidationList errors={errors} />
+            <button className="primary" onClick={() => mutation.mutate()}
+              disabled={mutation.isPending || errors.length > 0}>
+              {mutation.isPending ? "Simulating…" : "Run simulation"}
+            </button>
+            {mutation.isPending && (
+              <p className="loading">
+                <span className="spinner" aria-hidden="true" /> Playing out{" "}
+                {nSims.toLocaleString()} innings — usually a few seconds
+                {nSims >= 5000 ? " (5,000 can take ~10s)" : ""}…
+              </p>
+            )}
+            {mutation.isError && (
+              <ErrorBox message={mutation.error.message} onRetry={() => mutation.mutate()} />
+            )}
+          </div>
         </div>
         <div className="card">
           {result && fs ? (
@@ -997,8 +1119,15 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                   <strong>{pct(result.next_over.prob_wicket, 0)}</strong>
                 </div>
               </div>
+              <div className="chart-header">
+                <h3>Final total distribution</h3>
+                <div className="chart-pills">
+                  <span className="chart-pill accent">Median: {num(fs.median, 0)}</span>
+                  <span className="chart-pill secondary">80% interval: {num(fs.p10, 0)}–{num(fs.p90, 0)}</span>
+                </div>
+              </div>
               <ResponsiveContainer width="100%" height={260}>
-                <BarChart data={histogram} margin={{ top: 16, right: 8, bottom: 8, left: 0 }}>
+                <BarChart data={histogram} margin={{ top: 26, right: 12, bottom: 8, left: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
                   <XAxis dataKey="range" interval={1} angle={-25} textAnchor="end" height={50}
                     tick={{ fill: "currentColor", fontSize: 12 }} />
@@ -1006,20 +1135,20 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                   <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(1)}%`} />
                   <Bar dataKey="probability" name="Final total">
                     {histogram?.map((entry) => (
-                      <Cell key={entry.range} fill={entry.inInterval ? "#2e6da4" : "#b9c9d6"} />
+                      <Cell key={entry.range} fill={entry.inInterval ? "#1e3a5f" : "#cbd5e1"} />
                     ))}
                   </Bar>
                   {binLabel(fs.median) && (
-                    <ReferenceLine x={binLabel(fs.median)} stroke="var(--accent)" strokeWidth={2}
-                      label={{ value: `median ${num(fs.median, 0)}`, fill: "currentColor", fontSize: 12, position: "top" }} />
+                    <ReferenceLine x={binLabel(fs.median)} stroke="#c2410c" strokeWidth={2}
+                      label={{ value: `Med ${num(fs.median, 0)}`, fill: "#c2410c", fontSize: 12, fontWeight: 600, position: "top", dy: -4 }} />
                   )}
-                  {binLabel(fs.p10) && (
-                    <ReferenceLine x={binLabel(fs.p10)} stroke="#888" strokeDasharray="4 4"
-                      label={{ value: "p10", fill: "currentColor", fontSize: 11, position: "top" }} />
+                  {binLabel(fs.p10) && binLabel(fs.p10) !== binLabel(fs.median) && (
+                    <ReferenceLine x={binLabel(fs.p10)} stroke="#64748b" strokeDasharray="4 4"
+                      label={{ value: "p10", fill: "#64748b", fontSize: 11, position: "insideTopLeft", dy: 4 }} />
                   )}
-                  {binLabel(fs.p90) && (
-                    <ReferenceLine x={binLabel(fs.p90)} stroke="#888" strokeDasharray="4 4"
-                      label={{ value: "p90", fill: "currentColor", fontSize: 11, position: "top" }} />
+                  {binLabel(fs.p90) && binLabel(fs.p90) !== binLabel(fs.median) && (
+                    <ReferenceLine x={binLabel(fs.p90)} stroke="#64748b" strokeDasharray="4 4"
+                      label={{ value: "p90", fill: "#64748b", fontSize: 11, position: "insideTopRight", dy: 4 }} />
                   )}
                 </BarChart>
               </ResponsiveContainer>
@@ -1192,8 +1321,8 @@ function ModelReport() {
                 tick={{ fill: "currentColor", fontSize: 12 }} />
               <YAxis unit="%" tick={{ fill: "currentColor", fontSize: 12 }} />
               <Tooltip formatter={(v) => `${Number(v ?? 0).toFixed(2)}%`} />
-              <Bar dataKey="predicted" name="Predicted" fill="#2e6da4" />
-              <Bar dataKey="observed" name="Observed" fill="#95a5a6" />
+              <Bar dataKey="predicted" name="Predicted" fill="#1e3a5f" />
+              <Bar dataKey="observed" name="Observed" fill="#c2410c" />
             </BarChart>
           </ResponsiveContainer>
           <h3>Enrichment ablations</h3>
@@ -1454,34 +1583,44 @@ export default function App() {
   };
   return (
     <div className="app">
-      <header>
-        <h1>Cricket Predictor</h1>
-        <p>
-          Probabilistic men's T20 predictions — distributions, not certainties.
-          {metadataQuery.data && (
-            <> Model {metadataQuery.data.model_version}, snapshots {metadataQuery.data.snapshot_as_of}.</>
-          )}
-        </p>
-        <nav>
-          {(
-            [
-              ["live", "Live"],
-              ["matchup", "Matchup Lab"],
-              ["simulator", "Match Simulator"],
-              ["whatif", "What-If"],
-              ["report", "Model Report"],
-            ] as [Screen, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              className={screen === key ? "active" : ""}
-              aria-pressed={screen === key}
-              onClick={() => selectScreen(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">CP</div>
+            <div>
+              <div className="brand-title-row">
+                <h1>Cricket Predictor</h1>
+                {metadataQuery.data && (
+                  <span className="model-pill">{metadataQuery.data.model_version}</span>
+                )}
+              </div>
+              <p className="brand-sub">
+                Probabilistic men&apos;s T20 predictions — distributions, not certainties.
+              </p>
+            </div>
+          </div>
+          <nav aria-label="Primary navigation">
+            {(
+              [
+                ["live", "Live"],
+                ["matchup", "Matchup Lab"],
+                ["simulator", "Match Simulator"],
+                ["whatif", "What-If"],
+                ["report", "Model Report"],
+              ] as [Screen, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={screen === key ? "active" : ""}
+                aria-pressed={screen === key}
+                onClick={() => selectScreen(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        </div>
       </header>
       <main>
         {screen === "live" ? (
