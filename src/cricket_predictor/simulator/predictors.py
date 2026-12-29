@@ -14,8 +14,8 @@ probabilities in ``OUTCOME_CLASSES`` order.
   vocabularies are refit deterministically on the pre-2025 training rows
   exactly as in training (verified against the artifact's tabular width).
 
-Model predictors share :class:`FeatureAssembler`, which rebuilds the 128
-Milestone 2 features for a batch of simulated states: match-state and
+Model predictors share :class:`FeatureAssembler`, which rebuilds the
+Milestone 2/12 features for a batch of simulated states: match-state and
 current-match columns from the simulated state, career/form/matchup/
 venue/team columns from the context's prior-match snapshot bundle. The
 assembler is validated against ``features.parquet`` by replaying real
@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from cricket_predictor.competitions import ALL_PHASES, phase_for_over
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, align_probabilities
 from cricket_predictor.features.build import FEATURE_COLUMNS
 from cricket_predictor.models.train import (
@@ -40,7 +41,7 @@ from cricket_predictor.models.train import (
     PhaseDistribution,
     split_train_validation,
 )
-from cricket_predictor.simulator.engine import PHASES, InningsContext, SimulationState
+from cricket_predictor.simulator.engine import InningsContext, SimulationState
 from cricket_predictor.simulator.snapshots import (
     BATTER_SNAPSHOT_COLUMNS,
     BOWLER_SNAPSHOT_COLUMNS,
@@ -134,6 +135,13 @@ class FeatureAssembler:
             dtype=np.float64,
         )
         self.total_balls = np.array([c.total_legal_balls for c in contexts], dtype=np.float64)
+        self.scheduled_overs = np.array(
+            [c.overs_per_innings or 20 for c in contexts], dtype=np.float64
+        )
+        self.max_bowler_balls = np.array(
+            [c.max_bowler_overs * 6 for c in contexts], dtype=np.float64
+        )
+        self.formats = [c.match_format or "T20" for c in contexts]
         self.won_toss = np.array([c.batting_team_won_toss for c in contexts], dtype=bool)
 
     def assemble(self, state: SimulationState, active_idx: np.ndarray) -> dict[str, np.ndarray]:
@@ -179,7 +187,7 @@ class FeatureAssembler:
             "over_number": over + 1,
             "ball_in_over": legal % 6 + 1,
             "phase": np.array(
-                [PHASES[0] if o < 6 else PHASES[1] if o < 15 else PHASES[2] for o in over],
+                [phase_for_over(self.formats[i], int(o)) for i, o in zip(ctx, over, strict=True)],
                 dtype=object,
             ),
             "batting_team": np.array(
@@ -206,6 +214,25 @@ class FeatureAssembler:
                 runs_required / np.maximum(legal_remaining, 1) * 6,
                 np.nan,
             ),
+            "overs_per_innings": self.scheduled_overs[ctx],
+            "innings_total_legal_balls": total_balls,
+            "legal_balls_remaining_fraction": np.where(
+                total_balls > 0, legal_remaining / np.maximum(total_balls, 1), 0.0
+            ),
+            "is_shortened_innings": total_balls < self.scheduled_overs[ctx] * 6,
+            "estimated_ball_age_overs": legal
+            / np.array(
+                [
+                    12.0
+                    if self.formats[i] == "ODI" and self.contexts[i].season_start_year >= 2011
+                    else 6.0
+                    for i in ctx
+                ]
+            ),
+            "bowler_balls_remaining_allowance": np.maximum(
+                self.max_bowler_balls[ctx] - bowler_fig[:, 1], 0
+            ),
+            "wickets_balls_resource": np.maximum(10 - wickets, 0) * legal_remaining,
             "batter_batting_position": striker + 1,
             "batter_balls_faced_innings": batter_balls,
             "batter_runs_innings": batter_fig[:, 1],
@@ -294,7 +321,13 @@ class FeatureAssembler:
         offset = len(numeric_columns)
         ctx = state.context_idx[active_idx]
         over = (state.legal_balls[active_idx] // 6).astype(np.int64)
-        phase_index = np.where(over < 6, 0, np.where(over < 15, 1, 2))
+        phase_index = np.array(
+            [
+                ALL_PHASES.index(phase_for_over(self.formats[i], int(o)))
+                for i, o in zip(ctx, over, strict=True)
+            ],
+            dtype=np.int64,
+        )
         for column in encoder.categorical_columns:
             width = len(encoder.categories_[column]) + 1
             if column == "phase":
@@ -329,7 +362,7 @@ class FeatureAssembler:
             "stds": np.array([encoder.stds_[c] for c in encoder.numeric_columns]),
             "context_codes": context_codes,
             "phase_codes": np.array(
-                [phase_index.get(phase, len(phase_categories)) for phase in PHASES],
+                [phase_index.get(phase, len(phase_categories)) for phase in ALL_PHASES],
                 dtype=np.int64,
             ),
         }
@@ -341,7 +374,7 @@ class PhaseBaselinePredictor:
     def __init__(self, by_phase: dict[str, np.ndarray], global_distribution: np.ndarray) -> None:
         self.by_phase = by_phase
         self.global_distribution = global_distribution
-        self._matrix = np.vstack([by_phase.get(phase, global_distribution) for phase in PHASES])
+        self._matrix = np.vstack([by_phase.get(phase, global_distribution) for phase in ALL_PHASES])
 
     @classmethod
     def from_features(
@@ -366,7 +399,14 @@ class PhaseBaselinePredictor:
 
     def predict(self, state: SimulationState, active_idx: np.ndarray) -> np.ndarray:
         over = (state.legal_balls[active_idx] // 6).astype(np.int64)
-        phase_index = np.where(over < 6, 0, np.where(over < 15, 1, 2))
+        formats = [state.contexts[i].match_format or "T20" for i in state.context_idx[active_idx]]
+        phase_index = np.array(
+            [
+                ALL_PHASES.index(phase_for_over(fmt, int(o)))
+                for fmt, o in zip(formats, over, strict=True)
+            ],
+            dtype=np.int64,
+        )
         return self._matrix[phase_index].copy()
 
 

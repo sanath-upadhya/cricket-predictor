@@ -10,6 +10,116 @@ from __future__ import annotations
 
 MODEL_VERSION = "m8-pooled-t20-v1"
 
+# Men's ODI/List A report section (Milestone 12), filled from
+# artifacts/milestone-12 metrics/replay/particle-filter results;
+# see reports/milestone-12-mens-odi.md.
+ODI_MODEL_REPORT: dict | None = {
+    "model": "Pooled men's ODI/List A neural ensemble (3 seeds, embeddings + MLP + GRU over "
+    "previous 12 deliveries, competition embedding); single model for ODI "
+    "internationals and domestic List A after passing the pooling gate.",
+    "training_window": "Cricsheet men's ODI + List A, pre-2025 (1,974,087 deliveries); inner "
+    "validation calendar 2024 for early stopping/temperature. 2026 sealed.",
+    "validation_window": "Calendar 2025: 153,601 deliveries, 289 matches, 6 competitions.",
+    "gate": "Pooled vs ODI-only on ODI internationals 2025: log loss 1.3056 vs 1.3052 "
+    "(diff +0.0004, match-bootstrap 95% CI [-0.0001, +0.0010], entirely "
+    "below the predeclared +0.002 non-inferiority margin); pooled also "
+    "beat phase/logistic baselines in every major "
+    "competition. Single pooled model ships (no dual bundle).",
+    "particle_filter": "Refit on 2024, gated on 2025: log loss 1.302280 -> 1.302013 "
+    "(diff -0.000267, 95% CI [-0.000393, -0.000139]), ECE 0.0025 -> 0.0020. Enabled by default for "
+    "ODI.",
+    "ladder": [
+        {"model": "Phase-only baseline", "log_loss": 1.336, "ece": 0.0027},
+        {"model": "Logistic regression", "log_loss": 1.3177, "ece": 0.0108},
+        {"model": "ODI-only neural (gate comparator)", "log_loss": 1.3032, "ece": 0.0025},
+        {"model": "Pooled ODI/List A neural (shipped)", "log_loss": 1.3023, "ece": 0.0025},
+    ],
+    "simulator_replay": {
+        "protocol": "72 eligible 2025 innings (12 per competition, seeded sample), "
+        "500 sims each, from innings start.",
+        "coverage_80": 0.806,
+        "bias_runs": -5.54,
+        "chase_win_log_loss": 0.415,
+    },
+    "per_competition": [
+        {
+            "competition_id": "odi",
+            "name": "Men's ODI Internationals",
+            "matches": 108,
+            "deliveries": 57931,
+            "log_loss": 1.3056,
+            "ece": 0.0015,
+            "phase_log_loss": 1.3441,
+            "logistic_log_loss": 1.3212,
+        },
+        {
+            "competition_id": "rlc",
+            "name": "One-Day Cup (England)",
+            "matches": 75,
+            "deliveries": 41995,
+            "log_loss": 1.315,
+            "ece": 0.0051,
+            "phase_log_loss": 1.3429,
+            "logistic_log_loss": 1.3298,
+        },
+        {
+            "competition_id": "odc",
+            "name": "One-Day Cup (Australia)",
+            "matches": 23,
+            "deliveries": 12401,
+            "log_loss": 1.3551,
+            "ece": 0.004,
+            "phase_log_loss": 1.39,
+            "logistic_log_loss": 1.367,
+        },
+        {
+            "competition_id": "mcl",
+            "name": "Major Clubs Limited Over Tournament",
+            "matches": 44,
+            "deliveries": 22611,
+            "log_loss": 1.2678,
+            "ece": 0.0039,
+            "phase_log_loss": 1.3049,
+            "logistic_log_loss": 1.2845,
+        },
+        {
+            "competition_id": "ipo",
+            "name": "Inter-Provincial Limited Over Cup",
+            "matches": 11,
+            "deliveries": 5958,
+            "log_loss": 1.3273,
+            "ece": 0.006,
+            "phase_log_loss": 1.3504,
+            "logistic_log_loss": 1.3435,
+        },
+        {
+            "competition_id": "ola",
+            "name": "Other List A Internationals",
+            "matches": 28,
+            "deliveries": 12705,
+            "log_loss": 1.2432,
+            "ece": 0.0043,
+            "phase_log_loss": 1.2727,
+            "logistic_log_loss": 1.2603,
+        },
+    ],
+    "limitations": [
+        "Cricsheet has no Vijay Hazare Trophy, Ford Trophy, CSA One-Day Cup or Super50 "
+        "ball-by-ball archives; domestic coverage is England/Australia/Ireland/Sri Lanka "
+        "plus associate internationals.",
+        "Sri Lanka Major Clubs data starts in 2024, so it contributes no inner-training "
+        "history; associate 'other List A' is heterogeneous.",
+        "Rain-shortened/DLS matches: deliveries are trained on with the known chase "
+        "target/overs, but there is no DLS par-score model; what-if excludes rain/DLS "
+        "matches.",
+        "Live ODI predictions need the feed to identify the competition; unrecognised "
+        "List A matches stay score-only. Revised (DLS) live targets/overs are used only "
+        "when the feed exposes them.",
+        "Era fielding restrictions are a coarse rules-version feature; ball age is a "
+        "proxy (two new balls from 2011).",
+    ],
+}
+
 MODEL_REPORT: dict = {
     "model_version": "m8-pooled-t20-v1",
     "model": (

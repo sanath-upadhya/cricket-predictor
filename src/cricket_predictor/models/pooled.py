@@ -1,4 +1,4 @@
-"""Milestone 8: pooled men's T20 neural model training/evaluation.
+"""Pooled neural model training/evaluation (Milestones 8 and 12).
 
 Predeclared protocol (written before any 2025 evaluation; see
 reports/milestone-8-pooled-t20.md):
@@ -31,6 +31,30 @@ reports/milestone-8-pooled-t20.md):
 
 Runs checkpoint per seed under the output directory and resume, because a
 full run is hours on this VM.
+
+Milestone 12 (men's ODI/List A) reuses the same machinery via
+``train_odi`` with its own predeclared protocol, written before any ODI
+2025 evaluation:
+
+- Data: Cricsheet men's ODI + List A, 6 competition buckets (see
+  competitions.ODI_COMPETITIONS). 2026 sealed, filtered in the scan.
+- Splits identical: inner <2024 / inner-validation 2024 (early stopping
+  + temperature), final train <2025, validation 2025. Super overs
+  excluded. Rain-shortened/DLS matches kept (target overs known at chase
+  start); no-result/tie matches contribute their deliveries.
+- Variants: ``pooled`` (ODI + all List A) and ``odi_only`` (training rows
+  from ODI internationals only). Both evaluated on the identical full
+  2025 validation set. Same architecture (competition embedding),
+  hyperparameters, seeds and ensemble as Milestone 8.
+- Gates: (1) ODI non-inferiority -- match-bootstrap 95% CI for
+  (pooled - odi_only) log loss on ODI 2025 entirely below +0.002;
+  (2) pooled beats phase and logistic baselines on every major
+  competition (>=25 validation matches). If gate 1 or 2 fails, serving
+  ships dual within the format: odi_only model for ODI internationals,
+  pooled model for List A competitions.
+- The pooled variant's 2024 predictions (final ensemble, in-sample for
+  2024) are persisted for particle-filter constant fitting, mirroring
+  Milestone 10's disclosed caveat; the PF gate itself is 2025 held-out.
 """
 
 from __future__ import annotations
@@ -72,6 +96,8 @@ from cricket_predictor.models.train import (
 )
 
 VARIANTS: tuple[str, ...] = ("all", "restricted")
+ODI_VARIANTS: tuple[str, ...] = ("pooled", "odi_only")
+ODI_NONINFERIORITY_MARGIN = 0.002
 MAJOR_COMPETITION_MIN_MATCHES = 25
 IPL_NONINFERIORITY_MARGIN = 0.002
 IPL_REFERENCE_LOG_LOSS = 1.5955
@@ -112,8 +138,10 @@ _LOAD_COLUMNS = [
 def variant_mask(frame: pl.DataFrame, variant: str) -> np.ndarray:
     """Rows included in a variant's training data (validation is always all)."""
 
-    if variant == "all":
+    if variant in ("all", "pooled"):
         return np.ones(frame.height, dtype=bool)
+    if variant == "odi_only":
+        return (frame["competition_id"] == "odi").to_numpy()
     if variant != "restricted":
         raise ValueError(f"Unknown variant {variant!r}")
     competition = frame["competition_id"].to_numpy()
@@ -284,6 +312,7 @@ def train_pooled(
         "artifacts/milestone-4/validation_predictions.parquet"
     ),
     baselines: bool = True,
+    format_name: str = "t20",
 ) -> dict[str, Any]:
     torch = _require_torch()
     if threads is not None:
@@ -342,6 +371,7 @@ def train_pooled(
     del full_train_frame
 
     results: dict[str, Any] = {
+        "format": format_name,
         "config": {k: list(v) if isinstance(v, tuple) else v for k, v in config.items()},
         "seeds": list(seeds),
         "eligible_rows": frame.height,
@@ -442,13 +472,18 @@ def train_pooled(
         }
         final_runs = []
         validation_logits = []
+        inner_year_logits = []
+        inner_year_mask = years == 2024
         for inner_run, seed in zip(inner_runs, seeds, strict=True):
             run_path = variant_dir / f"final_seed{seed}.json"
             logits_path = variant_dir / f"validation_logits_seed{seed}.npy"
             checkpoint_path = variant_dir / f"full_seed{seed}.pt"
+            inner_logits_path = variant_dir / f"inner_year_logits_seed{seed}.npy"
             if run_path.is_file() and logits_path.is_file() and checkpoint_path.is_file():
                 final_runs.append(json.loads(run_path.read_text()))
                 validation_logits.append(np.load(logits_path))
+                if inner_logits_path.is_file():
+                    inner_year_logits.append(np.load(inner_logits_path))
                 print(f"{variant} final seed={seed} resumed", flush=True)
                 continue
             run = _train_one(
@@ -466,6 +501,10 @@ def train_pooled(
             logits = _predict_logits(run["model"], final_data["validation"])
             torch.save(run["model"].state_dict(), checkpoint_path)
             np.save(logits_path, logits.astype(np.float32))
+            if format_name == "odi":
+                inner_logits = _predict_logits(run["model"], _view(final_prepared, inner_year_mask))
+                np.save(inner_logits_path, inner_logits.astype(np.float32))
+                inner_year_logits.append(inner_logits)
             entry = {
                 "seed": seed,
                 "temperature": inner_run["temperature"],
@@ -491,6 +530,30 @@ def train_pooled(
             axis=0,
         )
         predictions[f"pooled_{variant}"] = scaled_ensemble
+        if format_name == "odi" and variant == "pooled" and len(inner_year_logits) == len(seeds):
+            inner_scaled = np.mean(
+                [
+                    apply_temperature(logits, run["temperature"])
+                    for logits, run in zip(inner_year_logits, final_runs, strict=True)
+                ],
+                axis=0,
+            )
+            inner_frame = frame.filter(pl.Series(inner_year_mask)).select(
+                [
+                    "delivery_id",
+                    "match_id",
+                    "competition_id",
+                    "match_date",
+                    "innings_index",
+                    "label_outcome_class",
+                ]
+            )
+            for i, outcome in enumerate(OUTCOME_CLASSES):
+                inner_frame = inner_frame.with_columns(
+                    pl.Series(f"pooled_pooled_p_{outcome}", inner_scaled[:, i])
+                )
+            inner_frame.write_parquet(output / "inner_year_predictions.parquet")
+            print(f"persisted 2024 predictions {inner_frame.height:,} rows", flush=True)
         variant_metrics = summarise(y_val, scaled_ensemble, runs_val, mean_runs)
         results["variants"][variant] = {
             "train_rows": int(masks["full_train"].sum()),
@@ -529,46 +592,42 @@ def train_pooled(
         frame, validation_mask, predictions, mean_runs
     )
 
-    # IPL non-inferiority gate vs the Milestone 4 IPL-only ensemble.
     validation = frame.filter(pl.Series(validation_mask))
-    ipl_rows = (validation["competition_id"] == "ipl").to_numpy()
-    results["ipl_gate"] = {}
-    reference = None
-    if ipl_reference_predictions is not None:
-        ref_path = Path(ipl_reference_predictions)
-        if ref_path.is_file():
-            ref_frame = pl.read_parquet(ref_path)
-            columns = [f"m4_full_p_{outcome}" for outcome in OUTCOME_CLASSES]
-            ipl_validation = validation.filter(pl.col("competition_id") == "ipl")
-            joined = ipl_validation.select("delivery_id").join(
-                ref_frame.select(["delivery_id", *columns]), on="delivery_id", how="left"
-            )
-            if (
-                joined.height == ipl_validation.height
-                and joined[columns[0]].null_count() == 0
-                and ref_frame["delivery_id"].n_unique() == ref_frame.height
-            ):
-                reference = joined.select(columns).to_numpy().astype(np.float64)
-    if reference is not None:
-        ref_ipl = reference
-        ref_log_loss = summarise(y_val[ipl_rows], ref_ipl, runs_val[ipl_rows], mean_runs)[
-            "log_loss"
-        ]
-        results["ipl_reference_log_loss"] = ref_log_loss
-        for variant in variants:
-            proba = predictions[f"pooled_{variant}"][ipl_rows]
-            boot = bootstrap_log_loss_diff(
-                y_val[ipl_rows],
-                proba,
-                ref_ipl,
-                validation["match_id"].to_numpy()[ipl_rows],
-            )
-            results["ipl_gate"][variant] = {
-                **boot,
-                "margin": IPL_NONINFERIORITY_MARGIN,
-                "passed": bool(boot["ci_95_high"] < IPL_NONINFERIORITY_MARGIN),
-            }
-
+    if format_name == "odi":
+        # ODI non-inferiority gate: pooled vs ODI-only on ODI 2025 rows.
+        odi_rows = (validation["competition_id"] == "odi").to_numpy()
+        boot = bootstrap_log_loss_diff(
+            y_val[odi_rows],
+            predictions["pooled_pooled"][odi_rows],
+            predictions["pooled_odi_only"][odi_rows],
+            validation["match_id"].to_numpy()[odi_rows],
+        )
+        results["odi_gate"] = {
+            **boot,
+            "margin": ODI_NONINFERIORITY_MARGIN,
+            "passed": bool(boot["ci_95_high"] < ODI_NONINFERIORITY_MARGIN),
+            "odi_log_loss_pooled": summarise(
+                y_val[odi_rows],
+                predictions["pooled_pooled"][odi_rows],
+                runs_val[odi_rows],
+                mean_runs,
+            )["log_loss"],
+            "odi_log_loss_odi_only": summarise(
+                y_val[odi_rows],
+                predictions["pooled_odi_only"][odi_rows],
+                runs_val[odi_rows],
+                mean_runs,
+            )["log_loss"],
+        }
+        results["list_a_log_loss"] = {
+            variant: summarise(
+                y_val[~odi_rows],
+                predictions[f"pooled_{variant}"][~odi_rows],
+                runs_val[~odi_rows],
+                mean_runs,
+            )["log_loss"]
+            for variant in variants
+        }
     # Baseline gate per major competition.
     results["baseline_gate"] = {}
     for variant in variants:
@@ -596,52 +655,105 @@ def train_pooled(
             "failures": failures,
         }
 
-    # Non-IPL log loss: the dual design's pooled model serves non-IPL only,
-    # so variant selection there uses non-IPL validation rows.
-    non_ipl_rows = ~ipl_rows
-    results["non_ipl_log_loss"] = {
-        variant: summarise(
-            y_val[non_ipl_rows],
-            predictions[f"pooled_{variant}"][non_ipl_rows],
-            runs_val[non_ipl_rows],
-            mean_runs,
-        )["log_loss"]
-        for variant in variants
-    }
-    if reference is None:
-        print(
-            "WARNING: IPL reference predictions missing/incomplete; "
-            "IPL gate unmeasured, shipping defaults to dual bundle",
-            flush=True,
-        )
-
-    # Shipping decision per predeclared rule: a single pooled model ships
-    # only if it passes both the IPL non-inferiority gate and the baseline
-    # gate; otherwise the dual design ships (IPL-only for IPL).
-    baseline_passing = [
-        v for v in variants if results["baseline_gate"].get(v, {}).get("passed", True)
-    ]
-    passing = [v for v in baseline_passing if results["ipl_gate"].get(v, {}).get("passed")]
-    if passing:
-        shipping = min(passing, key=lambda v: results["variants"][v]["metrics"]["log_loss"])
-        rule = "lower pooled 2025 log loss among variants passing both gates"
+    if format_name == "odi":
+        baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
+        single = bool(results["odi_gate"]["passed"] and baseline_passed)
+        results["shipping"] = {
+            "variant": "pooled",
+            "dual_bundle": not single,
+            "rule": (
+                "single pooled ODI/List A model: ODI non-inferiority and baseline gates passed"
+                if single
+                else "dual within format: odi_only model for ODI "
+                "internationals, pooled model for List A competitions "
+                "(gate failure reported, not hidden)"
+            ),
+        }
     else:
-        pool = baseline_passing or list(variants)
-        shipping = min(pool, key=lambda v: results["non_ipl_log_loss"][v])
-        rule = (
-            "no variant passed both gates: dual bundle (IPL-only for IPL), "
-            "lower non-IPL 2025 log loss among baseline-gate passers"
-            if baseline_passing
-            else "no variant passed the baseline gate: dual bundle, lower "
-            "non-IPL 2025 log loss (baseline gate failure reported, not hidden)"
-        )
+        ipl_rows = (validation["competition_id"] == "ipl").to_numpy()
+        results["ipl_gate"] = {}
+        reference = None
+        if ipl_reference_predictions is not None:
+            ref_path = Path(ipl_reference_predictions)
+            if ref_path.is_file():
+                ref_frame = pl.read_parquet(ref_path)
+                columns = [f"m4_full_p_{outcome}" for outcome in OUTCOME_CLASSES]
+                ipl_validation = validation.filter(pl.col("competition_id") == "ipl")
+                joined = ipl_validation.select("delivery_id").join(
+                    ref_frame.select(["delivery_id", *columns]), on="delivery_id", how="left"
+                )
+                if (
+                    joined.height == ipl_validation.height
+                    and joined[columns[0]].null_count() == 0
+                    and ref_frame["delivery_id"].n_unique() == ref_frame.height
+                ):
+                    reference = joined.select(columns).to_numpy().astype(np.float64)
+        if reference is not None:
+            ref_ipl = reference
+            ref_log_loss = summarise(y_val[ipl_rows], ref_ipl, runs_val[ipl_rows], mean_runs)[
+                "log_loss"
+            ]
+            results["ipl_reference_log_loss"] = ref_log_loss
+            for variant in variants:
+                proba = predictions[f"pooled_{variant}"][ipl_rows]
+                boot = bootstrap_log_loss_diff(
+                    y_val[ipl_rows],
+                    proba,
+                    ref_ipl,
+                    validation["match_id"].to_numpy()[ipl_rows],
+                )
+                results["ipl_gate"][variant] = {
+                    **boot,
+                    "margin": IPL_NONINFERIORITY_MARGIN,
+                    "passed": bool(boot["ci_95_high"] < IPL_NONINFERIORITY_MARGIN),
+                }
+
+        # Non-IPL log loss: the dual design's pooled model serves non-IPL only,
+        # so variant selection there uses non-IPL validation rows.
+        non_ipl_rows = ~ipl_rows
+        results["non_ipl_log_loss"] = {
+            variant: summarise(
+                y_val[non_ipl_rows],
+                predictions[f"pooled_{variant}"][non_ipl_rows],
+                runs_val[non_ipl_rows],
+                mean_runs,
+            )["log_loss"]
+            for variant in variants
+        }
         if reference is None:
-            rule += "; IPL gate unmeasured (reference predictions missing)"
-    results["shipping"] = {
-        "variant": shipping,
-        "dual_bundle": not passing,
-        "rule": rule,
-    }
+            print(
+                "WARNING: IPL reference predictions missing/incomplete; "
+                "IPL gate unmeasured, shipping defaults to dual bundle",
+                flush=True,
+            )
+
+        # Shipping decision per predeclared rule: a single pooled model ships
+        # only if it passes both the IPL non-inferiority gate and the baseline
+        # gate; otherwise the dual design ships (IPL-only for IPL).
+        baseline_passing = [
+            v for v in variants if results["baseline_gate"].get(v, {}).get("passed", True)
+        ]
+        passing = [v for v in baseline_passing if results["ipl_gate"].get(v, {}).get("passed")]
+        if passing:
+            shipping = min(passing, key=lambda v: results["variants"][v]["metrics"]["log_loss"])
+            rule = "lower pooled 2025 log loss among variants passing both gates"
+        else:
+            pool = baseline_passing or list(variants)
+            shipping = min(pool, key=lambda v: results["non_ipl_log_loss"][v])
+            rule = (
+                "no variant passed both gates: dual bundle (IPL-only for IPL), "
+                "lower non-IPL 2025 log loss among baseline-gate passers"
+                if baseline_passing
+                else "no variant passed the baseline gate: dual bundle, lower "
+                "non-IPL 2025 log loss (baseline gate failure reported, not hidden)"
+            )
+            if reference is None:
+                rule += "; IPL gate unmeasured (reference predictions missing)"
+        results["shipping"] = {
+            "variant": shipping,
+            "dual_bundle": not passing,
+            "rule": rule,
+        }
     results["runtime_seconds"] = time.monotonic() - started
     results["torch_version"] = torch.__version__
 
@@ -657,3 +769,25 @@ def train_pooled(
     prediction_frame.write_parquet(output / "validation_predictions.parquet")
     (output / "metrics.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")
     return results
+
+
+def train_odi(
+    features_path: str | Path = "data/processed-odi/features.parquet",
+    output_dir: str | Path = "artifacts/milestone-12",
+    *,
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    threads: int | None = 4,
+    config: dict | None = None,
+) -> dict[str, Any]:
+    """Train men's ODI/List A pooled vs ODI-only models (Milestone 12)."""
+
+    return train_pooled(
+        features_path,
+        output_dir,
+        variants=ODI_VARIANTS,
+        seeds=seeds,
+        threads=threads,
+        config=config,
+        ipl_reference_predictions=None,
+        format_name="odi",
+    )

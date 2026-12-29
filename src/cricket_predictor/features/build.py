@@ -23,6 +23,20 @@ delivery it describes:
   is competition-qualified (``ipl:Mumbai Indians``) so names never collide
   across competitions. Same-date matches share one snapshot across
   competitions too.
+* Milestone 12 (men's ODI/List A): the same pipeline at 50 overs. Phases
+  are powerplay (1-10), consolidation (11-25), middle (26-40), death
+  (41-50); era-dependent fielding restrictions ride on ``rules_version``
+  (see ``competitions.rules_version_for``). Extra match-state features
+  carry innings length, shortened-innings flag (chase target overs known
+  at chase start; innings-1 rain shortening is not reliably known from
+  Cricsheet and is never inferred from the outcome), balls-remaining
+  fraction, wickets x balls resource, bowler allowance remaining
+  (10-over cap) and an estimated ball-age proxy: with two new balls
+  (ODI from 2011, all List A here) each ball ages at half the innings
+  rate, so age ~= legal balls bowled / 12 overs; before two new balls
+  (and in T20) age ~= overs bowled. ``outcome_method`` (D/L) is never a
+  feature. Aggregates are built per format: an ODI build's priors never
+  see T20 deliveries and vice versa.
 
 Exposure semantics:
 
@@ -53,7 +67,13 @@ from typing import Any
 
 import polars as pl
 
-from cricket_predictor.competitions import COMPETITIONS, team_key
+from cricket_predictor.competitions import (
+    ALL_COMPETITIONS,
+    FORMAT_MAX_BOWLER_OVERS,
+    format_of,
+    phase_for_over,
+    team_key,
+)
 
 KEY_COLUMNS: list[str] = [
     "delivery_id",
@@ -110,6 +130,13 @@ FEATURE_COLUMNS: list[str] = [
     "target_runs",
     "runs_required",
     "required_run_rate",
+    "overs_per_innings",
+    "innings_total_legal_balls",
+    "legal_balls_remaining_fraction",
+    "is_shortened_innings",
+    "estimated_ball_age_overs",
+    "bowler_balls_remaining_allowance",
+    "wickets_balls_resource",
     # Batter / partnership current-innings state
     "batter_batting_position",
     "batter_balls_faced_innings",
@@ -209,7 +236,7 @@ for _window in _FORM_WINDOWS:
         f"bowler_form_{_window}_wide_rate",
     ]
 
-# Neutral T20 priors used only until prior-date data exists to estimate a
+# Neutral priors used only until prior-date data exists to estimate a
 # global mean. They are hyperparameters, not statistics of the full dataset.
 _FALLBACK_PRIOR = {
     "batter_runs_per_ball": 1.30,
@@ -229,6 +256,28 @@ _FALLBACK_PRIOR = {
     "first_innings_runs": 165.0,
 }
 
+# Neutral ODI/List A priors, same role. Scoring is slower and wickets
+# rarer per ball than T20; first-innings par is around 270.
+_FALLBACK_PRIOR_ODI = {
+    "batter_runs_per_ball": 0.92,
+    "batter_dismissal_rate": 0.032,
+    "batter_dot_rate": 0.50,
+    "batter_four_rate": 0.085,
+    "batter_six_rate": 0.022,
+    "bowler_runs_conceded_per_legal_ball": 0.95,
+    "bowler_wicket_rate": 0.028,
+    "bowler_dot_rate": 0.50,
+    "bowler_four_rate": 0.085,
+    "bowler_six_rate": 0.022,
+    "bowler_wide_rate": 0.028,
+    "bowler_no_ball_rate": 0.003,
+    "runs_per_legal_ball": 0.95,
+    "wicket_rate_per_legal_ball": 0.028,
+    "first_innings_runs": 270.0,
+}
+
+_FALLBACK_PRIORS = {"T20": _FALLBACK_PRIOR, "ODI": _FALLBACK_PRIOR_ODI}
+
 # Shrinkage strengths, in units of the exposure denominator.
 _BATTER_SHRINKAGE_BALLS = 120.0
 _BOWLER_SHRINKAGE_LEGAL_BALLS = 120.0
@@ -239,7 +288,7 @@ _VENUE_SHRINKAGE_MATCHES = 8.0
 _TEAM_SHRINKAGE_LEGAL_BALLS = 1200.0
 # First-innings totals only count toward venue par once the innings is
 # substantially complete, so rain-shortened innings do not distort it.
-_MIN_LEGAL_BALLS_FOR_PAR = 90
+_MIN_LEGAL_BALLS_FOR_PAR = {"T20": 90, "ODI": 240}
 
 _BOWLER_WICKET_KINDS = {
     "bowled",
@@ -431,7 +480,9 @@ def _delivery_facts(delivery: dict[str, Any]) -> dict[str, Any]:
 class _PriorState:
     """Aggregates over matches with a date strictly before the current one."""
 
-    def __init__(self) -> None:
+    def __init__(self, match_format: str = "T20") -> None:
+        self.match_format = match_format
+        self.fallback_prior = _FALLBACK_PRIORS[match_format]
         self.batter: dict[str, dict[str, float]] = defaultdict(_new_batter_agg)
         self.bowler: dict[str, dict[str, float]] = defaultdict(_new_bowler_agg)
         self.global_batter = _new_batter_agg()
@@ -460,7 +511,7 @@ class _PriorState:
     # -- prior means (prior dates only) ------------------------------------
     def prior(self, name: str) -> float:
         gb, gw, gs = self.global_batter, self.global_bowler, self.global_scoring
-        fallback = _FALLBACK_PRIOR[name]
+        fallback = self.fallback_prior[name]
         if name == "batter_runs_per_ball":
             return _rate(gb["runs"], gb["balls"], fallback)
         if name == "batter_dismissal_rate":
@@ -738,7 +789,7 @@ class _PriorState:
         for team in teams:
             self.team_matches[(competition_id, team)] += 1
         self.venue_matches[venue_key] += 1
-        if first_innings_legal >= _MIN_LEGAL_BALLS_FOR_PAR:
+        if first_innings_legal >= _MIN_LEGAL_BALLS_FOR_PAR[self.match_format]:
             par = self.venue_par[venue_key]
             par["matches"] += 1
             par["runs"] += first_innings_runs
@@ -963,14 +1014,16 @@ def _season_start_year(season: Any) -> int | None:
 
 def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> dict[str, Any]:
     balls_per_over = match["balls_per_over"] or 6
+    competition_id = match.get("competition_id") or "ipl"
+    match_format = match.get("format") or format_of(competition_id)
+    scheduled_overs = match["overs_per_innings"] or (50 if match_format == "ODI" else 20)
     if delivery["is_super_over"]:
         total_legal_balls = balls_per_over
         phase = "super_over"
     else:
-        overs = delivery["target_overs"] or match["overs_per_innings"] or 20
+        overs = delivery["target_overs"] or scheduled_overs
         total_legal_balls = int(round(overs * balls_per_over))
-        over = delivery["over_index"]
-        phase = "powerplay" if over < 6 else "middle" if over < 15 else "death"
+        phase = phase_for_over(match_format, delivery["over_index"])
     legal_before = delivery["legal_balls_before_in_innings"]
     legal_remaining = max(total_legal_balls - legal_before, 0)
     score = delivery["score_before"]
@@ -978,7 +1031,12 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
     max_wickets = 2 if delivery["is_super_over"] else 10
     is_chase = delivery["target_runs"] is not None
     runs_required = max(delivery["target_runs"] - score, 0) if is_chase else None
-    competition_id = match.get("competition_id") or "ipl"
+    wickets_remaining = max(max_wickets - wickets, 0)
+    # Ball-age proxy: two new balls (ODI/List A in the modern era) age at
+    # half the innings rate; one ball (T20, pre-2011 ODI) ages with overs.
+    season_year = _season_start_year(match["season"]) or 9999
+    two_new_balls = match_format == "ODI" and season_year >= 2011
+    ball_age_overs = legal_before / (12 if two_new_balls else 6)
     return {
         "competition": competition_id,
         "season_start_year": _season_start_year(match["season"]),
@@ -994,7 +1052,7 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
         "batting_team_won_toss": match["toss_winner"] == delivery["innings_team"],
         "score_before": score,
         "wickets_before": wickets,
-        "wickets_remaining": max(max_wickets - wickets, 0),
+        "wickets_remaining": wickets_remaining,
         "legal_balls_before": legal_before,
         "legal_balls_remaining": legal_remaining,
         "current_run_rate": (score / (legal_before / balls_per_over) if legal_before > 0 else None),
@@ -1006,6 +1064,21 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
             if is_chase and legal_remaining > 0
             else None
         ),
+        "overs_per_innings": scheduled_overs,
+        "innings_total_legal_balls": total_legal_balls,
+        "legal_balls_remaining_fraction": (
+            legal_remaining / total_legal_balls if total_legal_balls else 0.0
+        ),
+        "is_shortened_innings": bool(
+            not delivery["is_super_over"]
+            and delivery["target_overs"] is not None
+            and float(delivery["target_overs"]) < scheduled_overs
+        ),
+        "estimated_ball_age_overs": ball_age_overs,
+        # Filled in by the caller, which knows the bowler's match figures;
+        # the assembler computes the same quantity from simulator state.
+        "bowler_balls_remaining_allowance": FORMAT_MAX_BOWLER_OVERS[match_format] * 6,
+        "wickets_balls_resource": wickets_remaining * legal_remaining,
     }
 
 
@@ -1053,7 +1126,7 @@ def _validate_inputs(matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
         raise FeatureValidationError(f"deliveries reference unknown matches: {sorted(unknown)}")
 
 
-_COMPETITION_ID_BY_NAME = {c.name: c.competition_id for c in COMPETITIONS}
+_COMPETITION_ID_BY_NAME = {c.name: c.competition_id for c in ALL_COMPETITIONS}
 _CHUNK_ROWS = 100_000
 _SCHEMA_OVERRIDES = {
     "match_date": pl.Date,
@@ -1094,7 +1167,15 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
 
     _validate_inputs(matches, deliveries)
     matches = _with_competition_id(matches)
-    match_columns = sorted(_REQUIRED_MATCH_COLUMNS | {"competition_id"})
+    if "format" not in matches.columns:
+        matches = matches.with_columns(pl.lit("T20").alias("format"))
+    formats = set(matches["format"].unique().to_list())
+    if len(formats) > 1:
+        raise FeatureValidationError(
+            f"build_features is per-format; got mixed formats {sorted(formats)}"
+        )
+    match_format = formats.pop() if formats else "T20"
+    match_columns = sorted(_REQUIRED_MATCH_COLUMNS | {"competition_id", "format"})
     match_rows = matches.select(match_columns).sort(["match_date", "match_id"]).to_dicts()
     ordered = deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS)).sort(
         ["match_id", "innings_index", "delivery_index_in_innings"]
@@ -1114,7 +1195,7 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
             return []
         return ordered.slice(bounds[0], bounds[1] - bounds[0]).to_dicts()
 
-    prior = _PriorState()
+    prior = _PriorState(match_format)
     output: list[dict[str, Any]] = []
     columns = KEY_COLUMNS + FEATURE_COLUMNS + LABEL_COLUMNS
     index = 0
@@ -1157,6 +1238,10 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
                 }
                 row.update(_match_state_features(match, delivery))
                 row.update(state.snapshot(delivery))
+                row["bowler_balls_remaining_allowance"] = max(
+                    row["bowler_balls_remaining_allowance"] - row["bowler_legal_balls_match"],
+                    0,
+                )
                 striker_id, bowler_id = delivery["striker_id"], delivery["bowler_id"]
                 if striker_id not in batter_cache:
                     batter_cache[striker_id] = prior.batter_snapshot(striker_id, match_date)

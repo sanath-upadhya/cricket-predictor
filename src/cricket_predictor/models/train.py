@@ -587,7 +587,7 @@ def render_report(
         "",
         "## LightGBM feature-group ablations",
         "",
-        "Groups partition the 128 feature columns exactly once "
+        "Groups partition the 136 feature columns exactly once "
         "(`is_super_over` is excluded from every model: constant once "
         "super-over rows are dropped). State = match/chase/toss/team context "
         "plus current-match batter/bowler state; career = prior-match career "

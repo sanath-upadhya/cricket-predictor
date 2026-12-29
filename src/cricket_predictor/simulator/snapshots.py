@@ -31,8 +31,8 @@ from cricket_predictor.features.build import (
 MAX_SEASON_START_YEAR = 2025
 
 # Snapshot column groups, in FEATURE_COLUMNS order. Together with the
-# match-state (21) and current-match (40) columns these partition the 128
-# Milestone 2 features; the partition is asserted in the tests.
+# match-state and current-match columns these partition FEATURE_COLUMNS;
+# the partition is asserted in the tests.
 BATTER_SNAPSHOT_COLUMNS: list[str] = [
     c
     for c in FEATURE_COLUMNS
@@ -171,7 +171,12 @@ class SnapshotBuilder:
     def __init__(self, matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
         self._matches = _eligible_matches(matches)
         self._deliveries = _DeliveriesByMatch(deliveries)
-        self._prior = _PriorState()
+        match_format = "T20"
+        if "format" in matches.columns and matches.height:
+            formats = set(matches["format"].unique().to_list())
+            if len(formats) == 1:
+                match_format = formats.pop()
+        self._prior = _PriorState(match_format)
 
     def date_batches(
         self,

@@ -21,14 +21,16 @@ from cricket_predictor.features.build import build_features_from_parquet
 from cricket_predictor.ingest.cricsheet import (
     IPL_ARCHIVE_NAME,
     build_ipl_tables,
+    build_odi_tables,
     build_t20_tables,
     download_ipl_archive,
+    download_odi_archives,
     download_t20_archives,
     source_archive_sha256,
     write_tables,
 )
 from cricket_predictor.models.neural import train_neural_from_parquet
-from cricket_predictor.models.pooled import train_pooled
+from cricket_predictor.models.pooled import train_odi, train_pooled
 from cricket_predictor.models.train import train_baselines_from_parquet
 from cricket_predictor.simulator.replay import (
     evaluate_simulator_from_parquet,
@@ -63,6 +65,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     build_t20.add_argument("--raw-dir", default="data/raw")
     build_t20.add_argument("--output-dir", default="data/processed-t20")
+
+    download_odi = subparsers.add_parser(
+        "download-odi", help="Download all men's ODI/List A Cricsheet archives"
+    )
+    download_odi.add_argument("--raw-dir", default="data/raw")
+
+    build_odi = subparsers.add_parser(
+        "build-odi", help="Build canonical men's ODI/List A Parquet tables"
+    )
+    build_odi.add_argument("--raw-dir", default="data/raw")
+    build_odi.add_argument("--output-dir", default="data/processed-odi")
 
     features = subparsers.add_parser(
         "build-features", help="Build point-in-time features from canonical Parquet tables"
@@ -116,6 +129,14 @@ def _parser() -> argparse.ArgumentParser:
         default="artifacts/milestone-4/validation_predictions.parquet",
         help="Milestone 4 IPL 2025 predictions for the non-inferiority gate",
     )
+
+    odi = subparsers.add_parser(
+        "train-odi",
+        help="Train men's ODI/List A models (pooled vs ODI-only, predeclared gate)",
+    )
+    odi.add_argument("--input", default="data/processed-odi/features.parquet")
+    odi.add_argument("--output-dir", default="artifacts/milestone-12")
+    odi.add_argument("--threads", type=int, default=4)
 
     evaluate = subparsers.add_parser(
         "evaluate-simulator",
@@ -184,13 +205,17 @@ def _parser() -> argparse.ArgumentParser:
 
     bundle = subparsers.add_parser(
         "build-bundle",
-        help="Build the pooled men's T20 serving bundle (format v4, with what-if history) from "
-        "Milestone 8 artifacts; pass --data-dir data/processed "
+        help="Build the multi-format serving bundle (format v5: pooled T20 + men's "
+        "ODI/List A, with what-if history) from Milestone 8 + 12 artifacts; "
+        "--no-odi builds the T20-only v4 bundle; pass --data-dir data/processed "
         "--artifact-dir artifacts/milestone-4 for the legacy IPL-only v2 bundle",
     )
     bundle.add_argument("--data-dir", default="data/processed-t20")
     bundle.add_argument("--artifact-dir", default="artifacts/milestone-8")
-    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v4")
+    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v5")
+    bundle.add_argument("--odi-data-dir", default="data/processed-odi")
+    bundle.add_argument("--odi-artifact-dir", default="artifacts/milestone-12")
+    bundle.add_argument("--no-odi", action="store_true", help="Build T20-only v4 bundle")
     bundle.add_argument(
         "--ipl-bundle-dir",
         default=None,
@@ -224,6 +249,24 @@ def main(argv: list[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
+        return 0
+    if args.command == "download-odi":
+        manifest = download_odi_archives(args.raw_dir)
+        print(
+            json.dumps(
+                {
+                    "competitions": len(manifest["competitions"]),
+                    "bytes": sum(e["bytes"] for e in manifest["competitions"]),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "build-odi":
+        tables, build_report = build_odi_tables(args.raw_dir)
+        report = write_tables(tables, args.output_dir, extra_report=build_report)
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "build-t20":
         tables, build_report = build_t20_tables(args.raw_dir)
@@ -288,6 +331,24 @@ def main(argv: list[str] | None = None) -> int:
                         for v in summary["variants"]
                     },
                     "ipl_gate": summary["ipl_gate"],
+                    "shipping": summary["shipping"],
+                    "runtime_seconds": summary["runtime_seconds"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "train-odi":
+        summary = train_odi(args.input, args.output_dir, threads=args.threads)
+        print(
+            json.dumps(
+                {
+                    "variants": {
+                        v: summary["variants"][v]["metrics"]["log_loss"]
+                        for v in summary["variants"]
+                    },
+                    "odi_gate": summary["odi_gate"],
                     "shipping": summary["shipping"],
                     "runtime_seconds": summary["runtime_seconds"],
                 },
@@ -393,7 +454,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "build-bundle":
         summary = build_bundle(
-            args.data_dir, args.artifact_dir, args.output_dir, ipl_bundle_dir=args.ipl_bundle_dir
+            args.data_dir,
+            args.artifact_dir,
+            args.output_dir,
+            ipl_bundle_dir=args.ipl_bundle_dir,
+            odi_data_dir=None if args.no_odi else args.odi_data_dir,
+            odi_artifact_dir=None if args.no_odi else args.odi_artifact_dir,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0

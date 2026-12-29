@@ -1,4 +1,13 @@
-"""Serving-bundle builder (Milestones 7-8).
+"""Serving-bundle builder (Milestones 7-8, 11-12).
+
+Bundle format v5 (Milestone 12) is v4 plus the men's ODI/List A route:
+``models/odi_pooled/`` (+ ``models/odi_only/`` only if the ODI gate
+failed and the dual-within-format design ships), ``state/odi_pooled/``
+snapshots, ``state/event_table_odi.npz`` and what-if history for ODI
+matches (``data/history_odi.{npz,index.json}``). Metadata competitions
+carry a ``format`` field. The loader accepts v2-v5, so the new image
+deploys before the v5 bundle is swapped in (image first, bundle second)
+and rollback is restoring the previous bundle directory.
 
 Bundle format v3 (Milestone 8, pooled men's T20):
 
@@ -60,7 +69,7 @@ from cricket_predictor.api.report_data import MODEL_VERSION
 
 SEALED_FROM = date(2026, 1, 1)
 SNAPSHOT_AS_OF = date(2026, 1, 1)
-BUNDLE_FORMAT_VERSION = 4
+BUNDLE_FORMAT_VERSION = 5
 UNKNOWN_KEY = "__unknown__"
 
 REQUIRED_FILES = (
@@ -421,7 +430,7 @@ def _build_legacy_bundle(
 
 
 def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Validate a bundle directory (format v2, v3 or v4) and return its manifest."""
+    """Validate a bundle directory (format v2-v5) and return its manifest."""
     bundle = Path(bundle_dir)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
@@ -432,13 +441,13 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("bundle_format_version", 2)
-    if version not in (2, 3, 4):
+    if version not in (2, 3, 4, 5):
         raise BundleError(
             f"Serving bundle at {bundle} has unsupported bundle_format_version "
-            f"{version!r} (this image reads v2, v3 and v4); deploy a newer image "
+            f"{version!r} (this image reads v2-v5); deploy a newer image "
             "or restore the previous bundle."
         )
-    if version in (3, 4):
+    if version in (3, 4, 5):
         # Manifest is authoritative: a dual bundle must carry the IPL
         # route, and a non-dual bundle must not carry a stray one. Silent
         # fallback would defeat the IPL non-inferiority gate.
@@ -456,9 +465,40 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             "state/event_table.npz",
             "data/metadata.json",
         ]
-        if version == 4:
+        if version in (4, 5):
             # v4 adds the what-if historical match index (pre-2026 only).
             required += ["data/history.npz", "data/history_index.json"]
+        if version == 5:
+            required += [
+                "models/odi_pooled/encoder.json",
+                "models/odi_pooled/vocabs.json",
+                "models/odi_pooled/metrics.json",
+                "state/odi_pooled/snapshots.npz",
+                "state/odi_pooled/snapshots_index.json",
+                "state/event_table_odi.npz",
+                "data/history_odi.npz",
+                "data/history_odi_index.json",
+            ]
+            odi_dual = manifest.get("odi_dual_bundle")
+            if not isinstance(odi_dual, bool):
+                raise BundleError(
+                    f"Serving bundle at {bundle} manifest lacks a boolean odi_dual_bundle flag."
+                )
+            if odi_dual:
+                required += [
+                    "models/odi_only/encoder.json",
+                    "models/odi_only/vocabs.json",
+                    "models/odi_only/metrics.json",
+                    "state/odi_only/snapshots.npz",
+                    "state/odi_only/snapshots_index.json",
+                ]
+            elif (bundle / "models" / "odi_only").exists() or (
+                bundle / "state" / "odi_only"
+            ).exists():
+                raise BundleError(
+                    f"Serving bundle at {bundle} is non-dual for ODI in its "
+                    "manifest but carries an odi_only route; rebuild it."
+                )
         if dual:
             required += [
                 "models/ipl/encoder.json",
@@ -479,6 +519,15 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             raise BundleError(f"Serving bundle at {bundle} has no pooled checkpoints; rebuild it.")
         if dual and not sorted((bundle / "models" / "ipl").glob("full_seed*.pt")):
             raise BundleError(f"Serving bundle at {bundle} has no IPL checkpoints; rebuild it.")
+        if version == 5:
+            if not sorted((bundle / "models" / "odi_pooled").glob("full_seed*.pt")):
+                raise BundleError(f"Serving bundle at {bundle} has no ODI checkpoints; rebuild it.")
+            if manifest.get("odi_dual_bundle") and not sorted(
+                (bundle / "models" / "odi_only").glob("full_seed*.pt")
+            ):
+                raise BundleError(
+                    f"Serving bundle at {bundle} has no odi_only checkpoints; rebuild it."
+                )
         return manifest
     if (bundle / "models" / "pooled").exists():
         raise BundleError(
@@ -505,13 +554,17 @@ def _build_pooled_metadata(
     players: pl.DataFrame,
     venues: pl.DataFrame,
     model_version: str,
+    registry: Any = None,
+    snapshot_label: str = "end of 2025 (all men's T20)",
 ) -> dict[str, Any]:
     from cricket_predictor.competitions import COMPETITIONS
 
+    if registry is None:
+        registry = COMPETITIONS
     base = _build_metadata(matches, deliveries, players, venues)
     venue_by_id = {row["venue_id"]: row for row in venues.to_dicts()}
     competitions = []
-    for competition in COMPETITIONS:
+    for competition in registry:
         comp_matches = matches.filter(pl.col("competition_id") == competition.competition_id)
         if comp_matches.height == 0:
             continue
@@ -537,6 +590,7 @@ def _build_pooled_metadata(
             {
                 "competition_id": competition.competition_id,
                 "name": competition.name,
+                "format": competition.format,
                 "matches": comp_matches.height,
                 "teams": sorted(
                     teams.values(),
@@ -560,7 +614,7 @@ def _build_pooled_metadata(
     base.update(
         {
             "model_version": model_version,
-            "snapshot_as_of": "end of 2025 (all men's T20)",
+            "snapshot_as_of": snapshot_label,
             "competitions": competitions,
         }
     )
@@ -572,6 +626,7 @@ def _write_pooled_snapshots(
     matches: pl.DataFrame,
     deliveries: pl.DataFrame,
     player_ids: list[str],
+    route: str = "pooled",
 ) -> dict[str, Any]:
     """End-2025 prior snapshots; venue/team split by competition context.
 
@@ -628,7 +683,7 @@ def _write_pooled_snapshots(
     bowling_snaps = [
         prior.team_snapshot(UNKNOWN_KEY, team, competition_id) for competition_id, team in team_keys
     ]
-    state_dir = output / "state" / "pooled"
+    state_dir = output / "state" / route
     state_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         state_dir / "snapshots.npz",
@@ -665,22 +720,101 @@ def _write_pooled_snapshots(
     }
 
 
+def _load_bundle_tables(
+    data: Path,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Pre-2026 matches/deliveries/players/venues for one format's data dir."""
+
+    matches = pl.read_parquet(data / "matches.parquet").filter(pl.col("match_date") < SEALED_FROM)
+    deliveries = pl.read_parquet(data / "deliveries.parquet").filter(
+        pl.col("match_date") < SEALED_FROM
+    )
+    last_seen: dict[str, date] = {}
+    for row in matches.select("match_date", "team_1_player_ids", "team_2_player_ids").to_dicts():
+        for side in ("team_1_player_ids", "team_2_player_ids"):
+            for player_id in row[side] or []:
+                if row["match_date"] > last_seen.get(player_id, date.min):
+                    last_seen[player_id] = row["match_date"]
+    players = (
+        pl.read_parquet(data / "players.parquet")
+        .filter(pl.col("first_seen_date") < SEALED_FROM)
+        .select("player_id", "display_name", "first_seen_date")
+        .with_columns(
+            pl.col("player_id")
+            .replace_strict(last_seen, default=None, return_dtype=pl.Date)
+            .alias("last_seen_date")
+        )
+        .filter(pl.col("last_seen_date").is_not_null())
+    )
+    venues = (
+        pl.read_parquet(data / "venues.parquet")
+        .select("venue_id", "venue_name", "city")
+        .filter(pl.col("venue_id").is_in(matches["venue_id"].unique().to_list()))
+    )
+    return matches, deliveries, players, venues
+
+
+def _copy_variant_model(
+    artifacts: Path, metrics: dict[str, Any], variant: str, model_dir: Path
+) -> None:
+    """Copy one trained variant's encoder/vocabs/checkpoints into the bundle."""
+
+    variant_dir = artifacts / variant
+    for required in ("encoder.json", "vocabs.json"):
+        if not (variant_dir / required).is_file():
+            raise BundleError(f"{variant_dir / required} not found; rerun training")
+    seeds = [run["seed"] for run in metrics["variants"][variant]["final_runs"]]
+    model_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(variant_dir / "encoder.json", model_dir / "encoder.json")
+    shutil.copyfile(variant_dir / "vocabs.json", model_dir / "vocabs.json")
+    for seed in seeds:
+        checkpoint = variant_dir / f"full_seed{seed}.pt"
+        if not checkpoint.is_file():
+            raise BundleError(f"{checkpoint} not found; rerun training")
+        shutil.copyfile(checkpoint, model_dir / checkpoint.name)
+    variant_metrics = {
+        "variant": variant,
+        "tabular_dim": metrics["variants"][variant]["tabular_dim"],
+        "vocab_sizes": metrics["variants"][variant]["vocab_sizes"],
+        "config": metrics["config"],
+        "final_runs": metrics["variants"][variant]["final_runs"],
+    }
+    (model_dir / "metrics.json").write_text(json.dumps(variant_metrics, indent=2, sort_keys=True))
+
+
+def _write_event_table(path: Path, deliveries: pl.DataFrame) -> None:
+    from cricket_predictor.simulator.engine import EVENT_FIELDS, EventTable
+
+    event_table = EventTable.from_deliveries(deliveries, max_match_date=date(2025, 1, 1))
+    np.savez_compressed(
+        path,
+        **{
+            f"{class_index}:{field}": event_table._events[class_index][field]
+            for class_index in event_table._events
+            for field in EVENT_FIELDS
+        },
+    )
+
+
 def build_pooled_bundle(
     data_dir: str | Path = "data/processed-t20",
     artifact_dir: str | Path = "artifacts/milestone-8",
     output_dir: str | Path = "artifacts/serving-bundle",
     *,
     ipl_bundle_dir: str | Path | None = None,
+    odi_data_dir: str | Path | None = None,
+    odi_artifact_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build bundle format v4 from Milestone 8 pooled artifacts.
+    """Build bundle format v4 (T20 only) or v5 (T20 + men's ODI/List A).
 
     Dual design: when the pooled model failed the IPL gate
     (``metrics.json`` shipping.dual_bundle), ``ipl_bundle_dir`` must point
     at the previous v2 bundle; its IPL model + snapshots are copied in and
-    IPL requests route to it. 2026 is filtered from every input.
+    IPL requests route to it. With ``odi_data_dir``/``odi_artifact_dir``
+    (Milestone 12 artifacts) the ODI/List A route is added and the bundle
+    becomes format v5; if the ODI gate failed, the odi_only variant ships
+    alongside for ODI internationals. 2026 is filtered from every input.
     """
-
-    from cricket_predictor.simulator.engine import EVENT_FIELDS, EventTable
 
     data, artifacts, output = Path(data_dir), Path(artifact_dir), Path(output_dir)
     metrics_path = artifacts / "metrics.json"
@@ -742,6 +876,8 @@ def build_pooled_bundle(
         ("data-dir", data),
         ("artifact-dir", artifacts),
         ("ipl-bundle-dir", Path(ipl_bundle_dir) if ipl_bundle_dir else None),
+        ("odi-data-dir", Path(odi_data_dir) if odi_data_dir else None),
+        ("odi-artifact-dir", Path(odi_artifact_dir) if odi_artifact_dir else None),
     ):
         if other is None:
             continue
@@ -794,20 +930,89 @@ def build_pooled_bundle(
     snapshot_rows = _write_pooled_snapshots(
         output, matches, deliveries, players["player_id"].to_list()
     )
-    event_table = EventTable.from_deliveries(deliveries, max_match_date=date(2025, 1, 1))
-    np.savez_compressed(
-        output / "state" / "event_table.npz",
-        **{
-            f"{class_index}:{field}": event_table._events[class_index][field]
-            for class_index in event_table._events
-            for field in EVENT_FIELDS
-        },
-    )
+    _write_event_table(output / "state" / "event_table.npz", deliveries)
     from cricket_predictor.whatif import write_history
 
     history_rows = write_history(output / "data", matches, deliveries, players, venues)
     model_version = "m8-pooled-t20-dual-v1" if dual else "m8-pooled-t20-v1"
     metadata = _build_pooled_metadata(matches, deliveries, players, venues, model_version)
+    bundle_version = 4
+    odi_dual = False
+    odi_rows: dict[str, Any] = {}
+    if odi_data_dir is not None and odi_artifact_dir is not None:
+        from cricket_predictor.competitions import ODI_COMPETITIONS
+
+        odi_artifacts = Path(odi_artifact_dir)
+        odi_metrics_path = odi_artifacts / "metrics.json"
+        if not odi_metrics_path.is_file():
+            raise BundleError(
+                f"{odi_metrics_path} not found; run `cricket-predictor train-odi` first"
+            )
+        odi_metrics = json.loads(odi_metrics_path.read_text())
+        odi_dual = bool(odi_metrics.get("shipping", {}).get("dual_bundle"))
+        o_matches, o_deliveries, o_players, o_venues = _load_bundle_tables(Path(odi_data_dir))
+        _copy_variant_model(odi_artifacts, odi_metrics, "pooled", output / "models" / "odi_pooled")
+        odi_snapshot_rows = _write_pooled_snapshots(
+            output, o_matches, o_deliveries, o_players["player_id"].to_list(), route="odi_pooled"
+        )
+        if odi_dual:
+            _copy_variant_model(
+                odi_artifacts, odi_metrics, "odi_only", output / "models" / "odi_only"
+            )
+            _write_pooled_snapshots(
+                output,
+                o_matches,
+                o_deliveries,
+                o_players["player_id"].to_list(),
+                route="odi_only",
+            )
+        _write_event_table(output / "state" / "event_table_odi.npz", o_deliveries)
+        odi_history_rows = write_history(
+            output / "data", o_matches, o_deliveries, o_players, o_venues, prefix="history_odi"
+        )
+        odi_metadata = _build_pooled_metadata(
+            o_matches,
+            o_deliveries,
+            o_players,
+            o_venues,
+            model_version,
+            registry=ODI_COMPETITIONS,
+            snapshot_label="end of 2025 (men's ODI/List A)",
+        )
+        # Merge metadata: competitions from both formats (each carries
+        # its format), players/venues unioned by ID.
+        metadata["competitions"] = metadata["competitions"] + odi_metadata["competitions"]
+        players_by_id = {row["player_id"]: row for row in metadata["players"]}
+        for row in odi_metadata["players"]:
+            existing = players_by_id.get(row["player_id"])
+            if existing is None:
+                players_by_id[row["player_id"]] = row
+            else:
+                existing["balls_faced"] += row["balls_faced"]
+                existing["balls_bowled"] += row["balls_bowled"]
+                existing["last_seen"] = max(existing["last_seen"], row["last_seen"])
+        metadata["players"] = sorted(
+            players_by_id.values(),
+            key=lambda r: (r["last_seen"], r["balls_faced"]),
+            reverse=True,
+        )
+        venues_by_id = {row["venue_id"]: row for row in metadata["venues"]}
+        for row in odi_metadata["venues"]:
+            venues_by_id.setdefault(row["venue_id"], row)
+        metadata["venues"] = sorted(venues_by_id.values(), key=lambda r: r["name"])
+        metadata["snapshot_as_of"] = "end of 2025 (men's T20 + ODI/List A)"
+        metadata["formats"] = ["T20", "ODI"]
+        bundle_version = BUNDLE_FORMAT_VERSION
+        model_version = "m12-t20-odi-dual-v1" if (dual or odi_dual) else "m12-t20-odi-v1"
+        metadata["model_version"] = model_version
+        odi_rows = {
+            "odi_matches": o_matches.height,
+            "odi_deliveries": o_deliveries.height,
+            "odi_players": o_players.height,
+            "odi_venues": o_venues.height,
+            **{f"odi_{k}": v for k, v in odi_snapshot_rows.items()},
+            **{f"odi_{k}": v for k, v in odi_history_rows.items()},
+        }
     (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
 
     files = {}
@@ -818,10 +1023,11 @@ def build_pooled_bundle(
                 "sha256": _sha256(path),
             }
     manifest = {
-        "bundle_format_version": BUNDLE_FORMAT_VERSION,
+        "bundle_format_version": bundle_version,
         "model_version": model_version,
         "pooled_variant": variant,
         "dual_bundle": dual,
+        "odi_dual_bundle": odi_dual,
         "competitions": [c["competition_id"] for c in metadata["competitions"]],
         "built_at": datetime.now(UTC).isoformat(),
         "snapshot_as_of": "2026-01-01 (all data through calendar 2025)",
@@ -833,6 +1039,7 @@ def build_pooled_bundle(
             "venues": venues.height,
             **snapshot_rows,
             **history_rows,
+            **odi_rows,
         },
         "files": files,
         "total_bytes": sum(entry["bytes"] for entry in files.values()),
@@ -843,6 +1050,7 @@ def build_pooled_bundle(
         "model_version": model_version,
         "pooled_variant": variant,
         "dual_bundle": dual,
+        "odi_dual_bundle": odi_dual,
         "rows": manifest["rows"],
         "total_bytes": manifest["total_bytes"],
         "files": sorted(files),
@@ -855,14 +1063,21 @@ def build_bundle(
     output_dir: str | Path = "artifacts/serving-bundle",
     *,
     ipl_bundle_dir: str | Path | None = None,
+    odi_data_dir: str | Path | None = None,
+    odi_artifact_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build a serving bundle; pooled artifacts produce format v4."""
+    """Build a serving bundle; pooled artifacts produce v4, +ODI v5."""
 
     metrics_path = Path(artifact_dir) / "metrics.json"
     if metrics_path.is_file():
         metrics = json.loads(metrics_path.read_text())
         if "shipping" in metrics and "variants" in metrics and "all" in metrics["variants"]:
             return build_pooled_bundle(
-                data_dir, artifact_dir, output_dir, ipl_bundle_dir=ipl_bundle_dir
+                data_dir,
+                artifact_dir,
+                output_dir,
+                ipl_bundle_dir=ipl_bundle_dir,
+                odi_data_dir=odi_data_dir,
+                odi_artifact_dir=odi_artifact_dir,
             )
     return _build_legacy_bundle(data_dir, artifact_dir, output_dir)

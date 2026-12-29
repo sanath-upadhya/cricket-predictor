@@ -126,6 +126,27 @@ function competitionsOf(metadata: Metadata) {
   );
 }
 
+function formatOf(metadata: Metadata, competitionId: string): string {
+  return competitionOf(metadata, competitionId).format ?? "T20";
+}
+
+function oversOf(format: string): number {
+  return format === "ODI" ? 50 : 20;
+}
+
+function phaseLabel(format: string, over: number): string {
+  if (format === "ODI") {
+    return over < 10
+      ? "powerplay"
+      : over < 25
+        ? "consolidation"
+        : over < 40
+          ? "middle"
+          : "death";
+  }
+  return over < 6 ? "powerplay" : over >= 15 ? "death" : "middle";
+}
+
 function competitionOf(metadata: Metadata, competitionId: string) {
   const competitions = competitionsOf(metadata);
   return (
@@ -493,11 +514,24 @@ function TeamVenueFields(props: {
           value={props.competition}
           onChange={(e) => props.setCompetition(e.target.value)}
         >
-          {competitionsOf(props.metadata).map((c) => (
-            <option key={c.competition_id} value={c.competition_id}>
-              {c.name}
-            </option>
-          ))}
+          {(["T20", "ODI"] as const).map((format) => {
+            const group = competitionsOf(props.metadata).filter(
+              (c) => (c.format ?? "T20") === format,
+            );
+            if (group.length === 0) return null;
+            return (
+              <optgroup
+                key={format}
+                label={format === "ODI" ? "Men's ODI / List A (50 overs)" : "Men's T20"}
+              >
+                {group.map((c) => (
+                  <option key={c.competition_id} value={c.competition_id}>
+                    {c.name}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
         </select>
       </Field>
       {teamField("Batting team", props.battingTeam, batColour, props.setBattingTeam)}
@@ -559,8 +593,11 @@ interface MatchState {
 function StateFields(props: {
   state: MatchState;
   set: (patch: Partial<MatchState>) => void;
+  format?: string;
 }) {
   const s = props.state;
+  const format = props.format ?? "T20";
+  const maxOver = oversOf(format) - 1;
   return (
     <>
       <Field label="Innings">
@@ -574,11 +611,11 @@ function StateFields(props: {
       </Field>
       <SliderField
         label="Over"
-        value={s.over}
+        value={Math.min(s.over, maxOver)}
         set={(over) => props.set({ over })}
         min={0}
-        max={19}
-        format={(v) => `${v} (${v < 6 ? "powerplay" : v >= 16 ? "death" : "middle"})`}
+        max={maxOver}
+        format={(v) => `${v} (${phaseLabel(format, v)})`}
       />
       <SliderField
         label="Ball in over"
@@ -592,7 +629,7 @@ function StateFields(props: {
           type="number"
           value={s.score}
           min={0}
-          max={400}
+          max={600}
           onChange={(e) => props.set({ score: Number(e.target.value) })}
         />
       </Field>
@@ -609,7 +646,7 @@ function StateFields(props: {
             type="number"
             value={s.target}
             min={1}
-            max={450}
+            max={650}
             onChange={(e) => props.set({ target: Number(e.target.value) })}
           />
         </Field>
@@ -622,10 +659,13 @@ function stateErrors(
   battingTeam: string,
   bowlingTeam: string,
   s: MatchState,
+  format = "T20",
 ): string[] {
   const errors: string[] = [];
+  const maxOver = oversOf(format) - 1;
   if (battingTeam === bowlingTeam) errors.push("Batting and bowling teams must differ.");
-  if (s.over < 0 || s.over > 19) errors.push("Over must be between 0 and 19.");
+  if (s.over < 0 || s.over > maxOver)
+    errors.push(`Over must be between 0 and ${maxOver} for ${format}.`);
   if (s.ball < 0 || s.ball > 5) errors.push("Ball in over must be between 0 and 5.");
   if (s.score < 0) errors.push("Score can't be negative.");
   if (s.wickets < 0 || s.wickets > 9)
@@ -749,7 +789,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
     writeSession("matchup", "cp_matchup_state", snapshotEntries);
   }, [snapshotEntries]);
 
-  const errors = stateErrors(battingTeam, bowlingTeam, state);
+  const errors = stateErrors(battingTeam, bowlingTeam, state, formatOf(metadata, competition));
   if (striker === nonStriker) errors.push("Striker and non-striker must be different players.");
   if (strikerRuns > state.score) errors.push("Striker's runs can't exceed the team score.");
   if (strikerRuns < 0 || strikerBalls < 0) errors.push("Striker runs/balls can't be negative.");
@@ -814,7 +854,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         What happens on the <strong>next ball</strong> of this matchup? Pick the
         teams, players and match state — or start from a preset — and get the
         full probability distribution over outcomes. Player form and career
-        snapshots are as of the end of 2025 across men's T20. Use{" "}
+        snapshots are as of the end of 2025 (men's T20 and ODI/List A models). Use{" "}
         <strong>Copy share link</strong> to share a scenario.
       </p>
       <PresetBar presets={presets} getShareUrl={() => buildShareUrl("matchup", snapshotEntries)} />
@@ -853,7 +893,7 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
             <PlayerSelect metadata={metadata} value={bowler} onChange={setBowler} kind="bowler"
               squadIds={bowlingSquadIds} squadLabel={`${bowlingTeam} squad`} />
           </Field>
-          <StateFields state={state} set={patch} />
+          <StateFields state={state} set={patch} format={formatOf(metadata, competition)} />
           <Field label="Striker runs so far">
             <input type="number" value={strikerRuns} min={0} max={300}
               onChange={(e) => setStrikerRuns(Number(e.target.value))} />
@@ -1013,7 +1053,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
     writeSession("simulator", "cp_simulator_state", snapshotEntries);
   }, [snapshotEntries]);
 
-  const errors = stateErrors(battingTeam, bowlingTeam, state);
+  const errors = stateErrors(battingTeam, bowlingTeam, state, formatOf(metadata, competition));
 
   const compTeams = competitionOf(metadata, competition).teams;
   const battingSquad = compTeams.find((t) => t.name === battingTeam)?.squad ?? [];
@@ -1104,7 +1144,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
             setBowlingTeam={setBowlingTeam}
             setVenueId={setVenueId}
           />
-          <StateFields state={state} set={patch} />
+          <StateFields state={state} set={patch} format={formatOf(metadata, competition)} />
           {state.innings === 2 && errors.length === 0 && (
             <p className="note">
               {runsNeeded} needed off {ballsLeft} balls
@@ -1134,8 +1174,11 @@ function Simulator({ metadata }: { metadata: Metadata }) {
             {mutation.isPending && (
               <p className="loading">
                 <span className="spinner" aria-hidden="true" /> Playing out{" "}
-                {nSims.toLocaleString()} innings — usually a few seconds
-                {nSims >= 5000 ? " (5,000 can take ~10s)" : ""}…
+                {nSims.toLocaleString()} innings —{" "}
+                {formatOf(metadata, competition) === "ODI"
+                  ? "50-over simulations are slower (2,000 can take ~15–20s; 500–1,000 is quicker)"
+                  : "usually a few seconds"}
+                {nSims >= 5000 ? " (5,000 can take ~10s+)" : ""}…
               </p>
             )}
             {mutation.isError && (
@@ -1448,6 +1491,61 @@ function ModelReport() {
           </table>
         </div>
       )}
+      {report.odi && (
+        <div className="card">
+          <h3>Men&apos;s ODI / List A model (2025 validation)</h3>
+          <p><strong>Model:</strong> {report.odi.model}</p>
+          <p><strong>Training:</strong> {report.odi.training_window}</p>
+          <p><strong>Validation:</strong> {report.odi.validation_window}</p>
+          <p><strong>Pooling gate:</strong> {report.odi.gate}</p>
+          <p><strong>Particle filter:</strong> {report.odi.particle_filter}</p>
+          <table>
+            <thead><tr><th>Model</th><th>Log loss ↓</th><th>ECE ↓</th></tr></thead>
+            <tbody>
+              {report.odi.ladder.map((row) => (
+                <tr key={row.model}>
+                  <td>{row.model}</td>
+                  <td>{row.log_loss.toFixed(4)}</td>
+                  <td>{row.ece === null ? "—" : row.ece.toFixed(4)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="note">
+            Simulator replay: {String(report.odi.simulator_replay.protocol)} 80%
+            interval coverage {pct(Number(report.odi.simulator_replay.coverage_80))},
+            bias {num(Number(report.odi.simulator_replay.bias_runs), 2)} runs, chase
+            win log loss {num(Number(report.odi.simulator_replay.chase_win_log_loss), 3)}.
+          </p>
+          {report.odi.per_competition && report.odi.per_competition.length > 0 && (
+            <table>
+              <thead>
+                <tr>
+                  <th>Competition</th><th>Matches</th><th>Log loss ↓</th>
+                  <th>ECE ↓</th><th>Phase</th><th>Logistic</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.odi.per_competition.map((row) => (
+                  <tr key={row.competition_id}>
+                    <td>{row.name}</td>
+                    <td>{row.matches}</td>
+                    <td>{row.log_loss.toFixed(4)}</td>
+                    <td>{row.ece.toFixed(4)}</td>
+                    <td>{row.phase_log_loss?.toFixed(4) ?? "—"}</td>
+                    <td>{row.logistic_log_loss?.toFixed(4) ?? "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <ul>
+            {report.odi.limitations.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="card">
         <h3>Data sources</h3>
         {report.data_sources.map((s) => (
@@ -1504,9 +1602,9 @@ function Live() {
     <section>
       <p className="lede">
         Live scores refresh every 30 seconds. Predictions run for supported
-        men's T20 competitions; women's, ODI, Test, 100-ball and
-        unrecognised competitions are score-only rather than fed through
-        the wrong model. If the feed is
+        men's T20 and ODI/List A competitions in the served bundle;
+        women's, Test, 100-ball and unrecognised competitions are
+        score-only rather than fed through the wrong model. If the feed is
         down, enter the state manually in the Matchup Lab / Match Simulator.
       </p>
       {list.isPending ? (
@@ -1667,7 +1765,7 @@ export default function App() {
                 )}
               </div>
               <p className="brand-sub">
-                Probabilistic men&apos;s T20 predictions — distributions, not certainties.
+                Probabilistic men&apos;s T20 &amp; ODI predictions — distributions, not certainties.
               </p>
             </div>
           </div>

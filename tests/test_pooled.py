@@ -101,7 +101,11 @@ def test_detect_competition() -> None:
     assert detect_competition("County Championship", "") is None
     assert detect_competition("ICC Men's T20 World Cup", "") == "t20i"
     assert detect_competition("Asia Cup", "T20 final") == "t20i"
-    assert detect_competition("Asia Cup", "ODI final") is None
+    assert detect_competition("Asia Cup", "ODI final") == "odi"
+    assert detect_competition("ICC Men's Cricket World Cup", "") == "odi"
+    assert detect_competition("Marsh Cup", "") == "odc"
+    assert detect_competition("Royal London One-Day Cup", "") == "rlc"
+    assert detect_competition("Women's ODI", "") is None
     assert detect_competition("Inter-Provincial T20 Trophy", "") == "ipt"
     assert detect_competition("India tour", "3rd T20Is") == "t20i"
     assert detect_competition("SMAT", "") == "sma"
@@ -116,6 +120,10 @@ def test_predictions_reason_supported_and_score_only() -> None:
     ok, reason = predictions_reason({"state": "in", "competition_id": None, "format": "ODI"})
     assert not ok and "not available" in reason
     ok, _ = predictions_reason({"state": "in", "competition_id": "t20i", "format": "ODI"})
+    assert not ok
+    ok, _ = predictions_reason({"state": "in", "competition_id": "odi", "format": "ODI"})
+    assert ok
+    ok, _ = predictions_reason({"state": "in", "competition_id": "odi", "format": "T20"})
     assert not ok
 
 

@@ -1,6 +1,6 @@
 """What-if counterfactual simulator (Milestone 11).
 
-Pick a historical men's T20 match, branch at a delivery, apply a
+Pick a historical men's T20 or ODI/List A match, branch at a delivery, apply a
 structured edit (dismiss a batter, flip an outcome, change the target,
 swap batting-order positions, change a bowler's over) and simulate the
 rest of the match against the unedited branch. The two branches share
@@ -10,9 +10,10 @@ runs. Results are distributions, never a single "the result would have
 been X": this is a model counterfactual under stated captaincy
 assumptions, not causal proof.
 
-Historical data ships in bundle format v4 as a compact encoded history
-(``data/history.npz`` + ``data/history_index.json``): every pre-2026
-delivery of the 18 pooled competitions in typed arrays, plus per-match
+Historical data ships in bundle format v4/v5 as compact encoded history
+(``data/history.npz`` for T20, ``data/history_odi.npz`` for ODI/List A,
+each with its index JSON): every pre-2026 delivery of the pooled
+competitions in typed arrays, plus per-match
 prior-context aggregates captured during encoding. Prior-match feature
 snapshots for a historical match are reconstructed exactly as of its
 date (same-date matches excluded, Milestone 2 rule) by scanning the
@@ -34,6 +35,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from cricket_predictor.competitions import FORMAT_MAX_BOWLER_OVERS, FORMAT_OVERS, format_of
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, encode_outcomes
 from cricket_predictor.features.build import _PriorState, _RecentWindow
 from cricket_predictor.simulator.engine import (
@@ -46,10 +48,9 @@ from cricket_predictor.simulator.engine import (
     summarise_distribution,
 )
 from cricket_predictor.simulator.particle_filter import (
-    INNINGS_DRIFT_SD,
-    PRIOR_SD,
     FactorPredictor,
     ParticleFilter,
+    format_constants,
     particle_count,
     particle_filter_enabled,
 )
@@ -124,7 +125,7 @@ def encode_history(
     players: pl.DataFrame,
     venues: pl.DataFrame,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-    """Encode pre-2026 men's T20 history into index + typed arrays.
+    """Encode pre-2026 history (one format) into index + typed arrays.
 
     Matches are ordered by (date, match_id) — the Milestone 2 snapshot
     order — and deliveries follow match order, so the prior history for
@@ -161,6 +162,8 @@ def encode_history(
     match_rows = matches.to_dicts()
     for row in match_rows:
         row["competition_id"] = row.get("competition_id") or "ipl"
+    match_format = format_of(match_rows[0]["competition_id"]) if match_rows else "T20"
+    scheduled_overs = FORMAT_OVERS[match_format]
     match_order = {row["match_id"]: i for i, row in enumerate(match_rows)}
     player_ids = players["player_id"].to_list()
     player_index = {pid: i for i, pid in enumerate(player_ids)}
@@ -341,9 +344,13 @@ def encode_history(
                     "legal_balls": int(((flags[start:end] & _FLAG_LEGAL) != 0).sum()),
                 }
             )
+        # Eligible: two full-length innings with an unrevised target.
+        # Rain-shortened and DLS-revised matches (target != total + 1 or
+        # target overs < scheduled) are excluded: branching them would
+        # need a DLS model this simulator deliberately does not have.
         eligible = (
             len(innings_entries) == 2
-            and innings_entries[1]["target_overs"] in (20, 20.0)
+            and innings_entries[1]["target_overs"] in (scheduled_overs, float(scheduled_overs))
             and innings_entries[1]["target"] == innings_entries[0]["total"] + 1
             and (row["winner"] is not None or row["outcome_result"] == "tie")
             and order not in retired_matches
@@ -352,6 +359,7 @@ def encode_history(
             {
                 "id": row["match_id"],
                 "competition": row["competition_id"],
+                "format": match_format,
                 "date": str(row["match_date"]),
                 "season": row["season"],
                 "event": row.get("event_name"),
@@ -373,6 +381,7 @@ def encode_history(
         )
     index = {
         "format": HISTORY_FORMAT,
+        "match_format": match_format,
         "players": player_ids,
         "player_names": player_names,
         "teams": teams,
@@ -390,12 +399,13 @@ def write_history(
     deliveries: pl.DataFrame,
     players: pl.DataFrame,
     venues: pl.DataFrame,
+    prefix: str = "history",
 ) -> dict[str, Any]:
     """Write history files into a bundle ``data/`` directory."""
     index, arrays = encode_history(matches, deliveries, players, venues)
     output_dir.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output_dir / "history.npz", **arrays)
-    (output_dir / "history_index.json").write_text(json.dumps(index, sort_keys=True))
+    np.savez_compressed(output_dir / f"{prefix}.npz", **arrays)
+    (output_dir / f"{prefix}_index.json").write_text(json.dumps(index, sort_keys=True))
     return {
         "history_matches": len(index["matches"]),
         "history_deliveries": int(len(arrays["innings"])),
@@ -414,6 +424,7 @@ class HistoryStore:
     def __init__(self, index: dict[str, Any], arrays: dict[str, np.ndarray]) -> None:
         self.index = index
         self.arrays = arrays
+        self.match_format: str = index.get("match_format", "T20")
         self.matches: list[dict[str, Any]] = index["matches"]
         self.by_id = {m["id"]: i for i, m in enumerate(self.matches)}
         self.players: list[str] = index["players"]
@@ -440,9 +451,9 @@ class HistoryStore:
         self._match_start[len(self.matches)] = len(arrays["innings"])
 
     @classmethod
-    def load(cls, bundle_dir: Path) -> HistoryStore | None:
-        index_path = bundle_dir / "data" / "history_index.json"
-        arrays_path = bundle_dir / "data" / "history.npz"
+    def load(cls, bundle_dir: Path, prefix: str = "history") -> HistoryStore | None:
+        index_path = bundle_dir / "data" / f"{prefix}_index.json"
+        arrays_path = bundle_dir / "data" / f"{prefix}.npz"
         if not index_path.is_file() or not arrays_path.is_file():
             return None
         index = json.loads(index_path.read_text())
@@ -461,6 +472,7 @@ class HistoryStore:
         return {
             "match_id": match["id"],
             "competition": match["competition"],
+            "format": match.get("format", self.match_format),
             "date": match["date"],
             "season": match["season"],
             "event": match.get("event"),
@@ -690,7 +702,7 @@ class HistoryStore:
         match_date = self._dates[order]
         end = self._prefix_end(order)
         a = self.arrays
-        prior = _PriorState()
+        prior = _PriorState(self.match_format)
         agg = dict(
             zip(
                 self.index["context_agg_columns"],
@@ -935,7 +947,7 @@ def _order_and_pool(
             batting_order.append(store.players[idx])
     pool: list[str] = []
     plan: list[str | None] = []
-    for over in range(20):
+    for over in range(FORMAT_OVERS[store.match_format]):
         over_rows = [d for d in deliveries if d["over_index"] == over]
         plan.append(over_rows[0]["bowler_id"] if over_rows else None)
         for delivery in over_rows:
@@ -979,6 +991,9 @@ def innings_setup(
         ),
         innings_number=innings_number,
         target_runs=target_runs if target_runs is not None else inn["target"],
+        total_legal_balls=FORMAT_OVERS[store.match_format] * 6,
+        max_bowler_overs=FORMAT_MAX_BOWLER_OVERS[store.match_format],
+        match_format=store.match_format,
         bowling_plan=bowling_plan if bowling_plan is not None else actual_plan,
         bowler_priority=tuple(pool),
         snapshot=snapshot,
@@ -1148,7 +1163,7 @@ def _extract_initial(
                 "legal": delivery["is_legal_delivery"],
                 "striker_pos": order_index.get(delivery["striker_id"], 0),
                 "bowler_id": delivery["bowler_id"],
-                "phase": phase_for_over(delivery["over_index"]),
+                "phase": phase_for_over(delivery["over_index"], context.match_format or "T20"),
             }
         )
         legal += int(delivery["is_legal_delivery"])
@@ -1403,15 +1418,16 @@ def build_branches(
     if edit_type == "change_bowler_over":
         over = int(edit.get("over", 0))
         bowler_id = edit.get("bowler_id")
-        if not 1 <= over <= 20 or not bowler_id:
-            raise ValueError("change_bowler_over needs over (1-20) and bowler_id")
+        scheduled = FORMAT_OVERS[store.match_format]
+        if not 1 <= over <= scheduled or not bowler_id:
+            raise ValueError(f"change_bowler_over needs over (1-{scheduled}) and bowler_id")
         if bowler_id not in setup.context.bowling_pool:
             raise ValueError("Bowler is not in this innings' bowling pool")
         current_over = initial.legal_balls // 6
         if over - 1 < current_over or (over - 1 == current_over and initial.legal_balls % 6):
             raise ValueError("Can only change the bowler for a future over")
-        plan = list(setup.context.bowling_plan or (None,) * 20)
-        plan = (plan + [None] * 20)[:20]
+        plan = list(setup.context.bowling_plan or (None,) * scheduled)
+        plan = (plan + [None] * scheduled)[:scheduled]
         plan[over - 1] = bowler_id
         edited_context = replace(setup.context, bowling_plan=tuple(plan))
         # Validate allocation/consecutive rules against branch figures.
@@ -1600,14 +1616,14 @@ def conditions_before_branch(
     per simulation (shared by both branches) and a summary. When the
     filter is disabled by environment, factors are zero (prior mean).
     """
-    if not particle_filter_enabled():
+    if not particle_filter_enabled(store.match_format):
         return np.zeros((n_sims, 2)), {
             "enabled": False,
             "balls_observed": 0,
             "note": "Particle filter disabled by CRICKET_PARTICLE_FILTER=0; "
             "conditions use the prior mean.",
         }
-    pf = ParticleFilter(n_particles=particle_count(), seed=seed)
+    pf = ParticleFilter(n_particles=particle_count(), seed=seed, match_format=store.match_format)
     balls = 0
     for innings in range(1, innings_number + 1):
         if innings > 1:
@@ -1672,7 +1688,9 @@ def run_whatif(
     if not match["eligible"]:
         raise ValueError(
             "This match is not eligible for what-if simulation (needs two full "
-            "20-over innings, a result or tie, and no retired-hurt/not-out)"
+            f"{FORMAT_OVERS[store.match_format]}-over innings with an unrevised "
+            "target, a result or tie, and no retired-hurt/not-out; "
+            "rain-shortened/DLS matches are excluded)"
         )
     if innings_number not in (1, 2):
         raise ValueError("innings must be 1 or 2")
@@ -1686,7 +1704,7 @@ def run_whatif(
         store, order, innings_number, branch_index, predictor, n_sims, seed
     )
     factored = (
-        FactorPredictor(predictor, np.vstack([factors, factors]))
+        FactorPredictor(predictor, np.vstack([factors, factors]), store.match_format)
         if conditions["enabled"]
         else predictor
     )
@@ -1707,12 +1725,13 @@ def run_whatif(
         chase_setup = innings_setup(store, order, 2)
         chase_batting, chase_bowling = chase_setup.batting_team, chase_setup.bowling_team
         if conditions["enabled"]:
+            _loadings, prior_sd, drift_sd, _enabled = format_constants(store.match_format)
             rng = np.random.default_rng(seed + 104729)
-            drift = rng.normal(0.0, INNINGS_DRIFT_SD, size=(n_sims, 1))
-            redraw = rng.normal(0.0, PRIOR_SD[1], size=(n_sims, 1))
+            drift = rng.normal(0.0, drift_sd, size=(n_sims, 1))
+            redraw = rng.normal(0.0, prior_sd[1], size=(n_sims, 1))
             chase_factors = np.hstack([factors[:, :1] + drift, redraw])
             chase_predictor: Any = FactorPredictor(
-                predictor, np.vstack([chase_factors, chase_factors])
+                predictor, np.vstack([chase_factors, chase_factors]), store.match_format
             )
         else:
             chase_predictor = predictor
@@ -1752,7 +1771,7 @@ def run_whatif(
 
     chase_method = "monte-carlo"
     dp_info: dict[str, Any] | None = None
-    balls_left = 120 - unedited.initial.legal_balls
+    balls_left = unedited.context.total_legal_balls - unedited.initial.legal_balls
     if (
         exact_dp_enabled
         and innings_number == 2
@@ -1762,7 +1781,7 @@ def run_whatif(
         from cricket_predictor.simulator.dp import chase_win_probability_exact
 
         mean_factor = factors.mean(axis=0) if conditions["enabled"] else np.zeros(2)
-        dp_predictor = FactorPredictor(predictor, mean_factor)
+        dp_predictor = FactorPredictor(predictor, mean_factor, store.match_format)
         dp_results = []
         for branch in (unedited, edited):
             if hasattr(dp_predictor, "prepare"):
@@ -1811,6 +1830,7 @@ def run_whatif(
     return {
         "match_id": match_id,
         "competition": match["competition"],
+        "format": store.match_format,
         "date": match["date"],
         "innings": innings_number,
         "branch_index": branch_index,

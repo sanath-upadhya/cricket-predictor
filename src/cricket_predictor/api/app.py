@@ -58,19 +58,20 @@ class NextBallRequest(BaseModel):
     bowler_id: str
     venue_id: str | None = None
     innings_number: int = Field(default=1, ge=1, le=2)
-    over: int = Field(default=0, ge=0, le=19)
+    over: int = Field(default=0, ge=0, le=49)
     ball_in_over: int = Field(default=0, ge=0, le=5)
-    score: int = Field(default=0, ge=0, le=400)
+    score: int = Field(default=0, ge=0, le=600)
     wickets: int = Field(default=0, ge=0, le=9)
-    target_runs: int | None = Field(default=None, ge=1, le=450)
+    target_runs: int | None = Field(default=None, ge=1, le=650)
+    innings_overs: float | None = Field(default=None, ge=5, le=50)
     striker_runs: int = Field(default=0, ge=0, le=300)
-    striker_balls: int = Field(default=0, ge=0, le=140)
+    striker_balls: int = Field(default=0, ge=0, le=300)
     non_striker_runs: int = Field(default=0, ge=0, le=300)
-    non_striker_balls: int = Field(default=0, ge=0, le=140)
-    partnership_runs: int = Field(default=0, ge=0, le=400)
-    partnership_balls: int = Field(default=0, ge=0, le=140)
-    bowler_legal_balls: int = Field(default=0, ge=0, le=23)
-    bowler_runs_conceded: int = Field(default=0, ge=0, le=200)
+    non_striker_balls: int = Field(default=0, ge=0, le=300)
+    partnership_runs: int = Field(default=0, ge=0, le=600)
+    partnership_balls: int = Field(default=0, ge=0, le=300)
+    bowler_legal_balls: int = Field(default=0, ge=0, le=59)
+    bowler_runs_conceded: int = Field(default=0, ge=0, le=300)
     bowler_wickets: int = Field(default=0, ge=0, le=10)
 
     @model_validator(mode="after")
@@ -87,13 +88,13 @@ class NextBallRequest(BaseModel):
 class BatterFigures(BaseModel):
     player_id: str
     runs: int = Field(default=0, ge=0, le=300)
-    balls: int = Field(default=0, ge=0, le=140)
+    balls: int = Field(default=0, ge=0, le=300)
 
 
 class BowlerFigures(BaseModel):
     player_id: str
-    legal_balls: int = Field(default=0, ge=0, le=24)
-    runs_conceded: int = Field(default=0, ge=0, le=200)
+    legal_balls: int = Field(default=0, ge=0, le=60)
+    runs_conceded: int = Field(default=0, ge=0, le=300)
     wickets: int = Field(default=0, ge=0, le=10)
 
 
@@ -105,11 +106,12 @@ class SimulateRequest(BaseModel):
     bowling_pool: list[str] = Field(min_length=5, max_length=11)
     venue_id: str | None = None
     innings_number: int = Field(default=1, ge=1, le=2)
-    over: int = Field(default=0, ge=0, le=19)
+    over: int = Field(default=0, ge=0, le=49)
     ball_in_over: int = Field(default=0, ge=0, le=5)
-    score: int = Field(default=0, ge=0, le=400)
+    score: int = Field(default=0, ge=0, le=600)
     wickets: int = Field(default=0, ge=0, le=9)
-    target_runs: int | None = Field(default=None, ge=1, le=450)
+    target_runs: int | None = Field(default=None, ge=1, le=650)
+    innings_overs: float | None = Field(default=None, ge=5, le=50)
     striker_id: str | None = None
     non_striker_id: str | None = None
     current_bowler_id: str | None = None
@@ -149,14 +151,14 @@ class SimulateRequest(BaseModel):
 class WhatIfParseRequest(BaseModel):
     match_id: str
     innings: int = Field(default=1, ge=1, le=2)
-    branch_index: int = Field(default=0, ge=0, le=400)
+    branch_index: int = Field(default=0, ge=0, le=700)
     text: str = Field(min_length=1, max_length=300)
 
 
 class WhatIfSimulateRequest(BaseModel):
     match_id: str
     innings: int = Field(default=1, ge=1, le=2)
-    branch_index: int = Field(default=0, ge=0, le=400)
+    branch_index: int = Field(default=0, ge=0, le=700)
     edit: dict[str, Any]
     n_sims: int = Field(default=2000, ge=MIN_SIMS, le=MAX_SIMS)
     seed: int = Field(default=20261228, ge=0, le=2**31 - 1)
@@ -298,6 +300,7 @@ def create_app(
 
     @app.get("/api/whatif/matches")
     async def whatif_matches(
+        format: str | None = None,
         competition: str | None = None,
         team: str | None = None,
         year: int | None = None,
@@ -309,6 +312,7 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 lambda: service.whatif_search(
+                    format=format,
                     competition=competition,
                     team=team,
                     year=year,

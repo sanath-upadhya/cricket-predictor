@@ -5,8 +5,9 @@ match simulation, and batter-run / bowler-wicket distributions.
 
 V1 focused on the IPL; Milestone 8 pools men's T20 cricket from 18 Cricsheet competitions (IPL, 16
 other men's leagues and men's T20 internationals) into one model with a
-competition embedding. Women's, ODI and Test models are separate later
-milestones. Data is Cricsheet ball-by-ball, with point-in-time player form
+competition embedding, and Milestone 12 adds a pooled men's ODI/List A
+model (ODI internationals + domestic List A, 6 buckets) behind the same
+app. Women's and Test models are separate later milestones. Data is Cricsheet ball-by-ball, with point-in-time player form
 features and a model ladder from phase-only baselines through LightGBM to a
 neural network with player embeddings.
 
@@ -19,8 +20,11 @@ Milestones 1 (data foundation), 2 (point-in-time features), 3 (baselines
 and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
 (weather/tracking ablations), 7 (web app), 8 (pooled men's T20), 9 (exact DP chase win
 probability), 10 (particle filtering over latent match conditions
-for live mode) and 11 (what-if counterfactual simulator with common
-random numbers) are complete; see
+for live mode), 11 (what-if counterfactual simulator with common
+random numbers) and 12 (men's ODI/List A model) are complete; see
+[reports/milestone-12-mens-odi.md](reports/milestone-12-mens-odi.md) for
+the ODI data audit, pooling gate, per-competition 2025 validation,
+particle-filter re-gate and bundle v5, and
 [reports/milestone-11-what-if.md](reports/milestone-11-what-if.md) for
 the what-if design/edits/validation,
 [reports/milestone-10-particle-filtering.md](reports/milestone-10-particle-filtering.md)
@@ -31,10 +35,10 @@ the DP design/validation and
 for the pooled data audit, protocol, per-competition 2025 validation and
 gate verdict. The app
 (FastAPI + React: Live, Matchup Lab, Match Simulator, What-If, Model Report)
-serves the pooled men's T20 ensemble from a locally built bundle
-(bundle format v4 with the what-if historical match index; the loader
-still accepts v3 pooled and IPL-only v2 bundles, with What-If
-unavailable on those); see
+serves the pooled men's T20 and ODI/List A ensembles from a locally
+built bundle (bundle format v5 with what-if historical match indexes
+for both formats; the loader still accepts v4/v3 pooled and IPL-only
+v2 bundles, with the missing formats' screens unavailable on those); see
 [reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
 [DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
 its gate, so both stay off by default; see
@@ -377,10 +381,33 @@ cricket-predictor build-bundle --data-dir data/processed-t20 \
 # validation_predictions.parquet, and per-variant checkpoints.
 ```
 
-The bundle loader also accepts the previous pooled (v3) and IPL-only
+The bundle loader also accepts the previous pooled (v4/v3) and IPL-only
 (v2) bundles, so a release can deploy before the new bundle is swapped
-in (What-If stays unavailable until the v4 swap); see DEPLOYMENT.md
-for the safe sequence.
+in; see DEPLOYMENT.md for the safe sequence.
+
+## Men's ODI / List A (Milestone 12)
+
+```bash
+cricket-predictor download-odi          # 6 Cricsheet archives + manifest
+cricket-predictor build-odi             # canonical tables -> data/processed-odi
+cricket-predictor build-features --input-dir data/processed-odi \
+  --output-dir data/processed-odi
+cricket-predictor train-odi             # pooled vs ODI-only variants,
+                                        # predeclared pooling gate, 2026 sealed
+cricket-predictor build-bundle          # bundle format v5 (T20 + ODI/List A)
+# T20-only v4 instead: build-bundle --no-odi
+```
+
+Cricsheet has no Vijay Hazare / Ford Trophy / CSA One-Day / Super50
+archives; domestic coverage is England, Australia, Ireland and Sri
+Lanka plus associate internationals. The pooled model passed the ODI
+non-inferiority gate (2025 ODI log loss 1.3056 vs 1.3052 ODI-only,
+95% CI entirely below the +0.002 margin) and beat phase/logistic
+baselines in every competition, so a single pooled model ships.
+50-over simulations are slower: 2,000 sims from innings start took
+~18s on the throttled dev VM; live ODI predictions default to 800 sims
+(cached per state) and ODI what-if defaults to 500 paired sims. See
+[reports/milestone-12-mens-odi.md](reports/milestone-12-mens-odi.md).
 
 ## Web app (Milestone 7)
 
@@ -436,11 +463,12 @@ are used locally only and are not redistributed here.
 ## Live mode
 
 The Live screen lists current/upcoming/recent matches and, for supported
-men's T20 matches in play (IPL, other men's leagues, men's T20
-internationals), shows next-ball probabilities, a projected-total
-distribution (median + 80% interval), next-over outlook and chase
-win/tie/loss, refreshing every 30 seconds. Women's, ODI, Test, 100-ball
-and unrecognised competitions are score-only with an explicit reason; a
+men's T20 or ODI/List A matches in play (competition identified from
+the feed; ODI/List A needs bundle v5), shows next-ball probabilities, a
+projected-total distribution (median + 80% interval), next-over outlook
+and chase win/tie/loss, refreshing every 30 seconds. Women's, Test,
+100-ball and unrecognised competitions are score-only with an explicit
+reason; a
 model is never run outside its validated competition set.
 
 Live scores come from unofficial crawler adapters behind a swappable
