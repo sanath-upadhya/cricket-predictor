@@ -256,7 +256,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
 
       <div className="card">
         <h3>1. Find a match</h3>
-        <div className="grid">
+        <div className="whatif-filters">
           <Field label="Competition">
             <select value={competition} onChange={(e) => setCompetition(e.target.value)}>
               <option value="">All competitions</option>
@@ -301,29 +301,42 @@ export default function WhatIf(props: { metadata: Metadata }) {
               innings, pre-2026), newest first.
             </p>
             <ul className="match-list">
-              {list.data.matches.map((match) => (
-                <li key={match.match_id}>
-                  <button
-                    type="button"
-                    className={match.match_id === matchId ? "active" : ""}
-                    onClick={() => {
-                      setMatchId(match.match_id);
-                      setInnings(1);
-                      setBranchIndex(60);
-                      run.reset();
-                      parse.reset();
-                    }}
-                  >
-                    {match.date} · {match.team1} v {match.team2}
-                    {match.innings.length
-                      ? ` — ${match.innings
-                          .map((inn) => `${inn.batting_team} ${inn.total}/${inn.wickets}`)
-                          .join("; ")}`
-                      : ""}
-                    {match.winner ? ` · ${match.winner} won` : ""}
-                  </button>
-                </li>
-              ))}
+              {list.data.matches.map((match) => {
+                const isSelected = match.match_id === matchId;
+                return (
+                  <li key={match.match_id}>
+                    <button
+                      type="button"
+                      className={`match-item${isSelected ? " active" : ""}`}
+                      onClick={() => {
+                        setMatchId(match.match_id);
+                        setInnings(1);
+                        setBranchIndex(60);
+                        run.reset();
+                        parse.reset();
+                      }}
+                    >
+                      <span className="match-item-main">
+                        <span className="match-date">{match.date}</span>
+                        <span className="match-teams">
+                          {match.team1} v {match.team2}
+                        </span>
+                      </span>
+                      <span className="match-item-meta">
+                        {match.innings.length > 0 && (
+                          <span>
+                            {match.innings
+                              .map((inn) => `${inn.batting_team} ${inn.total}/${inn.wickets}`)
+                              .join(" · ")}
+                          </span>
+                        )}
+                        {match.winner && <strong>{match.winner} won</strong>}
+                        {isSelected && <span className="match-selected-pill">Selected</span>}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           </>
         )}
@@ -345,7 +358,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
             2. Branch point — {detail.data.team1} v {detail.data.team2}, {detail.data.date}
             {detail.data.venue ? ` at ${detail.data.venue}` : ""}
           </h3>
-          <div className="grid">
+          <div className="whatif-filters">
             <Field label="Innings">
               <select
                 value={innings}
@@ -426,7 +439,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
           </details>
 
           <h3>3. The edit</h3>
-          <div className="grid">
+          <div className="whatif-filters">
             <Field label="Ask in words" hint="parsed, then confirmed by you">
               <input
                 value={text}
@@ -437,6 +450,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
           </div>
           <button
             type="button"
+            className="secondary"
             disabled={!text.trim() || parse.isPending}
             onClick={() => parse.mutate()}
           >
@@ -472,7 +486,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
 
           <details className="help">
             <summary>Or use structured controls</summary>
-            <div className="grid">
+            <div className="whatif-filters">
               <Field label="Edit type">
                 <select value={editType} onChange={(e) => setEditType(e.target.value)}>
                   {EDIT_TYPES.map((edit) => (
