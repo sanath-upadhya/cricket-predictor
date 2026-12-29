@@ -144,10 +144,22 @@ function ResultView(props: { result: WhatIfResult }) {
 
 export default function WhatIf(props: { metadata: Metadata }) {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
-  const [competition, setCompetition] = useState(params.get("whatif_competition") ?? "");
-  const [year, setYear] = useState(params.get("whatif_year") ?? "");
-  const [query, setQuery] = useState(params.get("whatif_q") ?? "");
-  const [matchId, setMatchId] = useState(params.get("whatif_match") ?? "");
+  const stored = useMemo(() => {
+    try {
+      const raw = window.sessionStorage.getItem("cp_whatif_state");
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }, []);
+  const [competition, setCompetition] = useState(
+    params.get("whatif_competition") ?? stored.whatif_competition ?? "",
+  );
+  const [year, setYear] = useState(params.get("whatif_year") ?? stored.whatif_year ?? "");
+  const [query, setQuery] = useState(params.get("whatif_q") ?? stored.whatif_q ?? "");
+  const [matchId, setMatchId] = useState(
+    params.get("whatif_match") ?? stored.whatif_match ?? "",
+  );
   const [innings, setInnings] = useState(1);
   const [branchIndex, setBranchIndex] = useState(60);
   const [text, setText] = useState("");
@@ -203,12 +215,23 @@ export default function WhatIf(props: { metadata: Metadata }) {
   }, [deliveries.length, branchIndex]);
 
   useEffect(() => {
-    const next = new URLSearchParams(window.location.search);
-    next.set("screen", "whatif");
-    if (matchId) next.set("whatif_match", matchId);
-    if (competition) next.set("whatif_competition", competition);
-    window.history.replaceState(null, "", `?${next.toString()}`);
-  }, [matchId, competition]);
+    try {
+      window.sessionStorage.setItem(
+        "cp_whatif_state",
+        JSON.stringify({
+          whatif_match: matchId,
+          whatif_competition: competition,
+          whatif_year: year,
+          whatif_q: query,
+        }),
+      );
+    } catch {
+      /* ignore storage errors */
+    }
+    if (window.location.search !== "?screen=whatif") {
+      window.history.replaceState(null, "", "?screen=whatif");
+    }
+  }, [matchId, competition, year, query]);
 
   if (props.metadata.whatif_available === false) {
     return (
