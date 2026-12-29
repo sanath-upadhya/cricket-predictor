@@ -36,20 +36,23 @@ dig +short cricket.sanathupadhya.com
 The bundle (model weights, fitted encoder/vocabularies, end-of-2025 player
 snapshots, simulator event table, picker metadata) is **not** in the public
 repo and is not baked into the Docker image. It can only be built where the
-pipeline artifacts already are (`data/processed-t20/` and
-`artifacts/milestone-8/` present, with the project's `.venv`) — a fresh
+pipeline artifacts already are (`data/processed-t20/`,
+`artifacts/milestone-8/`, and for v5 also `data/processed-odi/` +
+`artifacts/milestone-12/`, with the project's `.venv`) — a fresh
 clone has neither, so `build-bundle` will not run there:
 
 ```bash
 cd ~/path/to/cricket-predictor   # a checkout WITH pipeline artifacts
 git pull --ff-only origin main
-.venv/bin/cricket-predictor build-bundle   # pooled v4 -> artifacts/serving-bundle-v4
-du -sh artifacts/serving-bundle-v4
-cat artifacts/serving-bundle-v4/manifest.json | head -20
+.venv/bin/cricket-predictor build-bundle   # T20+ODI v5 -> artifacts/serving-bundle-v5
+# T20-only v4 instead: build-bundle --no-odi
+du -sh artifacts/serving-bundle-v5
+cat artifacts/serving-bundle-v5/manifest.json | head -20
 ```
 
-Check the manifest before uploading: `bundle_format_version: 4`, the
-expected `model_version`, `pooled_variant`, and `dual_bundle` flag. (The
+Check the manifest before uploading: `bundle_format_version: 5`, the
+expected `model_version` (`m12-t20-odi-v1`), `pooled_variant`,
+`dual_bundle` and `odi_dual_bundle` flags. (The
 legacy IPL-only v2 bundle, ~3.7 MB, is
 `build-bundle --data-dir data/processed --artifact-dir artifacts/milestone-4
 --output-dir artifacts/serving-bundle`.) If you don't have such a
@@ -65,7 +68,7 @@ the builder filters it out of every input.
 From your Mac, copy the bundle to `/tmp` as `sanath`:
 
 ```bash
-scp -r artifacts/serving-bundle-v4 sanath@<server>:/tmp/serving-bundle
+scp -r artifacts/serving-bundle-v5 sanath@<server>:/tmp/serving-bundle
 # (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)
 ```
 
@@ -110,8 +113,8 @@ Verify locally on the server before touching Caddy:
 
 ```bash
 curl -s http://127.0.0.1:3400/api/healthz
-# {"status":"ok","model_version":"m8-pooled-t20-v1","bundle_loaded":true}
-# (dual bundle: "m8-pooled-t20-dual-v1"; legacy v2: "m4-neural-ensemble-v1")
+# {"status":"ok","model_version":"m12-t20-odi-v1","bundle_loaded":true}
+# (v4/v3 pooled T20: "m8-pooled-t20-v1"; legacy v2: "m4-neural-ensemble-v1")
 
 curl -s http://127.0.0.1:3400/api/model-report | head -c 200; echo
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3400/   # 200
@@ -280,7 +283,7 @@ Two things remain manual, by design:
   `systemctl daemon-reload` if they changed. This keeps a bad compose
   change from reaching the deployer unattended.
 - **Model bundle updates**: build or obtain the new bundle (step 2),
-  `scp -r artifacts/serving-bundle-v4 sanath@<server>:/tmp/serving-bundle
+  `scp -r artifacts/serving-bundle-v5 sanath@<server>:/tmp/serving-bundle
 # (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)`, then on the
   server (root via `sudo -i`) keep the old one
   (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
@@ -409,6 +412,66 @@ reject v4, so order matters exactly as for v3:
    exactly as in the v3 rollback above, `chmod -R a+rX`, and
    `docker compose up --detach --force-recreate --wait`. Never pin a
    pre-v0.7.0 image while the v4 bundle is in place.
+
+
+### Milestone 12 bundle (format v5, men's ODI/List A) safe sequence
+
+The v0.8.0 image reads bundle formats **v2-v5**; older images reject
+v5, so order matters exactly as for v4: **image first, bundle second**.
+
+1. Merge the PR and cut tag `v0.8.0` first. Wait for the release
+   workflow, then confirm the new image deployed against the current
+   v4 bundle (the `cricket-deploy` timer checks about every 5 minutes;
+   force a check with `systemctl start cricket-deploy.service`, then
+   `journalctl -u cricket-deploy.service -n 20`). Health stays
+   `m8-pooled-t20-v1` and metadata shows `"whatif_formats":["T20"]` —
+   expected until the bundle swap. Do not swap the bundle before this
+   intermediate state is confirmed.
+2. Unzip the prebuilt v5 bundle zip so you have `serving-bundle/`,
+   check `serving-bundle/manifest.json`
+   (`bundle_format_version: 5`, `model_version: m12-t20-odi-v1`,
+   `odi_dual_bundle: false`, `odi_history_matches: 4069`,
+   `odi_history_eligible: 3196`), then upload to a fresh path (remove
+   any stale `/tmp/serving-bundle-v5` on the server first — `scp -r`
+   into an existing directory nests):
+
+   ```bash
+   scp -r serving-bundle sanath@<server>:/tmp/serving-bundle-v5
+   ```
+
+3. On the server (`ssh sanath@<server>`, then `sudo -i`), validate,
+   keep the old bundle, swap, force-recreate, verify:
+
+   ```bash
+   cd /opt/cricket
+   test -f /tmp/serving-bundle-v5/manifest.json
+   grep -E 'bundle_format_version|model_version|odi_' /tmp/serving-bundle-v5/manifest.json
+   rm -rf artifacts/serving-bundle.prev
+   cp -r artifacts/serving-bundle artifacts/serving-bundle.prev
+   rm -rf artifacts/serving-bundle
+   mv /tmp/serving-bundle-v5 artifacts/serving-bundle
+   chmod -R a+rX artifacts/serving-bundle
+   docker compose up --detach --force-recreate --wait
+   curl -s http://127.0.0.1:3400/api/healthz
+   # {"status":"ok","model_version":"m12-t20-odi-v1","bundle_loaded":true}
+   curl -s "http://127.0.0.1:3400/api/metadata" | grep -o '"whatif_formats":\[[^]]*\]'
+   # "whatif_formats":["ODI","T20"]
+   curl -s "http://127.0.0.1:3400/api/whatif/matches?format=ODI&limit=1" | head -c 300
+   ```
+
+   `--force-recreate` is required (bundle is read only at startup;
+   plain `up --wait` does not recreate an unchanged compose service).
+   No server `git pull`, compose or Caddy change is needed.
+4. Verify https://cricket.sanathupadhya.com — Matchup/Simulator
+   competition picker has a Men's ODI / List A group, What-If has a
+   Format selector with ~3,196 ODI matches, Model Report has the ODI
+   section, and Live shows ODI/List A predictions when a supported
+   match is in play (score-only otherwise, with the reason).
+5. Rollback (bundle only; the v0.8.0 image reads the v4 bundle, ODI
+   screens go unavailable again): restore
+   `artifacts/serving-bundle.prev`, `chmod -R a+rX`, and
+   `docker compose up --detach --force-recreate --wait`. Never pin a
+   pre-v0.8.0 image while the v5 bundle is in place.
 
 
 ## Rollback

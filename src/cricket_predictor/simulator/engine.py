@@ -37,12 +37,18 @@ from typing import Any, Protocol
 import numpy as np
 import polars as pl
 
+from cricket_predictor.competitions import ALL_PHASES, format_of
+from cricket_predictor.competitions import phase_for_over as _phase_for_over
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, encode_outcomes
 from cricket_predictor.simulator.snapshots import SnapshotBundle
 
 SEQUENCE_LENGTH = 12
 PAD_OUTCOME_INDEX = len(OUTCOME_CLASSES)
+# GRU sequence phase slots (width fixed by trained checkpoints). The ODI
+# "consolidation" phase maps onto the "middle" slot in the sequence; the
+# tabular phase feature keeps all four ODI categories.
 PHASES: tuple[str, ...] = ("powerplay", "middle", "death")
+ALL_PHASE_LABELS: tuple[str, ...] = ALL_PHASES
 
 _BOWLER_WICKET_KINDS = {"bowled", "caught", "caught and bowled", "lbw", "stumped", "hit wicket"}
 
@@ -63,9 +69,14 @@ EVENT_FIELDS: tuple[str, ...] = (
 )
 
 
-def phase_for_over(over_index: int) -> str:
-    """Milestone 2 phase definition from the 0-based over index."""
-    return "powerplay" if over_index < 6 else "middle" if over_index < 15 else "death"
+def phase_for_over(over_index: int, match_format: str = "T20") -> str:
+    """Phase label from the 0-based over index, per format."""
+    return _phase_for_over(match_format, over_index)
+
+
+def sequence_phase(phase: str) -> str:
+    """Map a phase label onto the fixed GRU sequence slots."""
+    return "middle" if phase == "consolidation" else phase
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +367,11 @@ class InningsContext:
     target_runs: int | None = None
     total_legal_balls: int = 120
     max_bowler_overs: int = 4
+    # Format ("T20"/"ODI"); defaults from the competition registry.
+    # ``overs_per_innings`` is the scheduled innings length (50 for ODI)
+    # even when ``total_legal_balls`` is shorter (rain-shortened chase).
+    match_format: str | None = None
+    overs_per_innings: int | None = None
     bowling_plan: tuple[str | None, ...] | None = None
     bowler_priority: tuple[str, ...] | None = None
     snapshot: SnapshotBundle | None = None
@@ -363,6 +379,10 @@ class InningsContext:
     match_date: str | None = None
 
     def __post_init__(self) -> None:
+        if self.match_format is None:
+            object.__setattr__(self, "match_format", format_of(self.competition))
+        if self.overs_per_innings is None:
+            object.__setattr__(self, "overs_per_innings", 50 if self.match_format == "ODI" else 20)
         if len(self.batting_order) < 2 or len(set(self.batting_order)) != len(self.batting_order):
             raise ValueError("batting_order must contain at least two unique player IDs")
         if not self.bowling_pool or len(set(self.bowling_pool)) != len(self.bowling_pool):
@@ -659,7 +679,7 @@ class SimulationState:
                 legal=bool(step.get("legal", True)),
                 striker_pos=step.get("striker_pos", initial.striker_pos),
                 bowler_idx=bowler_index.get(step.get("bowler_id"), -1),
-                phase=step.get("phase", phase_for_over(start_over)),
+                phase=step.get("phase", phase_for_over(start_over, context.match_format or "T20")),
             )
 
     @staticmethod
@@ -700,6 +720,7 @@ class SimulationState:
         numeric[0] = min(max(runs_total, 0), 9) / 6.0
         numeric[1] = float(wicket)
         numeric[2] = float(legal)
+        phase = sequence_phase(phase)
         if phase in PHASES:
             numeric[3 + PHASES.index(phase)] = 1.0
         self.seq_outcome[rows, :-1] = self.seq_outcome[rows, 1:]
@@ -827,10 +848,13 @@ class SimulationState:
         numeric[:, 0] = np.clip(events["runs_total"], 0, 9) / 6.0
         numeric[:, 1] = events["wicket"]
         numeric[:, 2] = events["legal"]
+        formats = [self.contexts[i].match_format or "T20" for i in self.context_idx[rows]]
+        row_phases = [
+            sequence_phase(phase_for_over(int(over), fmt))
+            for over, fmt in zip(over_before, formats, strict=True)
+        ]
         for phase_index, phase in enumerate(PHASES):
-            numeric[:, 3 + phase_index] = [
-                phase_for_over(int(over)) == phase for over in over_before
-            ]
+            numeric[:, 3 + phase_index] = [p == phase for p in row_phases]
         self.seq_numeric[rows, :-1] = self.seq_numeric[rows, 1:]
         self.seq_numeric[rows, -1] = numeric
         self.seq_striker_pos[rows, :-1] = self.seq_striker_pos[rows, 1:]

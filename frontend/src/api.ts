@@ -22,6 +22,7 @@ export interface Team {
 export interface Competition {
   competition_id: string;
   name: string;
+  format?: string;
   matches?: number;
   teams: Team[];
   venues: Venue[];
@@ -38,6 +39,8 @@ export interface Metadata {
   default_sims: number;
   max_sims: number;
   whatif_available?: boolean;
+  whatif_formats?: string[];
+  formats?: string[];
 }
 
 export interface NextBallResult {
@@ -147,6 +150,26 @@ export interface ModelReport {
     phase_log_loss: number | null;
     logistic_log_loss: number | null;
   }[];
+  odi?: {
+    model: string;
+    training_window: string;
+    validation_window: string;
+    ladder: { model: string; log_loss: number; ece: number | null }[];
+    gate: string;
+    simulator_replay: Record<string, number | number[] | string>;
+    particle_filter: string;
+    per_competition?: {
+      competition_id: string;
+      name: string;
+      matches: number;
+      deliveries: number;
+      log_loss: number;
+      ece: number;
+      phase_log_loss: number | null;
+      logistic_log_loss: number | null;
+    }[];
+    limitations: string[];
+  };
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -279,6 +302,7 @@ export const fetchLiveMatch = (id: string) =>
 export interface WhatIfMatchSummary {
   match_id: string;
   competition: string;
+  format?: string;
   date: string;
   season: string;
   event: string | null;
@@ -369,6 +393,7 @@ export interface WhatIfBranchSummary {
 export interface WhatIfResult {
   match_id: string;
   competition: string;
+  format?: string;
   date: string;
   innings: number;
   branch_index: number;

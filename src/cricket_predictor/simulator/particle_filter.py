@@ -14,7 +14,10 @@ Loadings were estimated on 2024 only (ridge-regularised empirical-Bayes
 marginal likelihood around hand-set cricket loadings); prior scales
 were selected by 2024 sequential replay. No 2025 data informed any
 constant in this module, and 2026 remains sealed. See
-``reports/milestone-10-particle-filtering.md``.
+``reports/milestone-10-particle-filtering.md``. Milestone 12 refits the
+same procedure for men's ODI/List A (``ODI_*`` constants below, fitted
+on 2024 ODI/List A only) and re-gates on 2025; the ODI filter is
+enabled by default only if that gate passes.
 
 The filter is deliberately small: two dimensions, a few hundred to a
 thousand particles, systematic resampling when the effective sample
@@ -44,15 +47,50 @@ LOADINGS = np.array(
 )
 PRIOR_SD = np.array([0.04, 0.12], dtype=np.float64)
 INNINGS_DRIFT_SD = 0.01  # scoring factor drift across the innings break
+
+# Men's ODI/List A constants (Milestone 12): loadings fitted on 2024
+# only (142,046 deliveries, ridge empirical Bayes around the T20
+# loadings); prior scales/drift selected by 2024 sequential replay
+# (best 0.04/0.12/0.01, as T20). 2025 gate passed: log loss
+# 1.302280 -> 1.302013 (diff -0.000267, match-bootstrap 95% CI
+# [-0.000393, -0.000139]), ECE 0.00253 -> 0.00199; enabled by default.
+# See reports/milestone-12-mens-odi.md.
+ODI_LOADINGS = np.array(
+    [
+        [-1.0742, 0.9334, 0.2147, 0.6223, 0.7495, 1.0561, 1.2283, -0.8809, -0.0463, 0.0971],
+        [-0.2026, 0.0383, 0.3939, -0.2227, -0.5941, -0.4156, -0.5036, 0.7909, -0.0142, 0.2287],
+    ],
+    dtype=np.float64,
+)
+ODI_PRIOR_SD = np.array([0.04, 0.12], dtype=np.float64)
+ODI_INNINGS_DRIFT_SD = 0.01
+ODI_GATE_PASSED = True
+
+_FORMAT_CONSTANTS = {
+    "T20": (LOADINGS, PRIOR_SD, INNINGS_DRIFT_SD, True),
+    "ODI": (ODI_LOADINGS, ODI_PRIOR_SD, ODI_INNINGS_DRIFT_SD, ODI_GATE_PASSED),
+}
+
+
+def format_constants(match_format: str = "T20"):
+    """(loadings, prior_sd, innings_drift_sd, enabled_by_default)."""
+    return _FORMAT_CONSTANTS.get(match_format, _FORMAT_CONSTANTS["T20"])
+
+
 LIU_WEST_A = 0.98
 DEFAULT_PARTICLES = 1024
 DEFAULT_SEED = 20261228
 
 
-def particle_filter_enabled() -> bool:
-    """Whether live predictions use the filter (default set by the gate)."""
-    # Default on: the predeclared 2025 gate passed (see report).
-    return os.environ.get("CRICKET_PARTICLE_FILTER", "1") not in ("0", "false", "False", "")
+def particle_filter_enabled(match_format: str = "T20") -> bool:
+    """Whether predictions use the filter for a format (gate-set default).
+
+    ``CRICKET_PARTICLE_FILTER`` overrides both formats when set.
+    """
+    override = os.environ.get("CRICKET_PARTICLE_FILTER")
+    if override is not None:
+        return override not in ("0", "false", "False", "")
+    return format_constants(match_format)[3]
 
 
 def particle_count() -> int:
@@ -64,7 +102,9 @@ def particle_count() -> int:
     return int(min(max(value, 64), 8192))
 
 
-def adjust_probabilities(base: np.ndarray, factors: np.ndarray) -> np.ndarray:
+def adjust_probabilities(
+    base: np.ndarray, factors: np.ndarray, match_format: str = "T20"
+) -> np.ndarray:
     """Shift outcome probabilities by latent factors and renormalise.
 
     ``base`` has shape ``(..., 10)``; ``factors`` has shape ``(..., 2)``
@@ -77,7 +117,7 @@ def adjust_probabilities(base: np.ndarray, factors: np.ndarray) -> np.ndarray:
         raise ValueError("base probabilities must have 10 outcome classes")
     if factors.shape[-1] != 2:
         raise ValueError("factors must have 2 columns (scoring, wicket)")
-    logp = np.log(np.clip(base, 1e-300, None)) + factors @ LOADINGS
+    logp = np.log(np.clip(base, 1e-300, None)) + factors @ format_constants(match_format)[0]
     logp = logp - logp.max(axis=-1, keepdims=True)
     exp = np.exp(logp)
     return exp / exp.sum(axis=-1, keepdims=True)
@@ -139,11 +179,14 @@ class ParticleFilter:
         n_particles: int = DEFAULT_PARTICLES,
         seed: int = DEFAULT_SEED,
         prior_sd: np.ndarray | None = None,
+        match_format: str = "T20",
     ) -> None:
         if n_particles < 16:
             raise ValueError("n_particles must be at least 16")
         self.n_particles = int(n_particles)
-        self.prior_sd = PRIOR_SD.copy() if prior_sd is None else np.asarray(prior_sd, float)
+        self.match_format = match_format
+        _loadings, default_sd, self.drift_sd, _enabled = format_constants(match_format)
+        self.prior_sd = default_sd.copy() if prior_sd is None else np.asarray(prior_sd, float)
         self.rng = np.random.default_rng(seed)
         self.particles = self.rng.normal(0.0, self.prior_sd, size=(self.n_particles, 2))
         self.weights = np.full(self.n_particles, 1.0 / self.n_particles)
@@ -195,6 +238,7 @@ class ParticleFilter:
         adjusted = adjust_probabilities(
             np.broadcast_to(base, (self.n_particles, len(OUTCOME_CLASSES))),
             self.particles,
+            self.match_format,
         )
         predictive = self.weights @ adjusted
         return predictive / predictive.sum()
@@ -217,6 +261,7 @@ class ParticleFilter:
         adjusted = adjust_probabilities(
             np.broadcast_to(base, (self.n_particles, len(OUTCOME_CLASSES))),
             self.particles,
+            self.match_format,
         )
         if isinstance(outcome, tuple):
             likelihood = adjusted[:, list(outcome)].sum(axis=1)
@@ -259,7 +304,7 @@ class ParticleFilter:
     def transition_innings(self) -> None:
         """Innings break: scoring carries with drift, wicket resets."""
         self.particles[:, 0] = self.particles[:, 0] + self.rng.normal(
-            0.0, INNINGS_DRIFT_SD, size=self.n_particles
+            0.0, self.drift_sd, size=self.n_particles
         )
         self.particles[:, 1] = self.rng.normal(0.0, self.prior_sd[1], size=self.n_particles)
         self.innings_number += 1
@@ -281,8 +326,9 @@ class FactorPredictor:
     selects the rows being predicted, matching the simulator protocol.
     """
 
-    def __init__(self, base_predictor: Any, factors: np.ndarray) -> None:
+    def __init__(self, base_predictor: Any, factors: np.ndarray, match_format: str = "T20") -> None:
         self.base_predictor = base_predictor
+        self.match_format = match_format
         self.factors = np.asarray(factors, dtype=np.float64)
         if self.factors.shape == (2,):
             self._constant = True
@@ -302,4 +348,4 @@ class FactorPredictor:
             factors = np.broadcast_to(self.factors, (len(active_idx), 2))
         else:
             factors = self.factors[np.asarray(active_idx)]
-        return adjust_probabilities(base, factors)
+        return adjust_probabilities(base, factors, self.match_format)

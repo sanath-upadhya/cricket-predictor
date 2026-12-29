@@ -517,8 +517,33 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   guesses silently. Honesty copy: model counterfactual, oracle
   bowling allocation, early branch = wide distributions.
 - See `reports/milestone-11-what-if.md`.
-- Queue after this: men's ODI model (separate), then women's T20,
-  Test; sealed-2026 final test at design freeze.
+
+### Milestone 12 — Men's ODI / List A model
+
+- Cricsheet men's ODI internationals + domestic List A (England,
+  Australia, Ireland, Sri Lanka Major Clubs) + other List A
+  internationals: 6 buckets, 4,400 matches / 2,302,769 deliveries all
+  years. No Vijay Hazare / Ford Trophy / CSA One-Day / Super50
+  archives exist in Cricsheet.
+- Format-generalised point-in-time features (50 overs, 4 phases, era
+  rules-version, ball-age proxy, bowler max 10, shortened/DLS chase
+  target/overs known at chase start; outcome_method never a feature).
+- Predeclared pooling gate: pooled must not regress ODI 2025 log loss
+  beyond +0.002 (match-bootstrap CI) vs ODI-only, and must beat
+  phase/logistic in every major competition. Passed (diff +0.0004,
+  CI [-0.0001, +0.0010]); single pooled model, no dual bundle.
+  2025 log loss 1.3023 overall, ECE 0.0025.
+- Simulator replay 72 innings: 80% coverage 0.806, bias -5.5 runs,
+  chase log loss 0.415. Exact DP validated for ODI chases.
+  Particle filter refit on 2024, re-gated 2025 (diff -0.000267,
+  CI entirely below 0): enabled by default for ODI.
+- Bundle format v5 (T20 + ODI, ~45 MiB), loader accepts v2-v5;
+  format-aware Matchup/Simulator/What-If/Live/Model Report; live
+  ODI/List A predictions when the feed identifies the competition.
+- See `reports/milestone-12-mens-odi.md`.
+- Queue after this: batting-order/bowling-allocation optimizer +
+  par score, women's T20, Test; sealed-2026 final test at design
+  freeze.
 
 ## 12. Decisions already made in this plan
 

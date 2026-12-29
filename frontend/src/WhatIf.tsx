@@ -152,6 +152,9 @@ export default function WhatIf(props: { metadata: Metadata }) {
       return {};
     }
   }, []);
+  const [format, setFormat] = useState(
+    params.get("whatif_format") ?? stored.whatif_format ?? "T20",
+  );
   const [competition, setCompetition] = useState(
     params.get("whatif_competition") ?? stored.whatif_competition ?? "",
   );
@@ -172,8 +175,11 @@ export default function WhatIf(props: { metadata: Metadata }) {
   const [over, setOver] = useState(18);
   const [nSims, setNSims] = useState(2000);
 
-  const competitions = props.metadata.competitions ?? [];
-  const searchParams: Record<string, string> = { limit: "30" };
+  const whatifFormats = props.metadata.whatif_formats ?? ["T20"];
+  const competitions = (props.metadata.competitions ?? []).filter(
+    (c) => (c.format ?? "T20") === format,
+  );
+  const searchParams: Record<string, string> = { limit: "30", format };
   if (competition) searchParams.competition = competition;
   if (year) searchParams.year = year;
   if (query.trim()) searchParams.q = query.trim();
@@ -220,6 +226,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
         "cp_whatif_state",
         JSON.stringify({
           whatif_match: matchId,
+          whatif_format: format,
           whatif_competition: competition,
           whatif_year: year,
           whatif_q: query,
@@ -231,7 +238,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
     if (window.location.search !== "?screen=whatif") {
       window.history.replaceState(null, "", "?screen=whatif");
     }
-  }, [matchId, competition, year, query]);
+  }, [matchId, format, competition, year, query]);
 
   if (props.metadata.whatif_available === false) {
     return (
@@ -240,8 +247,8 @@ export default function WhatIf(props: { metadata: Metadata }) {
         <div className="card">
           <p>
             What-if history is not in the currently deployed serving bundle (it ships in
-            bundle format v4). The rest of the app is unaffected; this screen lights up
-            after the v4 bundle swap described in DEPLOYMENT.md.
+            bundle format v4 for T20, v5 for ODI). The rest of the app is unaffected;
+            this screen lights up after the bundle swap described in DEPLOYMENT.md.
           </p>
         </div>
       </section>
@@ -271,7 +278,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
     <section>
       <h2>What-If Simulator</h2>
       <p className="caption">
-        Pick a historical men's T20 match, branch at a delivery, change one thing, and
+        Pick a historical men's T20 or ODI/List A match, branch at a delivery, change one thing, and
         simulate the rest thousands of times against the unedited branch (same random
         streams, so the difference is the edit, not simulation noise). Distributions,
         not certainties — a model counterfactual, not causal proof.
@@ -280,6 +287,26 @@ export default function WhatIf(props: { metadata: Metadata }) {
       <div className="card">
         <h3>1. Find a match</h3>
         <div className="whatif-filters">
+          {whatifFormats.length > 1 && (
+            <Field label="Format">
+              <select
+                value={format}
+                onChange={(e) => {
+                  setFormat(e.target.value);
+                  setCompetition("");
+                  setMatchId("");
+                  // 50-over paired branches are ~4x the T20 cost.
+                  setNSims(e.target.value === "ODI" ? 500 : 2000);
+                }}
+              >
+                {whatifFormats.map((f) => (
+                  <option key={f} value={f}>
+                    {f === "ODI" ? "Men's ODI / List A (50 overs)" : "Men's T20"}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
           <Field label="Competition">
             <select value={competition} onChange={(e) => setCompetition(e.target.value)}>
               <option value="">All competitions</option>
@@ -320,8 +347,9 @@ export default function WhatIf(props: { metadata: Metadata }) {
         ) : (
           <>
             <p className="caption">
-              {list.data.total.toLocaleString()} eligible matches (two full 20-over
-              innings, pre-2026), newest first.
+              {list.data.total.toLocaleString()} eligible matches (two full{" "}
+              {format === "ODI" ? "50-over" : "20-over"} innings with an unrevised
+              target, pre-2026; rain-shortened/DLS matches excluded), newest first.
             </p>
             <ul className="match-list">
               {list.data.matches.map((match) => {
@@ -414,7 +442,7 @@ export default function WhatIf(props: { metadata: Metadata }) {
                 onChange={(e) => setBranchIndex(Number(e.target.value))}
               />
             </Field>
-            <Field label="Simulations (paired)">
+            <Field label="Simulations (paired)" hint={format === "ODI" ? "— ODI branches are slower; 500 is a good default" : undefined}>
               <select value={nSims} onChange={(e) => setNSims(Number(e.target.value))}>
                 {[500, 1000, 2000, 5000].map((value) => (
                   <option key={value} value={value}>
@@ -560,11 +588,11 @@ export default function WhatIf(props: { metadata: Metadata }) {
                       ))}
                     </select>
                   </Field>
-                  <Field label="Over (1–20)">
+                  <Field label={`Over (1–${format === "ODI" ? 50 : 20})`}>
                     <input
                       type="number"
                       min={1}
-                      max={20}
+                      max={format === "ODI" ? 50 : 20}
                       value={over}
                       onChange={(e) => setOver(Number(e.target.value))}
                     />

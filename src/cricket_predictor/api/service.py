@@ -183,10 +183,10 @@ class SerializedSnapshots:
         )
 
 
-def _load_event_table(bundle_dir: Path) -> EventTable:
+def _load_event_table(bundle_dir: Path, name: str = "event_table.npz") -> EventTable:
     from cricket_predictor.simulator.engine import EVENT_FIELDS
 
-    arrays = np.load(bundle_dir / "state" / "event_table.npz")
+    arrays = np.load(bundle_dir / "state" / name)
     events = {
         class_index: {field: arrays[f"{class_index}:{field}"] for field in EVENT_FIELDS}
         for class_index in range(len(OUTCOME_CLASSES))
@@ -263,15 +263,18 @@ class PredictorService:
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(var, str(threads))
 
-        # Routes: "pooled" (v3) and optionally "ipl" (dual design or v2).
+        # Routes: "pooled" (T20, v3+), optionally "ipl" (dual design or
+        # v2), and for v5 "odi_pooled" (+ "odi_only" if the ODI gate
+        # failed). Each route carries its format for context building.
         self._routes: dict[str, dict[str, Any]] = {}
         if predictor is not None:
-            self._routes["pooled"] = {"sim": predictor, "ball": predictor}
+            self._routes["pooled"] = {"sim": predictor, "ball": predictor, "format": "T20"}
             if snapshot_provider is not None:
                 self._routes["pooled"]["snapshots"] = snapshot_provider
-        elif self.manifest.get("bundle_format_version", 2) in (3, 4):
+        elif self.manifest.get("bundle_format_version", 2) in (3, 4, 5):
             pooled = _load_predictor(self.bundle_dir / "models" / "pooled", threads)
             self._routes["pooled"] = {
+                "format": "T20",
                 "sim": pooled,
                 "ball": NeuralEnsemblePredictor(
                     pooled.models,
@@ -285,6 +288,7 @@ class PredictorService:
             if self.manifest.get("dual_bundle"):
                 ipl = _load_predictor(self.bundle_dir / "models" / "ipl", threads)
                 self._routes["ipl"] = {
+                    "format": "T20",
                     "sim": ipl,
                     "ball": NeuralEnsemblePredictor(
                         ipl.models,
@@ -298,6 +302,7 @@ class PredictorService:
         else:
             legacy = _load_predictor(self.bundle_dir / "model", threads)
             self._routes["ipl"] = {
+                "format": "T20",
                 "sim": legacy,
                 "ball": NeuralEnsemblePredictor(
                     legacy.models,
@@ -308,6 +313,23 @@ class PredictorService:
                 ),
                 "snapshots": SerializedSnapshots(self.bundle_dir),
             }
+        if predictor is None and self.manifest.get("bundle_format_version", 2) == 5:
+            for route_name in ("odi_pooled", "odi_only"):
+                if route_name == "odi_only" and not self.manifest.get("odi_dual_bundle"):
+                    continue
+                odi_predictor = _load_predictor(self.bundle_dir / "models" / route_name, threads)
+                self._routes[route_name] = {
+                    "format": "ODI",
+                    "sim": odi_predictor,
+                    "ball": NeuralEnsemblePredictor(
+                        odi_predictor.models,
+                        odi_predictor.temperatures,
+                        odi_predictor.encoder,
+                        odi_predictor.vocabs,
+                        chunk_size=odi_predictor.chunk_size,
+                    ),
+                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / route_name),
+                }
         default_route = "pooled" if "pooled" in self._routes else "ipl"
         self.sim_predictor = self._routes[default_route]["sim"]
         self.ball_predictor = self._routes[default_route]["ball"]
@@ -315,6 +337,9 @@ class PredictorService:
             snapshot_provider = self._routes[default_route].get("snapshots")
         if event_table is None:
             event_table = _load_event_table(self.bundle_dir)
+        self.event_tables: dict[str, EventTable] = {"T20": event_table}
+        if predictor is None and self.manifest.get("bundle_format_version", 2) == 5:
+            self.event_tables["ODI"] = _load_event_table(self.bundle_dir, "event_table_odi.npz")
         if metadata is None:
             metadata = json.loads((self.bundle_dir / "data" / "metadata.json").read_text())
         self.snapshot_provider = snapshot_provider
@@ -331,14 +356,27 @@ class PredictorService:
                 }
             ]
         self.model_version = self.metadata.get("model_version", MODEL_VERSION)
-        # What-if history ships in bundle format v4; older bundles keep
-        # serving everything else with what-if unavailable.
-        if history_store is None and predictor is None:
+        # What-if history ships in bundle format v4 (T20) / v5 (+ODI);
+        # older bundles keep serving everything else with what-if
+        # unavailable for the missing format.
+        self.history_stores: dict[str, Any] = {}
+        if history_store is not None:
+            self.history_stores[history_store.match_format] = history_store
+        elif predictor is None:
             from cricket_predictor.whatif import HistoryStore
 
-            history_store = HistoryStore.load(self.bundle_dir)
-        self.history_store = history_store
-        self.metadata["whatif_available"] = history_store is not None
+            t20_store = HistoryStore.load(self.bundle_dir)
+            if t20_store is not None:
+                self.history_stores["T20"] = t20_store
+            odi_store = HistoryStore.load(self.bundle_dir, prefix="history_odi")
+            if odi_store is not None:
+                self.history_stores["ODI"] = odi_store
+        self.history_store = self.history_stores.get("T20")
+        self.metadata["whatif_available"] = bool(self.history_stores)
+        self.metadata["whatif_formats"] = sorted(self.history_stores)
+        self.metadata.setdefault(
+            "formats", sorted({r.get("format", "T20") for r in self._routes.values()})
+        )
         self._whatif_cache = _BoundedCache(32)
 
         self._ball_lock = threading.Lock()
@@ -367,17 +405,37 @@ class PredictorService:
     def supported_competitions(self) -> set[str]:
         return {c["competition_id"] for c in self.metadata.get("competitions", [])}
 
+    def competition_format(self, competition: str) -> str:
+        for entry in self.metadata.get("competitions", []):
+            if entry["competition_id"] == competition:
+                return entry.get("format", "T20")
+        from cricket_predictor.competitions import format_of
+
+        return format_of(competition)
+
     def _route(self, competition: str) -> dict[str, Any]:
         if competition not in self.supported_competitions:
             raise ValueError(
                 f"Competition {competition!r} is not supported by the served bundle "
                 f"(supported: {sorted(self.supported_competitions)})"
             )
+        if self.competition_format(competition) == "ODI":
+            if competition == "odi" and "odi_only" in self._routes:
+                return self._routes["odi_only"]
+            if "odi_pooled" in self._routes:
+                return self._routes["odi_pooled"]
+            raise ValueError(
+                f"Competition {competition!r} needs the ODI model, which is "
+                "not in the served bundle (needs bundle format v5)."
+            )
         if competition == "ipl" and "ipl" in self._routes:
             return self._routes["ipl"]
         if "pooled" in self._routes:
             return self._routes["pooled"]
         return self._routes["ipl"]
+
+    def _event_table_for(self, competition: str) -> EventTable:
+        return self.event_tables.get(self.competition_format(competition), self.event_table)
 
     def _squad_ids(self, team: str, competition: str = "ipl") -> list[str]:
         for entry in self.metadata.get("competitions", []):
@@ -416,6 +474,7 @@ class PredictorService:
         target_runs: int | None,
         season_start_year: int = 2025,
         bowling_plan: tuple[str | None, ...] | None = None,
+        innings_overs: float | None = None,
     ) -> InningsContext:
         route = self._route(competition)
         provider = route.get("snapshots") or self.snapshot_provider
@@ -427,8 +486,15 @@ class PredictorService:
             bowling_team,
             competition_id=competition,
         )
-        from cricket_predictor.competitions import rules_version_for
+        from cricket_predictor.competitions import (
+            FORMAT_MAX_BOWLER_OVERS,
+            FORMAT_OVERS,
+            rules_version_for,
+        )
 
+        match_format = route.get("format", "T20")
+        scheduled_overs = FORMAT_OVERS[match_format]
+        total_overs = innings_overs if innings_overs else scheduled_overs
         return InningsContext(
             batting_team=batting_team,
             bowling_team=bowling_team,
@@ -440,6 +506,10 @@ class PredictorService:
             season_start_year=season_start_year,
             innings_number=innings_number,
             target_runs=target_runs,
+            total_legal_balls=int(round(total_overs * 6)),
+            max_bowler_overs=FORMAT_MAX_BOWLER_OVERS[match_format],
+            match_format=match_format,
+            overs_per_innings=scheduled_overs,
             bowling_plan=bowling_plan,
             snapshot=bundle,
         )
@@ -488,10 +558,14 @@ class PredictorService:
             request["bowling_team"], [request["bowler_id"]], competition=competition
         )
         legal_balls = request["over"] * 6 + request["ball_in_over"]
+        from cricket_predictor.competitions import FORMAT_OVERS
+
+        scheduled = FORMAT_OVERS[route.get("format", "T20")]
         plan = None
         if legal_balls % 6 == 0:
             plan = tuple(
-                request["bowler_id"] if over == request["over"] else None for over in range(20)
+                request["bowler_id"] if over == request["over"] else None
+                for over in range(scheduled)
             )
         context = self._context(
             competition=competition,
@@ -503,6 +577,7 @@ class PredictorService:
             innings_number=request["innings_number"],
             target_runs=request.get("target_runs"),
             bowling_plan=plan,
+            innings_overs=request.get("innings_overs"),
         )
         initial = InitialState(
             score=request["score"],
@@ -556,6 +631,7 @@ class PredictorService:
             adjusted = adjust_probabilities(
                 np.broadcast_to(probabilities, (len(factors), len(OUTCOME_CLASSES))),
                 factors,
+                route.get("format", "T20"),
             )
             probabilities = weights @ adjusted
             probabilities = probabilities / probabilities.sum()
@@ -601,27 +677,37 @@ class PredictorService:
 
     @property
     def whatif_available(self) -> bool:
-        return self.history_store is not None
+        return bool(self.history_stores)
 
-    def _require_history(self) -> Any:
-        if self.history_store is None:
+    def _require_history(self, match_format: str = "T20") -> Any:
+        store = self.history_stores.get(match_format)
+        if store is None:
             raise LookupError(
-                "What-if history is not in this serving bundle (needs bundle "
-                "format v4); the rest of the app is unaffected."
+                f"What-if history for {match_format} is not in this serving "
+                "bundle (needs bundle format v4 for T20, v5 for ODI); the "
+                "rest of the app is unaffected."
             )
-        return self.history_store
+        return store
+
+    def _history_for_match(self, match_id: str) -> Any:
+        for store in self.history_stores.values():
+            if match_id in store.by_id:
+                return store
+        # Default error path names the T20 store requirement.
+        return self._require_history("T20")
 
     def whatif_search(self, **filters: Any) -> dict[str, Any]:
-        return self._require_history().search(**filters)
+        match_format = filters.pop("format", None) or "T20"
+        return self._require_history(match_format).search(**filters)
 
     def whatif_detail(self, match_id: str) -> dict[str, Any]:
-        return self._require_history().detail(match_id)
+        return self._history_for_match(match_id).detail(match_id)
 
     def whatif_parse(self, request: dict[str, Any]) -> dict[str, Any]:
         from cricket_predictor.whatif import parse_whatif_text
 
         return parse_whatif_text(
-            self._require_history(),
+            self._history_for_match(request["match_id"]),
             match_id=request["match_id"],
             innings_number=int(request.get("innings", 1)),
             branch_index=int(request.get("branch_index", 0)),
@@ -631,7 +717,7 @@ class PredictorService:
     def whatif_simulate(self, request: dict[str, Any]) -> dict[str, Any]:
         from cricket_predictor.whatif import run_whatif
 
-        store = self._require_history()
+        store = self._history_for_match(request["match_id"])
         key = _cache_key({"whatif": request})
         cached = self._whatif_cache.get(key)
         if cached is not None:
@@ -647,7 +733,7 @@ class PredictorService:
             result = run_whatif(
                 store,
                 route["sim"],
-                self.event_table,
+                self._event_table_for(store.matches[order]["competition"]),
                 match_id=request["match_id"],
                 innings_number=int(request.get("innings", 1)),
                 branch_index=int(request.get("branch_index", 0)),
@@ -679,11 +765,14 @@ class PredictorService:
         # Respect the caller's pool exactly: it is the attack being modelled.
         bowling_pool = list(dict.fromkeys(request["bowling_pool"]))
         legal_balls = request["over"] * 6 + request["ball_in_over"]
+        from cricket_predictor.competitions import FORMAT_OVERS
+
+        scheduled = FORMAT_OVERS[route.get("format", "T20")]
         plan = None
         if legal_balls % 6 == 0 and request.get("current_bowler_id"):
             plan = tuple(
                 request["current_bowler_id"] if over == request["over"] else None
-                for over in range(20)
+                for over in range(scheduled)
             )
         context = self._context(
             competition=competition,
@@ -695,6 +784,7 @@ class PredictorService:
             innings_number=request["innings_number"],
             target_runs=request.get("target_runs"),
             bowling_plan=plan,
+            innings_overs=request.get("innings_overs"),
         )
         striker_id = request.get("striker_id") or batting_order[0]
         non_striker_id = request.get("non_striker_id") or batting_order[1]
@@ -737,12 +827,13 @@ class PredictorService:
             if len(factors) != n_sims:
                 rng = np.random.default_rng(seed)
                 factors = factors[rng.integers(0, len(factors), size=n_sims)]
-            sim_predictor = FactorPredictor(route["sim"], factors)
+            sim_predictor = FactorPredictor(route["sim"], factors, route.get("format", "T20"))
         with self._sim_lock:
+            event_table = self._event_table_for(competition)
             result = simulate(
                 [context],
                 sim_predictor,
-                self.event_table,
+                event_table,
                 n_sims=n_sims,
                 seed=seed,
                 initial_states=[initial],
@@ -750,7 +841,7 @@ class PredictorService:
             over_result = simulate(
                 [context],
                 sim_predictor,
-                self.event_table,
+                event_table,
                 n_sims=n_sims,
                 seed=seed,
                 initial_states=[initial],
@@ -773,12 +864,14 @@ class PredictorService:
                         # Exact DP at the posterior-mean factor; it does
                         # not integrate over the full posterior.
                         mean_factor = np.asarray(latent_factors, dtype=np.float64).mean(axis=0)
-                        dp_predictor = FactorPredictor(route["sim"], mean_factor)
+                        dp_predictor = FactorPredictor(
+                            route["sim"], mean_factor, route.get("format", "T20")
+                        )
                     try:
                         candidate = chase_win_probability_exact(
                             context,
                             dp_predictor,
-                            self.event_table,
+                            event_table,
                             initial,
                             epsilon=self._dp_epsilon,
                             max_states=self._dp_max_states,
@@ -839,7 +932,13 @@ class PredictorService:
         return response
 
     def model_report(self) -> dict[str, Any]:
-        return MODEL_REPORT
+        from cricket_predictor.api.report_data import ODI_MODEL_REPORT
+
+        report = dict(MODEL_REPORT)
+        if "odi_pooled" in self._routes and ODI_MODEL_REPORT is not None:
+            report["odi"] = ODI_MODEL_REPORT
+            report["model_version"] = self.model_version
+        return report
 
 
 def _histogram(values: np.ndarray, bin_width: int) -> list[dict[str, Any]]:

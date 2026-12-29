@@ -2,11 +2,24 @@
 
 Milestone 1 built IPL only; Milestone 8 generalises to every men's T20
 competition in ``cricket_predictor.competitions`` (T20 internationals plus
-17 leagues). Only men's T20 documents are kept: women's, ODI/Test and
-100-ball documents in a mixed archive are excluded and counted in the build
+17 leagues); Milestone 12 adds men's ODI/List A (ODI internationals plus
+the domestic List A archives Cricsheet actually publishes -- see
+``competitions.ODI_COMPETITIONS``). Only men's documents of the
+competition's format are kept: women's, other-format and 100-ball
+documents in a mixed archive are excluded and counted in the build
 report. Matches appearing in more than one download are deduplicated by
 Cricsheet match ID (first competition in registry order wins; a duplicate
-with different teams/date is an error, not a silent merge).
+with different teams/date is an error, not a silent merge). For ODI/List A
+that ordering is what makes the broad one-day archive contribute only its
+associate-international remainder (``ola``).
+
+Inclusion rules (both formats): rain-shortened and DLS matches are kept
+(their deliveries are real; the chase target/overs are known at chase
+start), as are ties and no-results with deliveries. Super-over innings
+are flagged ``is_super_over`` and excluded downstream from features,
+training and simulation. Matches with no deliveries contribute no
+training rows. ``outcome_method`` (e.g. D/L) is stored for audit only and
+must never be used as a feature: it is only known after the fact.
 """
 
 from __future__ import annotations
@@ -25,8 +38,10 @@ from typing import Any
 import polars as pl
 
 from cricket_predictor.competitions import (
-    COMPETITION_BY_ID,
+    ALL_COMPETITION_BY_ID,
     COMPETITIONS,
+    ODI_COMPETITIONS,
+    Competition,
     rules_version_for,
 )
 from cricket_predictor.ingest.schemas import TABLE_SCHEMAS
@@ -36,6 +51,8 @@ IPL_ARCHIVE_NAME = "ipl_json.zip"
 SOURCE_MANIFEST_NAME = "source_manifest.json"
 T20_MANIFEST_NAME = "t20_source_manifest.json"
 T20_RAW_SUBDIR = "t20"
+ODI_MANIFEST_NAME = "odi_source_manifest.json"
+ODI_RAW_SUBDIR = "odi"
 COMPETITION = "Indian Premier League"
 
 
@@ -147,23 +164,49 @@ def download_t20_archives(
     *,
     timeout_seconds: int = 120,
 ) -> dict[str, Any]:
-    """Download every pooled men's T20 Cricsheet archive + checksum manifest.
+    """Download every pooled men's T20 Cricsheet archive + checksum manifest."""
 
-    Archives land in ``<destination_dir>/t20/`` (gitignored); the manifest
-    records URL, SHA-256 and size per competition.
+    return _download_archives(
+        COMPETITIONS, destination_dir, T20_RAW_SUBDIR, T20_MANIFEST_NAME, timeout_seconds
+    )
+
+
+def download_odi_archives(
+    destination_dir: str | Path = "data/raw",
+    *,
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    """Download every men's ODI/List A Cricsheet archive + checksum manifest."""
+
+    return _download_archives(
+        ODI_COMPETITIONS, destination_dir, ODI_RAW_SUBDIR, ODI_MANIFEST_NAME, timeout_seconds
+    )
+
+
+def _download_archives(
+    competitions: Sequence[Competition],
+    destination_dir: str | Path,
+    subdir: str,
+    manifest_name: str,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    """Download competition archives into ``<destination_dir>/<subdir>/``.
+
+    Archives are gitignored; the manifest records URL, SHA-256 and size
+    per competition.
     """
 
-    destination = Path(destination_dir) / T20_RAW_SUBDIR
+    destination = Path(destination_dir) / subdir
     destination.mkdir(parents=True, exist_ok=True)
     entries = []
-    for competition in COMPETITIONS:
+    for competition in competitions:
         archive_path = destination / competition.archive
         result = _download_archive(competition.url, archive_path, timeout_seconds)
         entries.append(
             {
                 "competition_id": competition.competition_id,
                 "competition": competition.name,
-                "format": "T20",
+                "format": competition.format,
                 "gender": "male",
                 "url": competition.url,
                 "archive": competition.archive,
@@ -177,7 +220,7 @@ def download_t20_archives(
         "downloaded_at_utc": datetime.now(UTC).isoformat(),
         "competitions": entries,
     }
-    manifest_path = Path(destination_dir) / T20_MANIFEST_NAME
+    manifest_path = Path(destination_dir) / manifest_name
     manifest_path.write_text(
         json.dumps(manifest_data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -309,14 +352,30 @@ def build_t20_tables(
     return build_tables(sources)
 
 
+def build_odi_tables(
+    raw_dir: str | Path = "data/raw",
+) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
+    """Flatten every men's ODI/List A archive under ``<raw_dir>/odi``."""
+
+    base = Path(raw_dir) / ODI_RAW_SUBDIR
+    sources = [(c.competition_id, base / c.archive) for c in ODI_COMPETITIONS]
+    missing = [str(path) for _cid, path in sources if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing Cricsheet archives {missing}; run download-odi first")
+    return build_tables(sources)
+
+
 def build_tables(
     sources: Sequence[tuple[str, str | Path]],
 ) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
     """Flatten (competition_id, archive) sources into canonical tables.
 
-    Men's T20 documents only. Duplicate match IDs across downloads are
-    skipped (counted); a duplicate whose teams/date disagree raises.
-    Returns (tables, build report with per-competition audit counts).
+    Men's documents of each competition's format only (Cricsheet
+    ``match_type`` T20 for T20 competitions; ODI or ODM for ODI/List A,
+    stored canonically as format ``ODI``). Duplicate match IDs across
+    downloads are skipped (counted); a duplicate whose teams/date
+    disagree raises. Returns (tables, build report with per-competition
+    audit counts).
     """
 
     match_rows: list[dict[str, Any]] = []
@@ -339,7 +398,7 @@ def build_tables(
         for source_file, document in _iter_match_documents(source)
     )
     for competition_id, source_file, document in documents:
-        competition = COMPETITION_BY_ID[competition_id]
+        competition = ALL_COMPETITION_BY_ID[competition_id]
         comp_stats = per_competition[competition_id]
         comp_stats["documents"] += 1
         info = document["info"]
@@ -352,16 +411,19 @@ def build_tables(
         if gender != "male":
             comp_stats["excluded_gender"] += 1
             continue
-        if match_format != "T20":
+        expected_types = {"T20"} if competition.format == "T20" else {"ODI", "ODM"}
+        if match_format not in expected_types:
             comp_stats["excluded_format"] += 1
             continue
+        # Canonical format is the competition's format (ODM -> ODI).
+        match_format = competition.format
         overs_field = _as_int(info.get("overs"))
-        if overs_field == 50:
+        if competition.format == "T20" and overs_field == 50:
             # A handful of T20I documents carry overs=50 although every
             # innings is 20 overs; normalise rather than poison total-balls
             # features. Counted here for the audit trail.
             comp_stats["overs_field_normalised_to_20"] += 1
-        elif overs_field not in (None, 20):
+        elif overs_field not in (None, competition.overs_per_innings):
             comp_stats["excluded_overs"] += 1
             continue
         if _as_int(info.get("balls_per_over")) not in (None, 6):
@@ -407,6 +469,20 @@ def build_tables(
 
         outcome = info.get("outcome", {})
         outcome_by = outcome.get("by", {}) if isinstance(outcome, dict) else {}
+        # Audit-only counters (never features): DLS, ties, no-results,
+        # super overs and shortened chases.
+        if isinstance(outcome, dict) and outcome.get("method"):
+            comp_stats[f"outcome_method_{outcome['method']}"] += 1
+        if isinstance(outcome, dict) and outcome.get("result"):
+            comp_stats[f"outcome_result_{outcome['result']}"] += 1
+        innings_docs = document.get("innings", [])
+        comp_stats[f"innings_count_{len(innings_docs)}"] += 1
+        if any(inn.get("super_over") for inn in innings_docs):
+            comp_stats["matches_with_super_over"] += 1
+        for inn in innings_docs:
+            target_overs = (inn.get("target") or {}).get("overs")
+            if target_overs is not None and float(target_overs) < competition.overs_per_innings:
+                comp_stats["shortened_chase_innings"] += 1
         player_of_match_names = list(info.get("player_of_match", []))
         event = info.get("event", {})
         toss = info.get("toss", {})
@@ -424,7 +500,7 @@ def build_tables(
                 "event_name": event.get("name"),
                 "event_match_number": _as_int(event.get("match_number")),
                 "team_type": info.get("team_type"),
-                "overs_per_innings": 20,
+                "overs_per_innings": competition.overs_per_innings,
                 "balls_per_over": _as_int(info.get("balls_per_over")),
                 "venue_id": venue_id,
                 "venue_name": venue_name,
@@ -715,10 +791,10 @@ def validate_tables(
             _require(tables[table][column].null_count() == 0, f"{table}.{column} must not be null")
 
     _require(
-        set(matches["competition_id"].unique()) <= set(COMPETITION_BY_ID),
+        set(matches["competition_id"].unique()) <= set(ALL_COMPETITION_BY_ID),
         "Unexpected competition_id value",
     )
-    _require(set(matches["format"].unique()) <= {"T20"}, "Matches must have T20 format")
+    _require(set(matches["format"].unique()) <= {"T20", "ODI"}, "Matches must have T20/ODI format")
     _require(set(matches["gender"].unique()) <= {"male", "female"}, "Unexpected gender value")
     _require(
         set(matches["toss_decision"].drop_nulls().unique()) <= {"bat", "field"},

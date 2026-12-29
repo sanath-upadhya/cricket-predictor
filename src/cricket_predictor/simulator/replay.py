@@ -8,10 +8,11 @@ the default policy). Snapshots are as of each match date. The 2026 final
 test season is filtered out of every table load and never touched.
 
 Eligibility (defined before looking at coverage): first innings that
-completed 120 legal balls or were all out, and chases scheduled for the
-full 20 overs. Rain-truncated innings are excluded because simulating a
-full innings against a truncated actual total would measure the weather,
-not the model. That excludes 4 of 146 innings in 2025.
+completed the full allocation (120 legal balls T20, 300 ODI) or were
+all out, and chases scheduled for the full overs. Rain-truncated /
+DLS-revised innings are excluded because simulating a full innings
+against a truncated actual total would measure the weather, not the
+model.
 
 Gate: 80% innings-total intervals (10th-90th percentile of simulations)
 should cover roughly 80% of held-out innings. "Roughly" is read against
@@ -34,6 +35,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from cricket_predictor.competitions import FORMAT_MAX_BOWLER_OVERS, FORMAT_OVERS, format_of
 from cricket_predictor.evaluation.metrics import encode_outcomes
 from cricket_predictor.features.build import FEATURE_COLUMNS
 from cricket_predictor.models.neural import build_sequences
@@ -131,10 +133,12 @@ def build_replay_innings(
             wickets = sum(r["wicket_count"] for r in rows)
             target = rows[0]["target_runs"] if innings_index == 2 else None
             target_overs = rows[0]["target_overs"] if innings_index == 2 else None
+            match_format = match.get("format") or format_of(match.get("competition_id") or "ipl")
+            scheduled_overs = FORMAT_OVERS[match_format]
             if eligible_only:
-                if innings_index == 1 and not (legal == 120 or wickets == 10):
+                if innings_index == 1 and not (legal == scheduled_overs * 6 or wickets == 10):
                     continue
-                if innings_index == 2 and target_overs != 20:
+                if innings_index == 2 and target_overs != scheduled_overs:
                     continue
             batting_team = rows[0]["innings_team"]
             bowling_team = rows[0]["bowling_team"]
@@ -144,6 +148,10 @@ def build_replay_innings(
                     if player_id not in order:
                         order.append(player_id)
             actual_order_length = len(order)
+            if actual_order_length > 11:
+                # Substitute/concussion replacement batted: the engine
+                # models a fixed XI, so the innings is not replayable.
+                continue
             squad = (
                 match["team_1_player_ids"]
                 if batting_team == match["team_1"]
@@ -152,7 +160,7 @@ def build_replay_innings(
             order_full = (order + [p for p in squad if p not in order])[:11]
             pool: list[str] = []
             plan: list[str | None] = []
-            for over in range(20):
+            for over in range(scheduled_overs):
                 over_rows = [r for r in rows if r["over_index"] == over]
                 plan.append(over_rows[0]["bowler_id"] if over_rows else None)
                 for row in over_rows:
@@ -181,7 +189,9 @@ def build_replay_innings(
                 batting_team_won_toss=match["toss_winner"] == batting_team,
                 innings_number=innings_index,
                 target_runs=target,
-                total_legal_balls=120,
+                total_legal_balls=scheduled_overs * 6,
+                max_bowler_overs=FORMAT_MAX_BOWLER_OVERS[match_format],
+                match_format=match_format,
                 bowling_plan=tuple(plan),
                 bowler_priority=tuple(pool_full),
                 match_id=match["match_id"],
@@ -339,6 +349,23 @@ def validate_assembler(
         ):
             active = np.array([0])
             state.ensure_bowler(active)
+            actual_bowler = bowler_index[delivery["bowler_id"]]
+            if state.bowler_idx[0] != actual_bowler:
+                # Mid-over bowler change (injury/illness): the oracle
+                # plan names the over's first bowler, so point the
+                # state at the actual bowler with spell bookkeeping.
+                over = int(state.legal_balls[0]) // 6
+                last_over = int(state.bowler_last_over[0, actual_bowler])
+                if last_over < 0:
+                    state.bowler_overs_since[0, actual_bowler] = -1
+                    state.bowler_spell_legal[0, actual_bowler] = 0
+                else:
+                    gap = over - last_over
+                    state.bowler_overs_since[0, actual_bowler] = gap - 1
+                    if gap > 2:
+                        state.bowler_spell_legal[0, actual_bowler] = 0
+                state.bowler_last_over[0, actual_bowler] = over
+                state.bowler_idx[0] = actual_bowler
             assembled = assembler.assemble(state, active)
             rows_checked += 1
             for column in FEATURE_COLUMNS:
@@ -434,8 +461,6 @@ def validate_assembler(
                 "non_striker_dismissed": int(non_striker_dismissed),
                 "crossed": int(crossed),
             }
-            # The state machine's bowler must be the actual bowler; the
-            # oracle plan guarantees this, but assert via the index.
             assert state.bowler_idx[0] == bowler_index[delivery["bowler_id"]]
             classes = encode_outcomes([feature_row["label_outcome_class"]])
             state.apply_events(

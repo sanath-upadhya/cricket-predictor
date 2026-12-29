@@ -45,7 +45,12 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from cricket_predictor.competitions import COMPETITIONS, competition_name
+from cricket_predictor.competitions import (
+    ALL_COMPETITIONS,
+    FORMAT_OVERS,
+    competition_name,
+    format_of,
+)
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
 from cricket_predictor.simulator.particle_filter import (
     ParticleFilter,
@@ -160,9 +165,12 @@ def _is_ipl(competition: str, description: str = "") -> bool:
 def detect_competition(competition: str, description: str = "") -> str | None:
     """Map feed series/match text to a canonical competition_id, or None.
 
-    Women's and 100-ball competitions deliberately return None (separate
-    models later); alias matching uses word boundaries so e.g. "IPL" does
-    not fire inside other words.
+    Women's, youth and 100-ball competitions deliberately return None
+    (separate models later / out of scope); alias matching uses word
+    boundaries so e.g. "IPL" does not fire inside other words. Men's
+    T20 and ODI/List A competitions are both recognised; the format
+    hint in the text breaks ties (e.g. Asia Cup is T20 in some years,
+    ODI in others).
     """
 
     text = f"{competition} {description}".lower().replace("-", " ")
@@ -174,10 +182,15 @@ def detect_competition(competition: str, description: str = "") -> str | None:
         text,
     ):
         return None
-    # Asia Cup is a men's T20 international tournament only in T20 years.
-    if "asia cup" in text and ("t20" in text or "twenty20" in text):
-        return "t20i"
-    for entry in COMPETITIONS:
+    # Asia Cup alternates formats by year.
+    if "asia cup" in text:
+        return "t20i" if ("t20" in text or "twenty20" in text) else "odi"
+    hint = _format_hint(competition, description)
+    ordered = sorted(
+        ALL_COMPETITIONS,
+        key=lambda entry: 0 if entry.format == hint else 1,
+    )
+    for entry in ordered:
         for alias in entry.feed_aliases:
             alias = alias.replace("-", " ")
             if re.search(rf"\b{re.escape(alias)}\b", text):
@@ -207,10 +220,16 @@ def predictions_reason(match: dict[str, Any]) -> tuple[bool, str]:
         return (
             False,
             "Predictions are not available for this competition yet "
-            "(supported: men's T20 leagues and men's T20 internationals).",
+            "(supported: men's T20 leagues/internationals and men's "
+            "ODI/List A competitions in the served bundle).",
         )
-    if match.get("format") not in (None, "", "T20", "unknown"):
-        return False, "Predictions are only available for men's T20 matches."
+    feed_format = match.get("format")
+    if feed_format not in (None, "", "unknown") and feed_format != format_of(competition_id):
+        return (
+            False,
+            f"Feed format ({feed_format}) does not match the recognised "
+            f"competition ({competition_name(competition_id)}); score only.",
+        )
     return True, ""
 
 
@@ -710,6 +729,10 @@ class NameMapper:
 # --- prediction glue -----------------------------------------------------
 
 LIVE_SIMS = int(os.environ.get("CRICKET_LIVE_SIMS", "1500"))
+# 50-over simulations cost ~2.5x the balls of T20; unless the operator
+# set CRICKET_LIVE_SIMS explicitly, ODI live predictions use fewer sims
+# (results are cached per state, so this bounds first-load latency).
+LIVE_SIMS_ODI = LIVE_SIMS if "CRICKET_LIVE_SIMS" in os.environ else min(LIVE_SIMS, 800)
 
 
 # --- Particle-filter registry (Milestone 10) --------------------------------
@@ -724,8 +747,9 @@ LIVE_SIMS = int(os.environ.get("CRICKET_LIVE_SIMS", "1500"))
 
 
 class _FilterEntry:
-    def __init__(self, n_particles: int) -> None:
-        self.filter = ParticleFilter(n_particles=n_particles)
+    def __init__(self, n_particles: int, match_format: str = "T20") -> None:
+        self.match_format = match_format
+        self.filter = ParticleFilter(n_particles=n_particles, match_format=match_format)
         self.last_state: dict[str, Any] | None = None
         self.last_static: list[float] | None = None
         self.updated_at = time.monotonic()
@@ -737,7 +761,7 @@ _FILTER_TTL_SECONDS = 6 * 3600
 _FILTER_MAX_ENTRIES = 64
 
 
-def _filter_entry(match_id: str) -> _FilterEntry:
+def _filter_entry(match_id: str, match_format: str = "T20") -> _FilterEntry:
     now = time.monotonic()
     with _FILTER_LOCK:
         stale = [k for k, v in _FILTER_REGISTRY.items() if now - v.updated_at > _FILTER_TTL_SECONDS]
@@ -748,7 +772,10 @@ def _filter_entry(match_id: str) -> _FilterEntry:
             if len(_FILTER_REGISTRY) >= _FILTER_MAX_ENTRIES:
                 oldest = min(_FILTER_REGISTRY, key=lambda k: _FILTER_REGISTRY[k].updated_at)
                 del _FILTER_REGISTRY[oldest]
-            entry = _FilterEntry(particle_count())
+            entry = _FilterEntry(particle_count(), match_format)
+            _FILTER_REGISTRY[match_id] = entry
+        elif entry.match_format != match_format:
+            entry = _FilterEntry(particle_count(), match_format)
             _FILTER_REGISTRY[match_id] = entry
         entry.updated_at = now
         return entry
@@ -807,7 +834,7 @@ def live_predictions(
     *,
     n_sims: int = LIVE_SIMS,
 ) -> dict[str, Any]:
-    """Next-ball + simulation summary for a supported men's T20 live state.
+    """Next-ball + simulation summary for a supported live state (T20/ODI).
 
     Returns a dict with ``available`` False and a reason when the state
     is incomplete (e.g. between innings, striker unknown); the caller
@@ -824,7 +851,14 @@ def live_predictions(
         }
     if innings.get("number", 1) > 2:
         return {"available": False, "reason": "Super over: predictions not available."}
-    if innings["wickets"] >= 10 or innings["legal_balls"] >= 120:
+    competition_id_early = match.get("competition_id") or ("ipl" if match.get("is_ipl") else None)
+    match_format = format_of(competition_id_early) if competition_id_early else "T20"
+    if match_format == "ODI":
+        n_sims = min(n_sims, LIVE_SIMS_ODI)
+    total_balls = FORMAT_OVERS[match_format] * 6
+    if innings.get("target_overs"):
+        total_balls = int(round(float(innings["target_overs"]) * 6))
+    if innings["wickets"] >= 10 or innings["legal_balls"] >= total_balls:
         return {"available": False, "reason": "Innings complete."}
     if innings["target_runs"] and innings["score"] >= innings["target_runs"]:
         return {"available": False, "reason": "Target reached."}
@@ -899,14 +933,16 @@ def live_predictions(
         "score": innings["score"],
         "wickets": innings["wickets"],
         "target_runs": innings["target_runs"],
+        "innings_overs": innings.get("target_overs"),
     }
     conditions = None
     latent_next: dict[str, Any] = {}
     latent_sim: dict[str, Any] = {}
     filter_entry = None
-    if particle_filter_enabled():
+    if particle_filter_enabled(match_format):
         filter_entry = _filter_entry(
-            str(match.get("id") or f"{state['batting_team']}-{state['bowling_team']}")
+            str(match.get("id") or f"{state['batting_team']}-{state['bowling_team']}"),
+            match_format,
         )
         current_state = {
             "innings_number": state["innings_number"],
