@@ -160,30 +160,73 @@ function validCompetition(metadata: Metadata, id: string): string {
     : competitionsOf(metadata)[0].competition_id;
 }
 
-// --- Shareable URL state -------------------------------------------------
-// Inputs live in the query string (prefixed per screen) so a scenario can
-// be bookmarked/shared. Unknown/invalid values fall back to defaults.
+// --- Session state & on-demand shareable links --------------------------
+// Form inputs persist in sessionStorage so the browser URL stays clean
+// (?screen=matchup). Incoming shared URLs still hydrate initial state, and
+// "Copy share link" generates a full URL on demand.
 function urlParams(): URLSearchParams {
   return new URLSearchParams(window.location.search);
 }
 
-function paramStr(params: URLSearchParams, key: string, fallback: string): string {
-  return params.get(key) ?? fallback;
+function readSession(storageKey: string): Record<string, string | number> {
+  try {
+    const raw = window.sessionStorage.getItem(storageKey);
+    return raw ? (JSON.parse(raw) as Record<string, string | number>) : {};
+  } catch {
+    return {};
+  }
 }
 
-function paramNum(params: URLSearchParams, key: string, fallback: number): number {
+function writeSession(
+  screen: Screen,
+  storageKey: string,
+  entries: Record<string, string | number>,
+) {
+  try {
+    window.sessionStorage.setItem(storageKey, JSON.stringify(entries));
+  } catch {
+    /* ignore storage quota/privacy mode errors */
+  }
+  const current = urlParams().get("screen");
+  if (current !== screen || window.location.search !== `?screen=${screen}`) {
+    window.history.replaceState(null, "", `?screen=${screen}`);
+  }
+}
+
+function paramStr(
+  params: URLSearchParams,
+  stored: Record<string, string | number>,
+  key: string,
+  fallback: string,
+): string {
+  const fromUrl = params.get(key);
+  if (fromUrl !== null) return fromUrl;
+  const fromStore = stored[key];
+  return typeof fromStore === "string" ? fromStore : fallback;
+}
+
+function paramNum(
+  params: URLSearchParams,
+  stored: Record<string, string | number>,
+  key: string,
+  fallback: number,
+): number {
   const raw = params.get(key);
-  const value = raw === null ? NaN : Number(raw);
-  return Number.isFinite(value) ? value : fallback;
+  if (raw !== null) {
+    const value = Number(raw);
+    if (Number.isFinite(value)) return value;
+  }
+  const fromStore = stored[key];
+  if (typeof fromStore === "number" && Number.isFinite(fromStore)) return fromStore;
+  return fallback;
 }
 
-function writeUrl(screen: Screen, entries: Record<string, string | number>) {
-  const params = urlParams();
-  params.set("screen", screen);
+function buildShareUrl(screen: Screen, entries: Record<string, string | number>): string {
+  const params = new URLSearchParams({ screen });
   for (const [key, value] of Object.entries(entries)) {
     params.set(key, String(value));
   }
-  window.history.replaceState(null, "", `?${params.toString()}`);
+  return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
 }
 
 function Field(props: { label: string; hint?: string; children: React.ReactNode }) {
@@ -209,7 +252,20 @@ function Help(props: { title: string; children: React.ReactNode }) {
 
 function PresetBar(props: {
   presets: { label: string; apply: () => void }[];
+  getShareUrl?: () => string;
 }) {
+  const [copied, setCopied] = useState(false);
+  const copyShare = async () => {
+    if (!props.getShareUrl) return;
+    const url = props.getShareUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      window.prompt("Copy this scenario link:", url);
+    }
+  };
   return (
     <div className="presets" aria-label="Scenario presets">
       <span className="presets-label">Try:</span>
@@ -218,6 +274,11 @@ function PresetBar(props: {
           {preset.label}
         </button>
       ))}
+      {props.getShareUrl && (
+        <button type="button" className="share-btn" onClick={copyShare}>
+          {copied ? "Link copied!" : "Copy share link"}
+        </button>
+      )}
     </div>
   );
 }
@@ -635,52 +696,58 @@ function validVenue(
 
 function MatchupLab({ metadata }: { metadata: Metadata }) {
   const params = useMemo(urlParams, []);
+  const stored = useMemo(() => readSession("cp_matchup_state"), []);
   const [competition, setCompetitionState] = useState(() =>
-    validCompetition(metadata, paramStr(params, "m_comp", "ipl")),
+    validCompetition(metadata, paramStr(params, stored, "m_comp", "ipl")),
   );
   const defaults = useMemo(
     () => useDefaults(metadata, competition),
     [metadata, competition],
   );
   const [battingTeam, setBattingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "m_bat", defaults.batting.name), defaults.batting.name, competition),
+    validTeam(metadata, paramStr(params, stored, "m_bat", defaults.batting.name), defaults.batting.name, competition),
   );
   const [bowlingTeam, setBowlingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "m_bowl", defaults.bowling.name), defaults.bowling.name, competition),
+    validTeam(metadata, paramStr(params, stored, "m_bowl", defaults.bowling.name), defaults.bowling.name, competition),
   );
   const [venueId, setVenueId] = useState(() =>
-    validVenue(metadata, paramStr(params, "m_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
+    validVenue(metadata, paramStr(params, stored, "m_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
   );
   const [striker, setStriker] = useState(() =>
-    validPlayer(metadata, paramStr(params, "m_striker", defaults.batters[0].player_id), defaults.batters[0].player_id),
+    validPlayer(metadata, paramStr(params, stored, "m_striker", defaults.batters[0].player_id), defaults.batters[0].player_id),
   );
   const [nonStriker, setNonStriker] = useState(() =>
-    validPlayer(metadata, paramStr(params, "m_nonstriker", defaults.batters[1].player_id), defaults.batters[1].player_id),
+    validPlayer(metadata, paramStr(params, stored, "m_nonstriker", defaults.batters[1].player_id), defaults.batters[1].player_id),
   );
   const [bowler, setBowler] = useState(() =>
-    validPlayer(metadata, paramStr(params, "m_bowler", defaults.bowlers[0].player_id), defaults.bowlers[0].player_id),
+    validPlayer(metadata, paramStr(params, stored, "m_bowler", defaults.bowlers[0].player_id), defaults.bowlers[0].player_id),
   );
   const [state, setState] = useState<MatchState>({
-    innings: paramNum(params, "m_innings", 1) === 2 ? 2 : 1,
-    over: paramNum(params, "m_over", 6),
-    ball: paramNum(params, "m_ball", 0),
-    score: paramNum(params, "m_score", 58),
-    wickets: paramNum(params, "m_wickets", 1),
-    target: paramNum(params, "m_target", 181),
+    innings: paramNum(params, stored, "m_innings", 1) === 2 ? 2 : 1,
+    over: paramNum(params, stored, "m_over", 6),
+    ball: paramNum(params, stored, "m_ball", 0),
+    score: paramNum(params, stored, "m_score", 58),
+    wickets: paramNum(params, stored, "m_wickets", 1),
+    target: paramNum(params, stored, "m_target", 181),
   });
-  const [strikerRuns, setStrikerRuns] = useState(() => paramNum(params, "m_sruns", 34));
-  const [strikerBalls, setStrikerBalls] = useState(() => paramNum(params, "m_sballs", 21));
+  const [strikerRuns, setStrikerRuns] = useState(() => paramNum(params, stored, "m_sruns", 34));
+  const [strikerBalls, setStrikerBalls] = useState(() => paramNum(params, stored, "m_sballs", 21));
   const patch = (p: Partial<MatchState>) => setState((s) => ({ ...s, ...p }));
 
-  useEffect(() => {
-    writeUrl("matchup", {
+  const snapshotEntries = useMemo(
+    () => ({
       m_comp: competition, m_bat: battingTeam, m_bowl: bowlingTeam, m_venue: venueId,
       m_striker: striker, m_nonstriker: nonStriker, m_bowler: bowler,
       m_innings: state.innings, m_over: state.over, m_ball: state.ball,
       m_score: state.score, m_wickets: state.wickets, m_target: state.target,
       m_sruns: strikerRuns, m_sballs: strikerBalls,
-    });
-  }, [competition, battingTeam, bowlingTeam, venueId, striker, nonStriker, bowler, state, strikerRuns, strikerBalls]);
+    }),
+    [competition, battingTeam, bowlingTeam, venueId, striker, nonStriker, bowler, state, strikerRuns, strikerBalls],
+  );
+
+  useEffect(() => {
+    writeSession("matchup", "cp_matchup_state", snapshotEntries);
+  }, [snapshotEntries]);
 
   const errors = stateErrors(battingTeam, bowlingTeam, state);
   if (striker === nonStriker) errors.push("Striker and non-striker must be different players.");
@@ -747,10 +814,10 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         What happens on the <strong>next ball</strong> of this matchup? Pick the
         teams, players and match state — or start from a preset — and get the
         full probability distribution over outcomes. Player form and career
-        snapshots are as of the end of 2025 across men's T20. Your inputs are in the URL,
-        so you can share a scenario by copying the link.
+        snapshots are as of the end of 2025 across men's T20. Use{" "}
+        <strong>Copy share link</strong> to share a scenario.
       </p>
-      <PresetBar presets={presets} />
+      <PresetBar presets={presets} getShareUrl={() => buildShareUrl("matchup", snapshotEntries)} />
       <div className="grid">
         <div className="card form form-card">
           <TeamVenueFields
@@ -901,44 +968,50 @@ function WinGauge(props: { win: number; tie: number; loss: number; battingTeam: 
 
 function Simulator({ metadata }: { metadata: Metadata }) {
   const params = useMemo(urlParams, []);
+  const stored = useMemo(() => readSession("cp_simulator_state"), []);
   const [competition, setCompetitionState] = useState(() =>
-    validCompetition(metadata, paramStr(params, "s_comp", "ipl")),
+    validCompetition(metadata, paramStr(params, stored, "s_comp", "ipl")),
   );
   const defaults = useMemo(
     () => useDefaults(metadata, competition),
     [metadata, competition],
   );
   const [battingTeam, setBattingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "s_bat", defaults.batting.name), defaults.batting.name, competition),
+    validTeam(metadata, paramStr(params, stored, "s_bat", defaults.batting.name), defaults.batting.name, competition),
   );
   const [bowlingTeam, setBowlingTeam] = useState(() =>
-    validTeam(metadata, paramStr(params, "s_bowl", defaults.bowling.name), defaults.bowling.name, competition),
+    validTeam(metadata, paramStr(params, stored, "s_bowl", defaults.bowling.name), defaults.bowling.name, competition),
   );
   const [venueId, setVenueId] = useState(() =>
-    validVenue(metadata, paramStr(params, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
+    validVenue(metadata, paramStr(params, stored, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
   );
   const [state, setState] = useState<MatchState>({
-    innings: paramNum(params, "s_innings", 2) === 1 ? 1 : 2,
-    over: paramNum(params, "s_over", 10),
-    ball: paramNum(params, "s_ball", 0),
-    score: paramNum(params, "s_score", 92),
-    wickets: paramNum(params, "s_wickets", 2),
-    target: paramNum(params, "s_target", 181),
+    innings: paramNum(params, stored, "s_innings", 2) === 1 ? 1 : 2,
+    over: paramNum(params, stored, "s_over", 10),
+    ball: paramNum(params, stored, "s_ball", 0),
+    score: paramNum(params, stored, "s_score", 92),
+    wickets: paramNum(params, stored, "s_wickets", 2),
+    target: paramNum(params, stored, "s_target", 181),
   });
   const [nSims, setNSims] = useState(() => {
-    const n = paramNum(params, "s_sims", metadata.default_sims);
+    const n = paramNum(params, stored, "s_sims", metadata.default_sims);
     return [500, 1000, 2000, 5000].includes(n) ? n : metadata.default_sims;
   });
   const patch = (p: Partial<MatchState>) => setState((s) => ({ ...s, ...p }));
 
-  useEffect(() => {
-    writeUrl("simulator", {
+  const snapshotEntries = useMemo(
+    () => ({
       s_comp: competition, s_bat: battingTeam, s_bowl: bowlingTeam, s_venue: venueId,
       s_innings: state.innings, s_over: state.over, s_ball: state.ball,
       s_score: state.score, s_wickets: state.wickets, s_target: state.target,
       s_sims: nSims,
-    });
-  }, [competition, battingTeam, bowlingTeam, venueId, state, nSims]);
+    }),
+    [competition, battingTeam, bowlingTeam, venueId, state, nSims],
+  );
+
+  useEffect(() => {
+    writeSession("simulator", "cp_simulator_state", snapshotEntries);
+  }, [snapshotEntries]);
 
   const errors = stateErrors(battingTeam, bowlingTeam, state);
 
@@ -1007,11 +1080,12 @@ function Simulator({ metadata }: { metadata: Metadata }) {
         Plays out the rest of the innings <strong>thousands of times</strong>{" "}
         ball by ball and reports the spread of outcomes — median total, an 80%
         interval, and win/tie/loss chances in a chase. Uses each team&apos;s
-        most recent XI (end of 2025). Inputs are in the URL for sharing.
+        most recent XI (end of 2025). Use <strong>Copy share link</strong> to
+        share a scenario.
       </p>
-      <PresetBar presets={presets} />
+      <PresetBar presets={presets} getShareUrl={() => buildShareUrl("simulator", snapshotEntries)} />
       <div className="grid">
-        <div className="card form">
+        <div className="card form form-card">
           <TeamVenueFields
             metadata={metadata}
             competition={competition}
@@ -1577,9 +1651,7 @@ export default function App() {
   const metadataQuery = useQuery({ queryKey: ["metadata"], queryFn: fetchMetadata });
   const selectScreen = (next: Screen) => {
     setScreen(next);
-    const params = urlParams();
-    params.set("screen", next);
-    window.history.replaceState(null, "", `?${params.toString()}`);
+    window.history.replaceState(null, "", `?screen=${next}`);
   };
   return (
     <div className="app">
