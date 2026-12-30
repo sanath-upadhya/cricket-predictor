@@ -171,7 +171,7 @@ SEQUENCE_NUMERIC_FEATURES: tuple[str, ...] = (
 
 def _factorize(values: list) -> np.ndarray:
     codes: dict = {}
-    out = np.empty(len(values), dtype=np.int64)
+    out = np.empty(len(values), dtype=np.int32)
     for i, value in enumerate(values):
         out[i] = codes.setdefault(value, len(codes))
     return out
@@ -188,21 +188,59 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
     Arrays are returned aligned to the input frame's row order.
     """
     n_rows = df.height
-    match_codes = _factorize(df["match_id"].to_list())
-    innings = df["innings_index"].to_numpy().astype(np.int64)
-    delivery_index = df["delivery_index_in_innings"].to_numpy().astype(np.int64)
-    order = np.lexsort((delivery_index, innings, match_codes))
 
-    outcome = encode_outcomes(df["label_outcome_class"].to_list())[order]
-    runs = df["label_runs_total"].to_numpy().astype(np.float64)[order]
-    wicket = df["label_wicket"].cast(pl.Float64).to_numpy()[order]
-    legal = df["label_is_legal"].cast(pl.Float64).to_numpy()[order]
-    striker = _factorize(df["striker_id"].to_list())[order]
-    bowler = _factorize(df["bowler_id"].to_list())[order]
-    phases = df["phase"].to_list()
+    def codes(column: str) -> tuple[np.ndarray, list[str]]:
+        """Integer codes + category labels without materialising strings.
+
+        At multi-day scale (5.1M rows) ``to_list()`` on string columns
+        OOMs the VM; categorical physical codes are equivalent for
+        grouping/equality, which is all sequences need.
+        """
+        series = df[column]
+        if series.dtype == pl.Categorical:
+            # Global string cache: dtype categories span every string
+            # column, so derive this column's mapping from its uniques.
+            pairs = (
+                pl.DataFrame({"value": series, "code": series.to_physical()}).unique().sort("code")
+            )
+            categories = [str(v) for v in pairs["value"].to_list()]
+            codes_by_value = dict(zip(categories, pairs["code"].to_list(), strict=True))
+            remap = {code: i for i, code in enumerate(pairs["code"].to_list())}
+            physical = series.to_physical().to_numpy().astype(np.int32)
+            lut = np.zeros(int(physical.max()) + 1 if len(physical) else 0, dtype=np.int32)
+            for code, index in remap.items():
+                lut[code] = index
+            _ = codes_by_value
+            return lut[physical], categories
+        values = [str(v) for v in series.to_list()]
+        categories = sorted(set(values))
+        index = {value: i for i, value in enumerate(categories)}
+        return np.array([index[v] for v in values], dtype=np.int32), categories
+
+    match_codes, _ = codes("match_id")
+    innings = df["innings_index"].to_numpy().astype(np.int32)
+    delivery_index = df["delivery_index_in_innings"].to_numpy().astype(np.int32)
+    order = np.lexsort((delivery_index, innings, match_codes)).astype(np.int32)
+    del delivery_index
+
+    label_codes, label_categories = codes("label_outcome_class")
+    outcome_map = encode_outcomes(label_categories)
+    outcome = outcome_map[label_codes][order]
+    runs = df["label_runs_total"].to_numpy().astype(np.float32)[order]
+    wicket = df["label_wicket"].cast(pl.Float32).to_numpy()[order]
+    legal = df["label_is_legal"].cast(pl.Float32).to_numpy()[order]
+    striker = codes("striker_id")[0][order]
+    bowler = codes("bowler_id")[0][order]
+    # Multi-day ball-age phases map onto the fixed GRU slots:
+    # new_ball -> powerplay slot, old_ball -> death slot (Milestone 13);
+    # ODI consolidation -> middle slot (Milestone 12).
+    _phase_slot = {"new_ball": "powerplay", "old_ball": "death", "consolidation": "middle"}
+    phase_codes, phase_categories = codes("phase")
     phase_one_hot = np.zeros((n_rows, len(PHASES)), dtype=np.float32)
-    for j, phase in enumerate(PHASES):
-        phase_one_hot[:, j] = [1.0 if p == phase else 0.0 for p in phases]
+    for code, category in enumerate(phase_categories):
+        slot = _phase_slot.get(category, category)
+        if slot in PHASES:
+            phase_one_hot[phase_codes == code, PHASES.index(slot)] = 1.0
     phase_one_hot = phase_one_hot[order]
 
     base_numeric = np.column_stack(
@@ -210,12 +248,29 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
     )  # (n, 6); same_batter/same_bowler inserted per row below
 
     seq_outcome_sorted = np.full((n_rows, SEQUENCE_LENGTH), PAD_OUTCOME_INDEX, dtype=np.int16)
-    seq_numeric_sorted = np.zeros(
-        (n_rows, SEQUENCE_LENGTH, len(SEQUENCE_NUMERIC_FEATURES)), dtype=np.float32
-    )
+    # float16 storage: at pooled multi-day scale this array is ~2 GB in
+    # float32. Values are 0/1 flags and runs/6, so quantisation is
+    # negligible; _batch casts back to float32.
+    if n_rows > 3_000_000:
+        import os
+
+        os.makedirs("artifacts/.memmap", exist_ok=True)
+        _path = os.path.join("artifacts/.memmap", f"cricket_seq_numeric_{os.getpid()}.npy")
+        seq_numeric_sorted = np.lib.format.open_memmap(
+            _path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(n_rows, SEQUENCE_LENGTH, len(SEQUENCE_NUMERIC_FEATURES)),
+        )
+        seq_numeric_sorted[:] = 0
+    else:
+        seq_numeric_sorted = np.zeros(
+            (n_rows, SEQUENCE_LENGTH, len(SEQUENCE_NUMERIC_FEATURES)), dtype=np.float16
+        )
     seq_len_sorted = np.zeros(n_rows, dtype=np.int16)
 
-    group_key = match_codes[order] * 100 + innings[order]
+    group_key = match_codes[order].astype(np.int64) * 100 + innings[order]
+    del match_codes, innings
     boundaries = np.flatnonzero(np.diff(group_key)) + 1
     starts = np.concatenate([[0], boundaries])
     ends = np.concatenate([boundaries, [n_rows]])
@@ -253,14 +308,27 @@ def build_sequences(df: pl.DataFrame) -> dict[str, np.ndarray]:
         # against the -1 pad code; they are already False, but be explicit).
         pad_mask = np.arange(pad)[None, :] < (pad - lengths)[:, None]
         group_numeric[pad_mask] = 0.0
-        seq_numeric_sorted[start:end] = group_numeric.astype(np.float32)
+        seq_numeric_sorted[start:end] = group_numeric.astype(np.float16)
         seq_len_sorted[start:end] = lengths
 
-    inverse = np.empty(n_rows, dtype=np.int64)
+    inverse = np.empty(n_rows, dtype=np.int32)
     inverse[order] = np.arange(n_rows)
+    if isinstance(seq_numeric_sorted, np.memmap):
+        import os
+
+        _path = os.path.join("artifacts/.memmap", f"cricket_seq_numeric_inv_{os.getpid()}.npy")
+        seq_numeric = np.lib.format.open_memmap(
+            _path, mode="w+", dtype=np.float16, shape=seq_numeric_sorted.shape
+        )
+        for start in range(0, n_rows, 200_000):
+            stop = min(start + 200_000, n_rows)
+            seq_numeric[start:stop] = seq_numeric_sorted[inverse[start:stop]]
+            seq_numeric.flush()
+    else:
+        seq_numeric = seq_numeric_sorted[inverse]
     return {
         "seq_outcome": seq_outcome_sorted[inverse],
-        "seq_numeric": seq_numeric_sorted[inverse],
+        "seq_numeric": seq_numeric,
         "seq_len": seq_len_sorted[inverse],
     }
 
@@ -278,6 +346,23 @@ def build_vocab(values: list) -> dict:
 def encode_ids(values: list, vocab: dict) -> np.ndarray:
     """Encode entity values, mapping anything unseen to UNKNOWN_INDEX."""
     return np.array([vocab.get(str(v), UNKNOWN_INDEX) for v in values], dtype=np.int64)
+
+
+def encode_ids_series(series: pl.Series, vocab: dict) -> np.ndarray:
+    """encode_ids for a Polars series without materialising strings.
+
+    At multi-day scale ``to_list()`` on 5.1M-row entity columns OOMs
+    the VM; categorical physical codes plus the column's uniques give
+    the identical mapping.
+    """
+    if series.dtype != pl.Categorical:
+        return encode_ids(series.to_list(), vocab)
+    pairs = pl.DataFrame({"value": series, "code": series.to_physical()}).unique()
+    physical = series.to_physical().to_numpy().astype(np.int64)
+    lut = np.zeros(int(physical.max()) + 1 if len(physical) else 0, dtype=np.int64)
+    for value, code in zip(pairs["value"].to_list(), pairs["code"].to_list(), strict=True):
+        lut[code] = vocab.get(str(value), UNKNOWN_INDEX)
+    return lut[physical]
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +535,9 @@ def _to_tensors(data: dict) -> dict:
 
     def _tensor(values) -> Any:
         array = np.asarray(values)
-        if array.dtype in (np.float32, np.int64, np.int32, np.int16):
+        if array.dtype in (np.float32, np.float16, np.int64, np.int32, np.int16):
+            if array.flags.c_contiguous:
+                return torch.from_numpy(array)
             return torch.from_numpy(np.ascontiguousarray(array))
         return torch.tensor(array)
 
@@ -470,10 +557,10 @@ def _to_tensors(data: dict) -> dict:
 def _batch(tensors: dict, index) -> tuple:
     rows = tensors["row_index"][index] if "row_index" in tensors else index
     return (
-        tensors["tabular"][rows],
+        tensors["tabular"][rows].float(),
         {column: values[rows].long() for column, values in tensors["ids"].items()},
         tensors["seq_outcome"][rows].long(),
-        tensors["seq_numeric"][rows],
+        tensors["seq_numeric"][rows].float(),
         tensors["seq_len"][rows].long(),
     )
 

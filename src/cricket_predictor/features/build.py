@@ -70,8 +70,11 @@ import polars as pl
 from cricket_predictor.competitions import (
     ALL_COMPETITIONS,
     FORMAT_MAX_BOWLER_OVERS,
+    LEGAL_BALLS_PER_DAY,
+    NEW_BALL_OVERS,
     format_of,
     phase_for_over,
+    scheduled_days_of,
     team_key,
 )
 
@@ -236,6 +239,40 @@ for _window in _FORM_WINDOWS:
         f"bowler_form_{_window}_wide_rate",
     ]
 
+# Milestone 13 multi-day context columns. Emitted for every format
+# (limited-overs rows get neutral defaults) so the feature schema is
+# one shape; only the Test model selects them (see models.pooled).
+TEST_EXTRA_COLUMNS: list[str] = [
+    "test_scheduled_days",
+    "test_match_legal_balls_before",
+    "test_match_balls_remaining_est",
+    "test_day_proxy",
+    "test_session_proxy",
+    "test_ball_age_overs",
+    "test_overs_until_new_ball",
+    "test_innings_lead",
+    "test_prev_innings_runs",
+    "test_follow_on_enforced",
+    "test_follow_on_margin",
+    "test_target_runs_4th",
+    "test_runs_required_4th",
+    "test_required_rate_4th",
+    "test_wickets_in_hand_match",
+    "test_draw_pressure",
+]
+
+FEATURE_COLUMNS = FEATURE_COLUMNS + TEST_EXTRA_COLUMNS
+
+
+def follow_on_threshold(scheduled_days: int) -> int:
+    """Lead needed to enforce the follow-on, by scheduled match length.
+
+    Playing conditions: 200 runs in a 5-day match, 150 in 4-day, 100 in
+    3-day, 75 in 2-day, 50 in 1-day.
+    """
+    return {5: 200, 4: 150, 3: 100, 2: 75, 1: 50}.get(scheduled_days, 200)
+
+
 # Neutral priors used only until prior-date data exists to estimate a
 # global mean. They are hyperparameters, not statistics of the full dataset.
 _FALLBACK_PRIOR = {
@@ -276,7 +313,31 @@ _FALLBACK_PRIOR_ODI = {
     "first_innings_runs": 270.0,
 }
 
-_FALLBACK_PRIORS = {"T20": _FALLBACK_PRIOR, "ODI": _FALLBACK_PRIOR_ODI}
+# Neutral multi-day priors, same role. Scoring ~0.55 runs/ball, a wicket
+# every ~55 balls, first-innings par around 320.
+_FALLBACK_PRIOR_TEST = {
+    "batter_runs_per_ball": 0.55,
+    "batter_dismissal_rate": 0.017,
+    "batter_dot_rate": 0.72,
+    "batter_four_rate": 0.045,
+    "batter_six_rate": 0.004,
+    "bowler_runs_conceded_per_legal_ball": 0.57,
+    "bowler_wicket_rate": 0.017,
+    "bowler_dot_rate": 0.72,
+    "bowler_four_rate": 0.045,
+    "bowler_six_rate": 0.004,
+    "bowler_wide_rate": 0.004,
+    "bowler_no_ball_rate": 0.004,
+    "runs_per_legal_ball": 0.57,
+    "wicket_rate_per_legal_ball": 0.017,
+    "first_innings_runs": 320.0,
+}
+
+_FALLBACK_PRIORS = {
+    "T20": _FALLBACK_PRIOR,
+    "ODI": _FALLBACK_PRIOR_ODI,
+    "TEST": _FALLBACK_PRIOR_TEST,
+}
 
 # Shrinkage strengths, in units of the exposure denominator.
 _BATTER_SHRINKAGE_BALLS = 120.0
@@ -288,7 +349,7 @@ _VENUE_SHRINKAGE_MATCHES = 8.0
 _TEAM_SHRINKAGE_LEGAL_BALLS = 1200.0
 # First-innings totals only count toward venue par once the innings is
 # substantially complete, so rain-shortened innings do not distort it.
-_MIN_LEGAL_BALLS_FOR_PAR = {"T20": 90, "ODI": 240}
+_MIN_LEGAL_BALLS_FOR_PAR = {"T20": 90, "ODI": 240, "TEST": 300}
 
 _BOWLER_WICKET_KINDS = {
     "bowled",
@@ -1012,31 +1073,156 @@ def _season_start_year(season: Any) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> dict[str, Any]:
+def _test_context_features(
+    competition_id: str,
+    delivery: dict[str, Any],
+    innings_totals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Multi-day match context from completed innings + current state.
+
+    ``innings_totals`` holds final totals for innings before the current
+    one (team/runs/wickets/legal_balls). Everything here is known before
+    the delivery: completed innings, current score/wickets/balls.
+    """
+    scheduled_days = scheduled_days_of(competition_id) or 5
+    budget = scheduled_days * LEGAL_BALLS_PER_DAY
+    legal_before = delivery["legal_balls_before_in_innings"]
+    match_legal_before = sum(entry["legal_balls"] for entry in innings_totals) + legal_before
+    balls_remaining_est = max(budget - match_legal_before, 0)
+    innings_number = delivery["innings_index"]
+    batting_team = delivery["innings_team"]
+    batting_prev = sum(entry["runs"] for entry in innings_totals if entry["team"] == batting_team)
+    other_total = sum(entry["runs"] for entry in innings_totals if entry["team"] != batting_team)
+    score = delivery["score_before"]
+    wickets = delivery["wickets_before"]
+    lead = batting_prev + score - other_total
+    prev_innings_runs = innings_totals[-1]["runs"] if innings_totals else None
+    follow_on_enforced = bool(
+        innings_number == 3
+        and len(innings_totals) >= 2
+        and innings_totals[1]["team"] == batting_team
+    )
+    threshold = follow_on_threshold(scheduled_days)
+    if innings_number == 2 and innings_totals:
+        # Runs still needed to avoid the follow-on (<=0 once safe):
+        # batting side must reach first-innings total - threshold + 1.
+        follow_on_margin = (innings_totals[0]["runs"] - threshold + 1) - score
+    else:
+        follow_on_margin = None
+    target_4th = None
+    runs_required_4th = None
+    required_rate_4th = None
+    if innings_number >= 4:
+        target_4th = other_total - batting_prev + 1
+        runs_required_4th = max(target_4th - score, 0)
+        if balls_remaining_est > 0:
+            required_rate_4th = runs_required_4th / (balls_remaining_est / 6)
+    wickets_in_hand = max(10 - wickets, 0) + (10 if innings_number <= 2 else 0)
+    draw_pressure = min(
+        balls_remaining_est / max(wickets_in_hand * 54, 1),
+        3.0,
+    )
+    cycle_overs = (legal_before // 6) % NEW_BALL_OVERS
+    return {
+        "test_scheduled_days": scheduled_days,
+        "test_match_legal_balls_before": match_legal_before,
+        "test_match_balls_remaining_est": balls_remaining_est,
+        "test_day_proxy": min(match_legal_before // LEGAL_BALLS_PER_DAY + 1, scheduled_days),
+        "test_session_proxy": (match_legal_before % LEGAL_BALLS_PER_DAY)
+        // (LEGAL_BALLS_PER_DAY // 3),
+        "test_ball_age_overs": (legal_before % (NEW_BALL_OVERS * 6)) / 6,
+        "test_overs_until_new_ball": (NEW_BALL_OVERS - cycle_overs) % NEW_BALL_OVERS,
+        "test_innings_lead": lead,
+        "test_prev_innings_runs": prev_innings_runs,
+        "test_follow_on_enforced": follow_on_enforced,
+        "test_follow_on_margin": follow_on_margin,
+        "test_target_runs_4th": target_4th,
+        "test_runs_required_4th": runs_required_4th,
+        "test_required_rate_4th": required_rate_4th,
+        "test_wickets_in_hand_match": wickets_in_hand,
+        "test_draw_pressure": draw_pressure,
+        "_budget": budget,
+        "_target_4th": target_4th,
+    }
+
+
+def _default_test_extra() -> dict[str, Any]:
+    """Neutral TEST_EXTRA_COLUMNS values for limited-overs rows."""
+    return {
+        "test_scheduled_days": 0,
+        "test_match_legal_balls_before": 0,
+        "test_match_balls_remaining_est": 0,
+        "test_day_proxy": 0,
+        "test_session_proxy": 0,
+        "test_ball_age_overs": 0.0,
+        "test_overs_until_new_ball": 0,
+        "test_innings_lead": 0,
+        "test_prev_innings_runs": None,
+        "test_follow_on_enforced": False,
+        "test_follow_on_margin": None,
+        "test_target_runs_4th": None,
+        "test_runs_required_4th": None,
+        "test_required_rate_4th": None,
+        "test_wickets_in_hand_match": 0,
+        "test_draw_pressure": 0.0,
+    }
+
+
+def _match_state_features(
+    match: dict[str, Any],
+    delivery: dict[str, Any],
+    innings_totals: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     balls_per_over = match["balls_per_over"] or 6
     competition_id = match.get("competition_id") or "ipl"
     match_format = match.get("format") or format_of(competition_id)
-    scheduled_overs = match["overs_per_innings"] or (50 if match_format == "ODI" else 20)
+    is_test = match_format == "TEST"
+    if is_test:
+        scheduled_overs = 0
+    else:
+        scheduled_overs = match["overs_per_innings"] or (50 if match_format == "ODI" else 20)
+    test_extra = (
+        _test_context_features(competition_id, delivery, innings_totals or [])
+        if is_test
+        else _default_test_extra()
+    )
     if delivery["is_super_over"]:
         total_legal_balls = balls_per_over
         phase = "super_over"
+    elif is_test:
+        # Scheduled match budget (days x 90 overs); remaining balls are
+        # an estimate because rain/time loss is unknowable pre-ball.
+        total_legal_balls = test_extra.pop("_budget")
+        phase = phase_for_over(match_format, delivery["over_index"])
     else:
         overs = delivery["target_overs"] or scheduled_overs
         total_legal_balls = int(round(overs * balls_per_over))
         phase = phase_for_over(match_format, delivery["over_index"])
     legal_before = delivery["legal_balls_before_in_innings"]
-    legal_remaining = max(total_legal_balls - legal_before, 0)
+    if is_test and not delivery["is_super_over"]:
+        legal_remaining = test_extra["test_match_balls_remaining_est"]
+    else:
+        legal_remaining = max(total_legal_balls - legal_before, 0)
     score = delivery["score_before"]
     wickets = delivery["wickets_before"]
     max_wickets = 2 if delivery["is_super_over"] else 10
-    is_chase = delivery["target_runs"] is not None
-    runs_required = max(delivery["target_runs"] - score, 0) if is_chase else None
+    if is_test:
+        target_runs = test_extra.pop("_target_4th")
+        is_chase = target_runs is not None
+    else:
+        target_runs = delivery["target_runs"]
+        is_chase = target_runs is not None
+    runs_required = max(target_runs - score, 0) if is_chase else None
     wickets_remaining = max(max_wickets - wickets, 0)
     # Ball-age proxy: two new balls (ODI/List A in the modern era) age at
-    # half the innings rate; one ball (T20, pre-2011 ODI) ages with overs.
+    # half the innings rate; one ball (T20, pre-2011 ODI) ages with overs;
+    # multi-day ball age cycles every 80 overs (new-ball window).
     season_year = _season_start_year(match["season"]) or 9999
     two_new_balls = match_format == "ODI" and season_year >= 2011
-    ball_age_overs = legal_before / (12 if two_new_balls else 6)
+    if is_test:
+        ball_age_overs = test_extra["test_ball_age_overs"]
+    else:
+        ball_age_overs = legal_before / (12 if two_new_balls else 6)
     return {
         "competition": competition_id,
         "season_start_year": _season_start_year(match["season"]),
@@ -1057,7 +1243,7 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
         "legal_balls_remaining": legal_remaining,
         "current_run_rate": (score / (legal_before / balls_per_over) if legal_before > 0 else None),
         "is_chase": is_chase,
-        "target_runs": delivery["target_runs"],
+        "target_runs": target_runs,
         "runs_required": runs_required,
         "required_run_rate": (
             runs_required / (legal_remaining / balls_per_over)
@@ -1079,6 +1265,7 @@ def _match_state_features(match: dict[str, Any], delivery: dict[str, Any]) -> di
         # the assembler computes the same quantity from simulator state.
         "bowler_balls_remaining_allowance": FORMAT_MAX_BOWLER_OVERS[match_format] * 6,
         "wickets_balls_resource": wickets_remaining * legal_remaining,
+        **test_extra,
     }
 
 
@@ -1127,7 +1314,7 @@ def _validate_inputs(matches: pl.DataFrame, deliveries: pl.DataFrame) -> None:
 
 
 _COMPETITION_ID_BY_NAME = {c.name: c.competition_id for c in ALL_COMPETITIONS}
-_CHUNK_ROWS = 100_000
+_CHUNK_ROWS = 25_000
 _SCHEMA_OVERRIDES = {
     "match_date": pl.Date,
     "competition_id": pl.String,
@@ -1180,6 +1367,7 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
     ordered = deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS)).sort(
         ["match_id", "innings_index", "delivery_index_in_innings"]
     )
+    del deliveries  # free the unsorted frame (multi-day scale)
     match_id_values = ordered["match_id"].to_list()
     slices: dict[str, tuple[int, int]] = {}
     start = 0
@@ -1220,7 +1408,24 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
             batch_deliveries[match["match_id"]] = match_deliveries
             match_facts: list[dict[str, Any]] = []
             batch_facts[match["match_id"]] = match_facts
+            # Completed-innings totals for multi-day context features;
+            # an innings is finalised when the next one starts, using
+            # only deliveries already seen.
+            innings_totals: list[dict[str, Any]] = []
+            current_innings: dict[str, Any] | None = None
             for delivery in match_deliveries:
+                if current_innings is None or (
+                    delivery["innings_index"] != current_innings["innings_index"]
+                ):
+                    if current_innings is not None:
+                        innings_totals.append(current_innings)
+                    current_innings = {
+                        "innings_index": delivery["innings_index"],
+                        "team": delivery["innings_team"],
+                        "runs": 0,
+                        "wickets": 0,
+                        "legal_balls": 0,
+                    }
                 facts = _delivery_facts(delivery)
                 match_facts.append(facts)
                 row: dict[str, Any] = {
@@ -1236,7 +1441,7 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
                     "bowler_id": delivery["bowler_id"],
                     "venue_id": match["venue_id"],
                 }
-                row.update(_match_state_features(match, delivery))
+                row.update(_match_state_features(match, delivery, innings_totals))
                 row.update(state.snapshot(delivery))
                 row["bowler_balls_remaining_allowance"] = max(
                     row["bowler_balls_remaining_allowance"] - row["bowler_legal_balls_match"],
@@ -1270,6 +1475,12 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
                 row.update(_labels(delivery, facts))
                 output.append(row)
                 state.apply(delivery, facts)
+                assert current_innings is not None
+                current_innings["runs"] = delivery["score_before"] + delivery["runs_total"]
+                current_innings["wickets"] = delivery["wickets_before"] + delivery["wicket_count"]
+                current_innings["legal_balls"] = delivery["legal_balls_before_in_innings"] + int(
+                    bool(delivery["is_legal_delivery"])
+                )
             if len(output) >= _CHUNK_ROWS:
                 yield pl.DataFrame(
                     output, infer_schema_length=None, schema_overrides=_SCHEMA_OVERRIDES
@@ -1317,19 +1528,35 @@ def build_features_from_parquet(
 
     input_path, output_path = Path(input_dir), Path(output_dir)
     matches = pl.read_parquet(input_path / "matches.parquet")
-    deliveries = pl.read_parquet(input_path / "deliveries.parquet")
+    # Only the columns the feature builder reads (multi-day scale:
+    # 5.6M deliveries; full-width read OOMs the VM).
+    # Dictionary-encode strings and narrow ints: at multi-day scale
+    # (5.6M deliveries) the plain frame plus sort copy OOMs the VM.
+    # Categorical match_id still groups contiguously when sorted.
+    deliveries = (
+        pl.scan_parquet(input_path / "deliveries.parquet")
+        .select(sorted(_REQUIRED_DELIVERY_COLUMNS))
+        .with_columns(
+            pl.col(pl.String).cast(pl.Categorical),
+            pl.col(pl.Int64).cast(pl.Int32),
+        )
+        .collect()
+    )
     output_path.mkdir(parents=True, exist_ok=True)
     parts_dir = output_path / ".features_parts"
     if parts_dir.exists():
         shutil.rmtree(parts_dir)
     parts_dir.mkdir(parents=True)
     rows = 0
+    expected_rows = deliveries.height
+    chunks = _feature_chunks(matches, deliveries)
+    del deliveries
     try:
-        for i, chunk in enumerate(_feature_chunks(matches, deliveries)):
+        for i, chunk in enumerate(chunks):
             chunk.write_parquet(parts_dir / f"part-{i:05d}.parquet", compression="zstd")
             rows += chunk.height
-        if rows != deliveries.height:
-            raise FeatureValidationError(f"feature rows {rows} != deliveries {deliveries.height}")
+        if rows != expected_rows:
+            raise FeatureValidationError(f"feature rows {rows} != deliveries {expected_rows}")
         lazy = pl.scan_parquet(str(parts_dir / "*.parquet"))
         lazy.sink_parquet(output_path / "features.parquet", compression="zstd")
         null_counts = lazy.select(FEATURE_COLUMNS).null_count().collect().row(0, named=True)

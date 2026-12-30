@@ -314,6 +314,7 @@ def fetch_weather(
     cache_dir: str | Path = "data/raw/weather",
     source: str = "open-meteo",
     max_match_date: date = date(2025, 12, 31),
+    pad_after_days: int = 1,
     opener: Callable[..., object] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     request_delay_seconds: float = 0.25,
@@ -330,7 +331,7 @@ def fetch_weather(
     cache = Path(cache_dir) / source
     cache.mkdir(parents=True, exist_ok=True)
     venue_by_id = {row["venue_id"]: row for row in venues.iter_rows(named=True)}
-    windows = fetch_windows(matches, max_match_date=max_match_date)
+    windows = fetch_windows(matches, max_match_date=max_match_date, pad_after_days=pad_after_days)
     manifest_path = cache / "manifest.json"
     manifest: list[dict] = []
     if manifest_path.is_file():
@@ -539,3 +540,182 @@ def weather_coverage(match_weather: pl.DataFrame) -> dict:
         "coverage": (available.height / match_weather.height if match_weather.height else math.nan),
         "venues_with_weather": available["venue_id"].n_unique(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Milestone 13: men's Test/first-class weather features.
+#
+# Per-day morning conditions, anchored at an assumed 10:30 local start:
+# every aggregate uses hours at or before 10:00 local on the match day in
+# question, so nothing from after play starts that day can leak. The day
+# index for a delivery is the balls-bowled proxy from the feature
+# builder (540 legal balls per scheduled day), documented as an
+# approximation: rain-shortened days shift later deliveries to an
+# earlier proxy day, which biases toward the null rather than leaking.
+# Match-level aggregates available at the toss (day-1 morning + prior
+# precipitation) are included alongside the per-day values.
+# ---------------------------------------------------------------------------
+
+TEST_WEATHER_FEATURE_COLUMNS: tuple[str, ...] = (
+    "wx_available",
+    "wx_day_temp_morning_c",
+    "wx_day_humidity_morning_pct",
+    "wx_day_dew_spread_morning_c",
+    "wx_day_cloud_morning_pct",
+    "wx_day_pressure_morning_hpa",
+    "wx_day_wind_speed_morning_ms",
+    "wx_day_precip_prev_6h_mm",
+    "wx_day_precip_prev_24h_mm",
+    "wx_match_precip_prev_72h_mm",
+    "wx_day_humidity_x_new_ball",
+    "wx_day_cloud_x_new_ball",
+    "wx_day_dew_spread_x_new_ball",
+)
+
+TEST_ANCHOR_HOUR = 10
+TEST_ANCHOR_MINUTE = 30
+
+
+def build_test_day_weather(
+    matches: pl.DataFrame,
+    hourly: pl.DataFrame,
+    venues: pl.DataFrame,
+    max_match_date: date = date(2025, 12, 31),
+    max_days: int = 6,
+) -> pl.DataFrame:
+    """One morning-weather row per (match, day_index 1..max_days).
+
+    Aggregates use local hours 06:00-10:00 on that calendar day
+    (match_date + day_index - 1) and precipitation sums over the 6/24
+    hours before the 10:30 anchor; the 72h match-level sum is anchored
+    at day 1. Matches/days with no hourly coverage get
+    ``wx_available = 0`` and nulls (encoder imputes train medians).
+    """
+    venue_by_id = {row["venue_id"]: row for row in venues.iter_rows(named=True)}
+    hourly_by_venue: dict[str, tuple[np.ndarray, dict[str, np.ndarray]]] = {}
+    for (venue_id,), group in hourly.group_by(["venue_id"], maintain_order=True):
+        group = group.sort("timestamp_utc")
+        stamps = group["timestamp_utc"].to_numpy().astype("datetime64[us]")
+        columns = {
+            column: group[column].to_numpy().astype(np.float64) for column in HOURLY_COLUMNS[2:]
+        }
+        hourly_by_venue[venue_id] = (stamps, columns)
+
+    eligible = matches.filter(pl.col("match_date") <= max_match_date).sort(
+        ["match_date", "match_id"]
+    )
+    rows: list[dict] = []
+    for match in eligible.iter_rows(named=True):
+        venue = venue_by_id.get(match["venue_id"])
+        entry = hourly_by_venue.get(match["venue_id"])
+        for day_index in range(1, max_days + 1):
+            row: dict = {
+                "match_id": match["match_id"],
+                "venue_id": match["venue_id"],
+                "day_index": day_index,
+            }
+            for column in TEST_WEATHER_FEATURE_COLUMNS:
+                row[column] = None
+            row["wx_available"] = 0.0
+            if venue is not None and entry is not None:
+                stamps, columns = entry
+                timezone = ZoneInfo(venue["timezone"])
+                day_date = match["match_date"] + timedelta(days=day_index - 1)
+                anchor_local = datetime(
+                    day_date.year,
+                    day_date.month,
+                    day_date.day,
+                    TEST_ANCHOR_HOUR,
+                    TEST_ANCHOR_MINUTE,
+                    tzinfo=timezone,
+                )
+                anchor_utc = anchor_local.astimezone(UTC).replace(tzinfo=None)
+                anchor_np = np.datetime64(anchor_utc, "us")
+                day_start_local = anchor_local.replace(hour=0, minute=0)
+                day_start_utc = np.datetime64(
+                    day_start_local.astimezone(UTC).replace(tzinfo=None), "us"
+                )
+                day_mask = (stamps >= day_start_utc) & (stamps < anchor_np)
+                if day_mask.any():
+                    local_hours = (
+                        (stamps[day_mask] - day_start_utc).astype("timedelta64[h]").astype(int)
+                    )
+                    temp = columns["temperature_c"][day_mask]
+                    humidity = columns["relative_humidity_pct"][day_mask]
+                    dew = columns["dew_point_c"][day_mask]
+                    spread = temp - dew
+                    row.update(
+                        {
+                            "wx_available": 1.0,
+                            "wx_day_temp_morning_c": _window_mean(local_hours, temp, 6, 10),
+                            "wx_day_humidity_morning_pct": _window_mean(
+                                local_hours, humidity, 6, 10
+                            ),
+                            "wx_day_dew_spread_morning_c": _window_mean(local_hours, spread, 6, 10),
+                            "wx_day_cloud_morning_pct": _window_mean(
+                                local_hours, columns["cloud_cover_pct"][day_mask], 6, 10
+                            ),
+                            "wx_day_pressure_morning_hpa": _window_mean(
+                                local_hours, columns["pressure_hpa"][day_mask], 6, 10
+                            ),
+                            "wx_day_wind_speed_morning_ms": _window_mean(
+                                local_hours, columns["wind_speed_ms"][day_mask], 6, 10
+                            ),
+                        }
+                    )
+                    precip = columns["precipitation_mm"]
+                    for label, hours_back in (("6h", 6), ("24h", 24)):
+                        start_np = anchor_np - np.timedelta64(hours_back, "h")
+                        mask = (stamps >= start_np) & (stamps < anchor_np)
+                        values = precip[mask]
+                        row[f"wx_day_precip_prev_{label}_mm"] = (
+                            float(np.nansum(values)) if mask.any() else None
+                        )
+                    if day_index == 1:
+                        start_np = anchor_np - np.timedelta64(72, "h")
+                        mask = (stamps >= start_np) & (stamps < anchor_np)
+                        values = precip[mask]
+                        row["wx_match_precip_prev_72h_mm"] = (
+                            float(np.nansum(values)) if mask.any() else None
+                        )
+            rows.append(row)
+    # Match-level 72h precipitation is a toss-time quantity: broadcast
+    # the day-1 value to every day row of the match.
+    frame = pl.DataFrame(rows)
+    match_precip = frame.filter(pl.col("day_index") == 1).select(
+        "match_id", pl.col("wx_match_precip_prev_72h_mm").alias("_match_precip_72h")
+    )
+    frame = (
+        frame.drop("wx_match_precip_prev_72h_mm")
+        .join(match_precip, on="match_id", how="left")
+        .rename({"_match_precip_72h": "wx_match_precip_prev_72h_mm"})
+    )
+    schema = {"match_id": pl.String, "venue_id": pl.String, "day_index": pl.Int64}
+    schema.update({column: pl.Float64 for column in TEST_WEATHER_FEATURE_COLUMNS})
+    return frame.select([*schema]).cast(schema)  # type: ignore[arg-type]
+
+
+def attach_test_weather_features(
+    features: pl.DataFrame | pl.LazyFrame, day_weather: pl.DataFrame
+) -> pl.DataFrame | pl.LazyFrame:
+    """Join per-day weather onto Test feature rows by day proxy.
+
+    ``test_day_proxy`` (1..scheduled days) selects the morning row;
+    new-ball interactions use the phase label. Rows with no weather
+    (sealed 2026, unknown venue) get nulls and ``wx_available`` 0.
+    """
+    right = day_weather.drop("venue_id")
+    if isinstance(features, pl.LazyFrame):
+        right = right.lazy()
+    joined = features.join(
+        right,
+        left_on=["match_id", "test_day_proxy"],
+        right_on=["match_id", "day_index"],
+        how="left",
+    ).with_columns(pl.col("wx_available").fill_null(0.0))
+    new_ball = (pl.col("phase") == "new_ball").cast(pl.Float64)
+    return joined.with_columns(
+        (pl.col("wx_day_humidity_morning_pct") * new_ball).alias("wx_day_humidity_x_new_ball"),
+        (pl.col("wx_day_cloud_morning_pct") * new_ball).alias("wx_day_cloud_x_new_ball"),
+        (pl.col("wx_day_dew_spread_morning_c") * new_ball).alias("wx_day_dew_spread_x_new_ball"),
+    )

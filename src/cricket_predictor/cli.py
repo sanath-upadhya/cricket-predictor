@@ -12,7 +12,9 @@ from cricket_predictor.api.bundle import build_bundle
 from cricket_predictor.enrichment.ablation import train_enrichment_ablation_from_parquet
 from cricket_predictor.enrichment.tracking import audit_tracking, load_tracking
 from cricket_predictor.enrichment.weather import (
+    attach_test_weather_features,
     build_match_weather,
+    build_test_day_weather,
     fetch_weather,
     load_venue_reference,
     weather_coverage,
@@ -26,11 +28,13 @@ from cricket_predictor.ingest.cricsheet import (
     download_ipl_archive,
     download_odi_archives,
     download_t20_archives,
+    download_test_archives,
     source_archive_sha256,
     write_tables,
+    write_test_tables,
 )
 from cricket_predictor.models.neural import train_neural_from_parquet
-from cricket_predictor.models.pooled import train_odi, train_pooled
+from cricket_predictor.models.pooled import train_odi, train_pooled, train_test
 from cricket_predictor.models.train import train_baselines_from_parquet
 from cricket_predictor.simulator.replay import (
     evaluate_simulator_from_parquet,
@@ -76,6 +80,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     build_odi.add_argument("--raw-dir", default="data/raw")
     build_odi.add_argument("--output-dir", default="data/processed-odi")
+
+    download_test = subparsers.add_parser(
+        "download-test", help="Download men's Test + multi-day Cricsheet archives"
+    )
+    download_test.add_argument("--raw-dir", default="data/raw")
+
+    build_test = subparsers.add_parser(
+        "build-test", help="Build canonical men's Test/first-class Parquet tables"
+    )
+    build_test.add_argument("--raw-dir", default="data/raw")
+    build_test.add_argument("--output-dir", default="data/processed-test")
 
     features = subparsers.add_parser(
         "build-features", help="Build point-in-time features from canonical Parquet tables"
@@ -138,6 +153,26 @@ def _parser() -> argparse.ArgumentParser:
     odi.add_argument("--output-dir", default="artifacts/milestone-12")
     odi.add_argument("--threads", type=int, default=4)
 
+    test_model = subparsers.add_parser(
+        "train-test",
+        help="Train men's Test/first-class models (pooled vs Test-only vs "
+        "pooled+weather, predeclared gates; 2026 sealed)",
+    )
+    test_model.add_argument("--input", default="data/processed-test/features.parquet")
+    test_model.add_argument(
+        "--weather-input",
+        default=None,
+        help="Features parquet with Test weather columns; when given, the "
+        "pooled_weather variant is trained from it",
+    )
+    test_model.add_argument("--output-dir", default="artifacts/milestone-13")
+    test_model.add_argument("--threads", type=int, default=4)
+    test_model.add_argument(
+        "--variants",
+        default=None,
+        help="Comma-separated subset of pooled,test_only,pooled_weather",
+    )
+
     evaluate = subparsers.add_parser(
         "evaluate-simulator",
         help="Replay eligible 2025 innings through the simulator (Milestone 5)",
@@ -174,6 +209,12 @@ def _parser() -> argparse.ArgumentParser:
     fetch_weather_parser.add_argument("--data-dir", default="data/processed")
     fetch_weather_parser.add_argument("--cache-dir", default="data/raw/weather")
     fetch_weather_parser.add_argument("--venue-reference", default="data/reference/venues.csv")
+    fetch_weather_parser.add_argument(
+        "--pad-after-days",
+        type=int,
+        default=1,
+        help="Days of hourly weather after match start (6 for multi-day Tests)",
+    )
 
     build_weather = subparsers.add_parser(
         "build-weather-features",
@@ -183,6 +224,16 @@ def _parser() -> argparse.ArgumentParser:
     build_weather.add_argument("--hourly", default="data/raw/weather/hourly_open-meteo.parquet")
     build_weather.add_argument("--output", default="artifacts/milestone-6/match_weather.parquet")
     build_weather.add_argument("--venue-reference", default="data/reference/venues.csv")
+
+    build_test_weather = subparsers.add_parser(
+        "build-test-weather-features",
+        help="Build per-day Test weather features and attach to features (Milestone 13)",
+    )
+    build_test_weather.add_argument("--data-dir", default="data/processed-test")
+    build_test_weather.add_argument(
+        "--hourly", default="data/raw/weather-test/hourly_open-meteo.parquet"
+    )
+    build_test_weather.add_argument("--venue-reference", default="data/reference/venues_test.csv")
 
     audit = subparsers.add_parser(
         "audit-tracking",
@@ -205,17 +256,22 @@ def _parser() -> argparse.ArgumentParser:
 
     bundle = subparsers.add_parser(
         "build-bundle",
-        help="Build the multi-format serving bundle (format v5: pooled T20 + men's "
-        "ODI/List A, with what-if history) from Milestone 8 + 12 artifacts; "
-        "--no-odi builds the T20-only v4 bundle; pass --data-dir data/processed "
-        "--artifact-dir artifacts/milestone-4 for the legacy IPL-only v2 bundle",
+        help="Build the multi-format serving bundle (format v6: pooled T20 + men's "
+        "ODI/List A + men's Test/first-class, with what-if history for "
+        "limited overs) from Milestone 8 + 12 + 13 artifacts; --no-test "
+        "builds v5, --no-odi builds the T20-only v4 bundle; pass "
+        "--data-dir data/processed --artifact-dir artifacts/milestone-4 "
+        "for the legacy IPL-only v2 bundle",
     )
     bundle.add_argument("--data-dir", default="data/processed-t20")
     bundle.add_argument("--artifact-dir", default="artifacts/milestone-8")
-    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v5")
+    bundle.add_argument("--output-dir", default="artifacts/serving-bundle-v6")
     bundle.add_argument("--odi-data-dir", default="data/processed-odi")
     bundle.add_argument("--odi-artifact-dir", default="artifacts/milestone-12")
     bundle.add_argument("--no-odi", action="store_true", help="Build T20-only v4 bundle")
+    bundle.add_argument("--test-data-dir", default="data/processed-test")
+    bundle.add_argument("--test-artifact-dir", default="artifacts/milestone-13")
+    bundle.add_argument("--no-test", action="store_true", help="Build v5 without the Test route")
     bundle.add_argument(
         "--ipl-bundle-dir",
         default=None,
@@ -271,6 +327,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "build-t20":
         tables, build_report = build_t20_tables(args.raw_dir)
         report = write_tables(tables, args.output_dir, extra_report=build_report)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.command == "download-test":
+        manifest = download_test_archives(args.raw_dir)
+        print(
+            json.dumps(
+                {
+                    "competitions": len(manifest["competitions"]),
+                    "bytes": sum(e["bytes"] for e in manifest["competitions"]),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.command == "build-test":
+        report = write_test_tables(args.raw_dir, args.output_dir)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "build-features":
@@ -357,6 +430,35 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+    if args.command == "train-test":
+        summary = train_test(
+            args.input,
+            args.output_dir,
+            threads=args.threads,
+            weather_features_path=args.weather_input,
+            variants=(
+                tuple(v.strip() for v in args.variants.split(",") if v.strip())
+                if args.variants
+                else None
+            ),
+        )
+        print(
+            json.dumps(
+                {
+                    "variants": {
+                        v: summary["variants"][v]["metrics"]["log_loss"]
+                        for v in summary["variants"]
+                    },
+                    "test_gate": summary.get("test_gate"),
+                    "weather_gate": summary.get("weather_gate"),
+                    "shipping": summary.get("shipping"),
+                    "runtime_seconds": summary["runtime_seconds"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
     if args.command == "evaluate-simulator":
         summary = evaluate_simulator_from_parquet(
             args.data_dir,
@@ -395,7 +497,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "fetch-weather":
         matches = pl.read_parquet(Path(args.data_dir) / "matches.parquet")
         venues = load_venue_reference(args.venue_reference)
-        summary = fetch_weather(matches, venues, cache_dir=args.cache_dir, source=args.source)
+        summary = fetch_weather(
+            matches,
+            venues,
+            cache_dir=args.cache_dir,
+            source=args.source,
+            pad_after_days=args.pad_after_days,
+        )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
     if args.command == "build-weather-features":
@@ -408,6 +516,32 @@ def main(argv: list[str] | None = None) -> int:
         match_weather.write_parquet(output)
         summary = weather_coverage(match_weather)
         summary["output"] = str(output)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.command == "build-test-weather-features":
+        data_dir = Path(args.data_dir)
+        matches = pl.read_parquet(data_dir / "matches.parquet")
+        venues = load_venue_reference(args.venue_reference)
+        hourly = pl.read_parquet(args.hourly)
+        day_weather = build_test_day_weather(matches, hourly, venues)
+        day_weather.write_parquet(data_dir / "test_day_weather.parquet")
+        attached = attach_test_weather_features(
+            pl.scan_parquet(data_dir / "features.parquet"), day_weather
+        )
+        attached.sink_parquet(data_dir / "features_weather.parquet", compression="zstd")
+        coverage = (
+            pl.scan_parquet(data_dir / "features_weather.parquet")
+            .filter(pl.col("match_date").dt.year() <= 2025)
+            .select(pl.col("wx_available").mean().alias("row_coverage"), pl.len().alias("rows"))
+            .collect()
+        )
+        summary = {
+            "day_weather_rows": day_weather.height,
+            "day_coverage": float(day_weather["wx_available"].mean()),
+            "feature_row_coverage_pre2026": float(coverage["row_coverage"][0]),
+            "rows_pre2026": int(coverage["rows"][0]),
+            "output": str(data_dir / "features_weather.parquet"),
+        }
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
     if args.command == "audit-tracking":
@@ -460,6 +594,8 @@ def main(argv: list[str] | None = None) -> int:
             ipl_bundle_dir=args.ipl_bundle_dir,
             odi_data_dir=None if args.no_odi else args.odi_data_dir,
             odi_artifact_dir=None if args.no_odi else args.odi_artifact_dir,
+            test_data_dir=None if (args.no_odi or args.no_test) else args.test_data_dir,
+            test_artifact_dir=None if (args.no_odi or args.no_test) else args.test_artifact_dir,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0

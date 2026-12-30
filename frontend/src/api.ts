@@ -71,15 +71,33 @@ export interface HistogramBin {
   probability: number;
 }
 
+export interface TestMatchResult {
+  teams: [string, string];
+  win_draw_loss: Record<string, number>;
+  innings: {
+    innings_number: number;
+    batting_team?: string;
+    played_probability: number;
+    runs?: Distribution;
+    wickets?: Distribution;
+    declared_probability?: number;
+  }[];
+  follow_on_probability: number;
+  match_legal_balls: Distribution;
+  assumptions: string;
+}
+
 export interface SimulateResult {
   model_version: string;
+  format?: string;
+  test_match?: TestMatchResult;
   n_sims: number;
   seed: number;
   innings: {
     n_sims: number;
-    final_score: Distribution;
-    additional_runs: Distribution;
-    final_wickets: Distribution;
+    final_score?: Distribution;
+    additional_runs?: Distribution;
+    final_wickets?: Distribution;
     chase?: { win: number; tie: number; loss: number };
     chase_mc?: { win: number; tie: number; loss: number };
     chase_method?: "exact-dp" | "monte-carlo";
@@ -88,14 +106,14 @@ export interface SimulateResult {
     chase_conditions?: string;
   };
   conditions?: ConditionsSummary | null;
-  final_score_histogram: HistogramBin[];
-  next_over: {
+  final_score_histogram?: HistogramBin[];
+  next_over?: {
     runs: Distribution;
     wickets: Distribution;
     runs_histogram: HistogramBin[];
     prob_wicket: number;
   };
-  batters: {
+  batters?: {
     player_id: string;
     name: string;
     additional_runs: Distribution;
@@ -103,7 +121,7 @@ export interface SimulateResult {
     prob_50: number;
     prob_100: number;
   }[];
-  bowlers: {
+  bowlers?: {
     player_id: string;
     name: string;
     additional_wickets: Distribution;
@@ -151,6 +169,26 @@ export interface ModelReport {
     logistic_log_loss: number | null;
   }[];
   odi?: {
+    model: string;
+    training_window: string;
+    validation_window: string;
+    ladder: { model: string; log_loss: number; ece: number | null }[];
+    gate: string;
+    simulator_replay: Record<string, number | number[] | string>;
+    particle_filter: string;
+    per_competition?: {
+      competition_id: string;
+      name: string;
+      matches: number;
+      deliveries: number;
+      log_loss: number;
+      ece: number;
+      phase_log_loss: number | null;
+      logistic_log_loss: number | null;
+    }[];
+    limitations: string[];
+  };
+  test?: {
     model: string;
     training_window: string;
     validation_window: string;

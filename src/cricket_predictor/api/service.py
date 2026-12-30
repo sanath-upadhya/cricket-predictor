@@ -271,7 +271,7 @@ class PredictorService:
             self._routes["pooled"] = {"sim": predictor, "ball": predictor, "format": "T20"}
             if snapshot_provider is not None:
                 self._routes["pooled"]["snapshots"] = snapshot_provider
-        elif self.manifest.get("bundle_format_version", 2) in (3, 4, 5):
+        elif self.manifest.get("bundle_format_version", 2) in (3, 4, 5, 6):
             pooled = _load_predictor(self.bundle_dir / "models" / "pooled", threads)
             self._routes["pooled"] = {
                 "format": "T20",
@@ -313,7 +313,7 @@ class PredictorService:
                 ),
                 "snapshots": SerializedSnapshots(self.bundle_dir),
             }
-        if predictor is None and self.manifest.get("bundle_format_version", 2) == 5:
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6):
             for route_name in ("odi_pooled", "odi_only"):
                 if route_name == "odi_only" and not self.manifest.get("odi_dual_bundle"):
                     continue
@@ -330,6 +330,23 @@ class PredictorService:
                     ),
                     "snapshots": SerializedSnapshots(self.bundle_dir / "state" / route_name),
                 }
+        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+            for route_name in ("test_pooled", "test_only"):
+                if route_name == "test_only" and not self.manifest.get("test_dual_bundle"):
+                    continue
+                test_predictor = _load_predictor(self.bundle_dir / "models" / route_name, threads)
+                self._routes[route_name] = {
+                    "format": "TEST",
+                    "sim": test_predictor,
+                    "ball": NeuralEnsemblePredictor(
+                        test_predictor.models,
+                        test_predictor.temperatures,
+                        test_predictor.encoder,
+                        test_predictor.vocabs,
+                        chunk_size=test_predictor.chunk_size,
+                    ),
+                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / route_name),
+                }
         default_route = "pooled" if "pooled" in self._routes else "ipl"
         self.sim_predictor = self._routes[default_route]["sim"]
         self.ball_predictor = self._routes[default_route]["ball"]
@@ -338,8 +355,30 @@ class PredictorService:
         if event_table is None:
             event_table = _load_event_table(self.bundle_dir)
         self.event_tables: dict[str, EventTable] = {"T20": event_table}
-        if predictor is None and self.manifest.get("bundle_format_version", 2) == 5:
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6):
             self.event_tables["ODI"] = _load_event_table(self.bundle_dir, "event_table_odi.npz")
+        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+            self.event_tables["TEST"] = _load_event_table(self.bundle_dir, "event_table_test.npz")
+        # Multi-day simulator calibration (time budget + follow-on
+        # rates) ships in the v6 bundle; absent on older bundles.
+        self.test_time_budgets: dict[int, Any] = {}
+        self.test_follow_on_rates: dict[str, float] | None = None
+        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+            from cricket_predictor.simulator.test_match import TimeBudget
+
+            budget_path = self.bundle_dir / "state" / "test_time_budget.npz"
+            if budget_path.is_file():
+                arrays = np.load(budget_path)
+                for days in (4, 5):
+                    key = f"lost_balls_{days}day"
+                    if key in arrays:
+                        self.test_time_budgets[days] = TimeBudget(
+                            lost_balls_samples={days: arrays[key].astype(np.int64)},
+                            scheduled_days=days,
+                        )
+            rates_path = self.bundle_dir / "state" / "test_follow_on.json"
+            if rates_path.is_file():
+                self.test_follow_on_rates = json.loads(rates_path.read_text()).get("rates")
         if metadata is None:
             metadata = json.loads((self.bundle_dir / "data" / "metadata.json").read_text())
         self.snapshot_provider = snapshot_provider
@@ -419,6 +458,15 @@ class PredictorService:
                 f"Competition {competition!r} is not supported by the served bundle "
                 f"(supported: {sorted(self.supported_competitions)})"
             )
+        if self.competition_format(competition) == "TEST":
+            if competition == "test" and "test_only" in self._routes:
+                return self._routes["test_only"]
+            if "test_pooled" in self._routes:
+                return self._routes["test_pooled"]
+            raise ValueError(
+                f"Competition {competition!r} needs the Test model, which is "
+                "not in the served bundle (needs bundle format v6)."
+            )
         if self.competition_format(competition) == "ODI":
             if competition == "odi" and "odi_only" in self._routes:
                 return self._routes["odi_only"]
@@ -475,6 +523,8 @@ class PredictorService:
         season_start_year: int = 2025,
         bowling_plan: tuple[str | None, ...] | None = None,
         innings_overs: float | None = None,
+        innings_totals: tuple[dict[str, Any], ...] = (),
+        match_legal_balls_before_innings: int = 0,
     ) -> InningsContext:
         route = self._route(competition)
         provider = route.get("snapshots") or self.snapshot_provider
@@ -494,7 +544,18 @@ class PredictorService:
 
         match_format = route.get("format", "T20")
         scheduled_overs = FORMAT_OVERS[match_format]
-        total_overs = innings_overs if innings_overs else scheduled_overs
+        if match_format == "TEST":
+            from cricket_predictor.competitions import (
+                LEGAL_BALLS_PER_DAY,
+                scheduled_days_of,
+            )
+
+            scheduled_days = scheduled_days_of(competition) or 5
+            total_legal_balls = scheduled_days * LEGAL_BALLS_PER_DAY
+        else:
+            scheduled_days = 0
+            total_overs = innings_overs if innings_overs else scheduled_overs
+            total_legal_balls = int(round(total_overs * 6))
         return InningsContext(
             batting_team=batting_team,
             bowling_team=bowling_team,
@@ -506,11 +567,14 @@ class PredictorService:
             season_start_year=season_start_year,
             innings_number=innings_number,
             target_runs=target_runs,
-            total_legal_balls=int(round(total_overs * 6)),
+            total_legal_balls=total_legal_balls,
             max_bowler_overs=FORMAT_MAX_BOWLER_OVERS[match_format],
             match_format=match_format,
             overs_per_innings=scheduled_overs,
             bowling_plan=bowling_plan,
+            scheduled_days=scheduled_days,
+            innings_totals=tuple(innings_totals),
+            match_legal_balls_before_innings=match_legal_balls_before_innings,
             snapshot=bundle,
         )
 
@@ -562,11 +626,12 @@ class PredictorService:
 
         scheduled = FORMAT_OVERS[route.get("format", "T20")]
         plan = None
-        if legal_balls % 6 == 0:
+        if legal_balls % 6 == 0 and scheduled:
             plan = tuple(
                 request["bowler_id"] if over == request["over"] else None
                 for over in range(scheduled)
             )
+        innings_totals = tuple(request.get("innings_totals") or ())
         context = self._context(
             competition=competition,
             batting_team=request["batting_team"],
@@ -578,6 +643,11 @@ class PredictorService:
             target_runs=request.get("target_runs"),
             bowling_plan=plan,
             innings_overs=request.get("innings_overs"),
+            innings_totals=innings_totals,
+            match_legal_balls_before_innings=int(
+                request.get("match_legal_balls_before_innings")
+                or sum(int(t.get("legal_balls", 0)) for t in innings_totals)
+            ),
         )
         initial = InitialState(
             score=request["score"],
@@ -608,13 +678,19 @@ class PredictorService:
                 }
             },
         )
-        state = SimulationState([context], [1], [initial])
+        if route.get("format") == "TEST":
+            state = self._test_single_state(request, context, batting_order, bowling_pool)
+        else:
+            state = SimulationState([context], [1], [initial])
         ball_predictor = route["ball"]
         with self._ball_lock:
             prepare = getattr(ball_predictor, "prepare", None)
             if callable(prepare):
-                prepare([context])
-            state.ensure_bowler(np.array([0]))
+                # Test states carry one context per team x innings; the
+                # predictor indexes entity codes by state.context_idx.
+                prepare(state.contexts if route.get("format") == "TEST" else [context])
+            if route.get("format") != "TEST":
+                state.ensure_bowler(np.array([0]))
             probabilities = np.asarray(
                 ball_predictor.predict(state, np.array([0])), dtype=np.float64
             )[0]
@@ -757,6 +833,10 @@ class PredictorService:
         seed = int(request.get("seed", 42))
         competition = request.get("competition") or "ipl"
         route = self._route(competition)
+        if route.get("format") == "TEST":
+            result = self._simulate_test_match(request, route, n_sims=n_sims, seed=seed)
+            self._sim_cache.put(key, result)
+            return result
         batting_order = self._order_with(
             request["batting_team"],
             list(request["batting_order"]),
@@ -931,12 +1011,294 @@ class PredictorService:
         self._sim_cache.put(key, response)
         return response
 
+    # -- multi-day (Test/first-class) serving, Milestone 13 ---------------
+
+    def _test_setup_and_entry(
+        self, request: dict[str, Any], route: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        """Build TestMatchSetup/TestEntryState from an API/live request.
+
+        Request carries the current innings (batting/bowling teams,
+        order/pool, score state) plus completed ``innings_totals``
+        (team names). The other team's order/pool come from
+        ``other_batting_order``/``other_bowling_pool`` when supplied,
+        else the bundle squad for that team.
+        """
+        from cricket_predictor.competitions import scheduled_days_of
+        from cricket_predictor.simulator.test_match import TestEntryState, TestMatchSetup
+
+        competition = request.get("competition") or "test"
+        batting_team = request["batting_team"]
+        bowling_team = request["bowling_team"]
+        batting_order = self._order_with(
+            batting_team, list(request.get("batting_order") or []), competition=competition
+        )
+        bowling_pool = self._pool_with(
+            bowling_team,
+            list(dict.fromkeys(request.get("bowling_pool") or [])),
+            competition=competition,
+        )
+        other_order = self._order_with(
+            bowling_team,
+            list(request.get("other_batting_order") or []),
+            competition=competition,
+        )
+        other_pool = self._pool_with(
+            batting_team,
+            list(dict.fromkeys(request.get("other_bowling_pool") or [])),
+            competition=competition,
+        )
+        # Team 0 is the side that batted first when known, else the
+        # current batting side; probabilities are reported by team name.
+        totals_in = list(request.get("innings_totals") or [])
+        if totals_in:
+            first_team = totals_in[0].get("team")
+            team_names = (
+                (first_team, bowling_team if first_team == batting_team else batting_team)
+                if first_team in (batting_team, bowling_team)
+                else (batting_team, bowling_team)
+            )
+        else:
+            team_names = (batting_team, bowling_team)
+        orders_by_team = {batting_team: tuple(batting_order), bowling_team: tuple(other_order)}
+        pools_by_team = {bowling_team: tuple(bowling_pool), batting_team: tuple(other_pool)}
+        provider = route.get("snapshots") or self.snapshot_provider
+        snapshots = []
+        for team in team_names:
+            other = team_names[1] if team == team_names[0] else team_names[0]
+            snapshots.append(
+                provider.bundle_for(
+                    list(orders_by_team[team]),
+                    list(pools_by_team[other]),
+                    request.get("venue_id"),
+                    team,
+                    other,
+                    competition_id=competition,
+                )
+            )
+        from cricket_predictor.competitions import rules_version_for
+
+        setup = TestMatchSetup(
+            competition=competition,
+            team_names=(team_names[0], team_names[1]),
+            batting_orders=(orders_by_team[team_names[0]], orders_by_team[team_names[1]]),
+            bowling_pools=(pools_by_team[team_names[0]], pools_by_team[team_names[1]]),
+            venue_id=request.get("venue_id"),
+            rules_version=rules_version_for(competition, 2025),
+            toss_decision=request.get("toss_decision"),
+            scheduled_days=scheduled_days_of(competition) or 5,
+            snapshots=(snapshots[0], snapshots[1]),
+        )
+        innings_number = int(request.get("innings_number", 1))
+        if len(totals_in) != innings_number - 1:
+            raise ValueError(
+                "innings_totals must list every completed innings "
+                f"({innings_number - 1} expected for innings {innings_number})"
+            )
+        if any(total.get("team") not in team_names for total in totals_in):
+            raise ValueError("innings_totals teams must be the two match teams")
+        totals = tuple(
+            {
+                "team": team_names.index(total["team"]),
+                "runs": int(total.get("runs", 0)),
+                "wickets": int(total.get("wickets", 0)),
+                "legal_balls": int(total.get("legal_balls", 0)),
+            }
+            for total in totals_in
+        )
+        legal_balls = int(request.get("over", 0)) * 6 + int(request.get("ball_in_over", 0))
+        if request.get("legal_balls") is not None:
+            legal_balls = int(request["legal_balls"])
+        striker_id = request.get("striker_id") or batting_order[0]
+        non_striker_id = request.get("non_striker_id") or batting_order[1]
+        striker_pos = batting_order.index(striker_id) if striker_id in batting_order else 0
+        non_striker_pos = (
+            batting_order.index(non_striker_id) if non_striker_id in batting_order else 1
+        )
+        figures: dict[int, dict[str, int]] = {}
+        for entry_fig in request.get("batter_figures", []):
+            if entry_fig["player_id"] in batting_order:
+                figures[batting_order.index(entry_fig["player_id"])] = {
+                    "balls": entry_fig.get("balls", 0),
+                    "runs": entry_fig.get("runs", 0),
+                }
+        if request.get("striker_runs") is not None:
+            figures[striker_pos] = {
+                "balls": request.get("striker_balls", 0),
+                "runs": request.get("striker_runs", 0),
+            }
+            figures[non_striker_pos] = {
+                "balls": request.get("non_striker_balls", 0),
+                "runs": request.get("non_striker_runs", 0),
+            }
+        bowler_figures = {
+            entry_fig["player_id"]: {
+                "legal": entry_fig.get("legal_balls", 0),
+                "attempts": entry_fig.get("legal_balls", 0),
+                "conceded": entry_fig.get("runs_conceded", 0),
+                "wickets": entry_fig.get("wickets", 0),
+            }
+            for entry_fig in request.get("bowler_figures", [])
+        }
+        if request.get("bowler_id") and request.get("bowler_legal_balls") is not None:
+            bowler_figures[request["bowler_id"]] = {
+                "legal": request.get("bowler_legal_balls", 0),
+                "attempts": request.get("bowler_legal_balls", 0),
+                "conceded": request.get("bowler_runs_conceded", 0),
+                "wickets": request.get("bowler_wickets", 0),
+            }
+        entry = TestEntryState(
+            innings_number=innings_number,
+            batting_team=team_names.index(batting_team),
+            innings_totals=totals,
+            score=int(request.get("score", 0)),
+            wickets=int(request.get("wickets", 0)),
+            legal_balls=legal_balls,
+            striker_pos=striker_pos,
+            non_striker_pos=non_striker_pos,
+            next_batter_pos=min(max(striker_pos, non_striker_pos) + 1, len(batting_order) - 1),
+            batter_figures=figures,
+            bowler_figures=bowler_figures,
+            partnership_runs=int(request.get("partnership_runs", 0)),
+            partnership_balls=int(request.get("partnership_balls", 0)),
+            current_bowler_id=request.get("current_bowler_id") or request.get("bowler_id"),
+            previous_bowler_id=request.get("previous_bowler_id"),
+            match_legal_balls_before_innings=(
+                int(request["match_legal_balls_before_innings"])
+                if request.get("match_legal_balls_before_innings") is not None
+                else None
+            ),
+        )
+        return setup, entry
+
+    def _test_single_state(
+        self,
+        request: dict[str, Any],
+        context: InningsContext,
+        batting_order: list[str],
+        bowling_pool: list[str],
+    ) -> Any:
+        """One-row TestSimulationState for next-ball prediction."""
+        from cricket_predictor.simulator.test_match import TestSimulationState
+
+        route = self._route(request.get("competition") or "test")
+        setup, entry = self._test_setup_and_entry(
+            {
+                **request,
+                "batting_order": batting_order,
+                "bowling_pool": bowling_pool,
+            },
+            route,
+        )
+        state = TestSimulationState(setup, entry, 1, available_balls=np.array([setup.budget_balls]))
+        # The ball predictor prepares on the state's contexts; align the
+        # single row's context snapshot with the request context.
+        state.contexts[state.context_idx[0]] = context
+        if state.bowler_idx[0] < 0 and request.get("bowler_id") in bowling_pool:
+            state.bowler_idx[0] = bowling_pool.index(request["bowler_id"])
+        return state
+
+    def _simulate_test_match(
+        self, request: dict[str, Any], route: dict[str, Any], *, n_sims: int, seed: int
+    ) -> dict[str, Any]:
+        """Win/draw/loss simulation for a multi-day match state."""
+        from cricket_predictor.simulator.test_match import (
+            simulate_test_match,
+        )
+
+        # Multi-day sims are ~2,700 balls: default/cap lower than
+        # limited overs unless the caller explicitly asks.
+        n_sims = min(n_sims, int(os.environ.get("CRICKET_TEST_MAX_SIMS", "1000")))
+        setup, entry = self._test_setup_and_entry(request, route)
+        latent_factors = request.get("_latent_factors")
+        sim_predictor = route["sim"]
+        if latent_factors:
+            factors = np.asarray(latent_factors, dtype=np.float64)
+            if len(factors) != n_sims:
+                rng = np.random.default_rng(seed)
+                factors = factors[rng.integers(0, len(factors), size=n_sims)]
+            sim_predictor = FactorPredictor(route["sim"], factors, "TEST")
+        days = int(setup.scheduled_days or 5)
+        with self._sim_lock:
+            result = simulate_test_match(
+                setup,
+                sim_predictor,
+                self.event_tables.get("TEST", self.event_table),
+                entry=entry,
+                n_sims=n_sims,
+                seed=seed,
+                time_budget=self.test_time_budgets.get(days),
+                follow_on_rates=self.test_follow_on_rates,
+            )
+        probabilities = result.probabilities()
+        team_names = setup.team_names
+        innings_summaries = []
+        for innings_index in range(4):
+            runs = result.innings_runs[:, innings_index]
+            played = runs >= 0
+            if not played.any():
+                innings_summaries.append(
+                    {"innings_number": innings_index + 1, "played_probability": 0.0}
+                )
+                continue
+            teams = result.innings_team[played, innings_index]
+            innings_summaries.append(
+                {
+                    "innings_number": innings_index + 1,
+                    "played_probability": float(played.mean()),
+                    "batting_team": team_names[int(np.bincount(teams, minlength=2).argmax())],
+                    "runs": summarise_distribution(runs[played]),
+                    "wickets": summarise_distribution(
+                        result.innings_wickets[played, innings_index]
+                    ),
+                    "declared_probability": float(result.declared[played, innings_index].mean()),
+                }
+            )
+        current = innings_summaries[entry.innings_number - 1]
+        response = {
+            "model_version": self.model_version,
+            "n_sims": n_sims,
+            "seed": seed,
+            "format": "TEST",
+            "innings": {
+                "n_sims": n_sims,
+                "final_score": current.get("runs"),
+                "final_wickets": current.get("wickets"),
+            },
+            "test_match": {
+                "teams": list(team_names),
+                "win_draw_loss": {
+                    team_names[0]: probabilities["team_0_win"],
+                    "draw": probabilities["draw"],
+                    team_names[1]: probabilities["team_1_win"],
+                    "tie": probabilities["tie"],
+                },
+                "innings": innings_summaries,
+                "follow_on_probability": float(result.follow_on_enforced.mean()),
+                "match_legal_balls": summarise_distribution(result.match_legal_balls),
+                "assumptions": (
+                    f"{days}-day match, 90 overs/day scheduled; remaining "
+                    "time sampled from the pre-2025 lost-time distribution "
+                    "(rain/bad light), declaration and follow-on policies "
+                    "are empirical heuristics. Overs remaining are "
+                    "estimated, not known."
+                ),
+            },
+            "state": {k: v for k, v in request.items() if not k.startswith("_")},
+        }
+        if latent_factors:
+            response["conditions"] = request.get("_latent_summary")
+        return response
+
     def model_report(self) -> dict[str, Any]:
-        from cricket_predictor.api.report_data import ODI_MODEL_REPORT
+        from cricket_predictor.api.report_data import ODI_MODEL_REPORT, TEST_MODEL_REPORT
 
         report = dict(MODEL_REPORT)
         if "odi_pooled" in self._routes and ODI_MODEL_REPORT is not None:
             report["odi"] = ODI_MODEL_REPORT
+            report["model_version"] = self.model_version
+        if "test_pooled" in self._routes and TEST_MODEL_REPORT is not None:
+            report["test"] = TEST_MODEL_REPORT
             report["model_version"] = self.model_version
         return report
 

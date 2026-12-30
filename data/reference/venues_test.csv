@@ -1,0 +1,181 @@
+venue_id,venue_name,city,latitude,longitude,timezone,coordinate_precision,coordinate_source,country
+011e780e,"ACH Group Stadium, Adelaide",Adelaide,-34.92866,138.59863,Australia/Adelaide,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+ca92c7ab,Adelaide Oval,Adelaide,-34.92866,138.59863,Australia/Adelaide,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+0cef2db0,"Aigburth, Liverpool",Liverpool,53.41058,-2.97794,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+5a232ad1,"Allan Border Field, Brisbane",Brisbane,-27.46794,153.02809,Australia/Brisbane,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+aa30d19d,"Amini Park, Port Moresby",Port Moresby,-9.47723,147.1509,Pacific/Port_Moresby,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Papua New Guinea
+deae8c56,"Andhra Cricket Association-Visakhapatnam District Cricket Association Stadium, Visakhapatnam",Visakhapatnam,17.68009,83.20161,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+b46ed39f,"Antigua Recreation Ground, St John's",St John's,17.12096,-61.84329,America/Antigua,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Antigua and Barbuda
+1a82fe4b,"Army Ground, Panagoda",Panagoda,6.9671,81.1447,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+59c5568b,"Arnos Vale Ground, Kingstown",St Vincent,13.16,-61.22,America/St_Vincent,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Saint Vincent and the Grenadines
+656a8f4f,Arundel Castle Cricket Club Ground,Arundel,50.855,-0.557,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+18758283,"Asgiriya Stadium, Kandy",Kandy,7.2906,80.6336,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+5c9da760,"Bangabandhu National Stadium, Dhaka",Dhaka,23.7104,90.40744,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+3e9ce5d3,"Bankstown Oval, Sydney",Sydney,-33.86785,151.20732,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+61e72dcd,"Barsapara Cricket Stadium, Guwahati",Guwahati,26.1844,91.7458,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+993ce27b,"Basin Reserve, Wellington",Wellington,-41.28664,174.77557,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+a0891586,"Bay Oval, Mount Maunganui",Mount Maunganui,-37.64167,176.18611,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+783a2b83,"Bellerive Oval, Hobart",Hobart,-42.87936,147.3294,Australia/Hobart,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+be2a1b44,"Bert Sutcliffe Oval, Lincoln",Lincoln,-43.64,172.49,Pacific/Auckland,city,Manual city centroid correction 2026-12-29 (geocoding name collision),New Zealand
+0d1f3e7c,"Bloomfield Cricket and Athletic Club Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+8d1d7db9,"Brabourne Stadium, Mumbai",Mumbai,19.07283,72.88261,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+a2a2eb9b,"Brian Lara Stadium, Tarouba, Trinidad",Tarouba,10.3,-61.45,America/Port_of_Spain,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Trinidad and Tobago
+89068030,Brisbane Cricket Ground,Brisbane,-27.46794,153.02809,Australia/Brisbane,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+f5901fcb,"Brunton Memorial Ground, Radlett",Radlett,51.68593,-0.31868,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+960ec193,"Burgher Recreation Club Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+e542d88c,"Cambusdoon New Ground, Ayr",Ayr,55.46273,-4.63393,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+60146a0a,"Castle Park Cricket Ground, Colchester",Colchester,51.88921,0.90421,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+5e7136c5,"Cazalys Stadium, Cairns",Cairns,-16.92366,145.76613,Australia/Brisbane,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+b13bdb45,"Chester Road North Ground, Kidderminster",Kidderminster,52.38819,-2.25,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+2eb1cc24,"Chilaw Marians Cricket Club Ground, Katunayake",Katunayake,7.16992,79.88837,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+b1f9d65d,Chittagong Stadium,Chattogram,22.3384,91.83168,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+67e29339,"Civil Service Cricket Club, Stormont, Belfast",Belfast,54.59682,-5.92541,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+6ab3b11e,"Clontarf Cricket Club Ground, Dublin",Dublin,53.33306,-6.24889,Europe/Dublin,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Ireland
+2592a1a2,"Cobham Oval (New), Whangarei",Whangarei,-35.73167,174.32391,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+ea93d0e0,"Cobham Oval, Whangarei",Whangarei,-35.73167,174.32391,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+57d6be70,"Colin Maiden Park, Auckland",Auckland,-36.84853,174.76349,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+25fd68ff,"College Ground, Cheltenham",Cheltenham,51.90006,-2.07972,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+7b17a134,Colombo Cricket Club Ground,Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+24868794,"Colts Cricket Club Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+afed0e37,"County Ground, Bristol",Bristol,51.45523,-2.59665,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+e70b9a7c,"County Ground, Northampton",Northampton,52.25,-0.88333,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+dac1057e,"Cricket Central, Sydney",Sydney,-33.86785,151.20732,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+4ea2b916,"Cricket Field Road Ground, Horsham",Horsham,51.06314,-0.32757,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+441641a6,"Darren Sammy National Cricket Stadium, Gros Islet, St Lucia",Gros Islet,14.06667,-60.95,America/St_Lucia,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Saint Lucia
+5e64e83c,"De Soysa Cricket Stadium, Moratuwa",Moratuwa,6.773,79.8816,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+11b76a2f,"Drummoyne Oval, Sydney",Sydney,-33.86785,151.20732,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+a48e1e3a,Dubai International Cricket Stadium,Dubai International Cricket Stadium,25.27,55.3,Asia/Dubai,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Arab Emirates
+672f066b,"Eden Gardens, Kolkata",Kolkata,22.56263,88.36304,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+3d631e0e,"Eden Park Outer Oval, Auckland",Auckland,-36.84853,174.76349,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+63714fc3,"Eden Park, Auckland",Auckland,-36.84853,174.76349,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+6b2f7c19,Edgbaston,Birmingham,52.48142,-1.89983,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+eef26f35,"Feroz Shah Kotla, Delhi",Delhi,28.65195,77.23149,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+33ec7769,"Fitzherbert Park, Palmerston North",Palmerston North,-40.35636,175.61113,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+4666efc5,"Gaddafi Stadium, Lahore",Lahore,31.558,74.35071,Asia/Karachi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Pakistan
+2e3b883d,Galle International Stadium,Galle,6.0461,80.2103,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+38a7a67b,"Grace Road, Leicester",Leicester,52.6386,-1.13169,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+2489737f,"Great Barrier Reef Arena, Mackay",Mackay,-21.15345,149.16554,Australia/Brisbane,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+9dd68e5f,"Green Park, Kanpur",Kanpur,26.46523,80.34975,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+8243d26f,"Gymkhana Club Ground, Nairobi",Nairobi,-1.28333,36.81667,Africa/Nairobi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Kenya
+7152cefb,"Hagley Oval, Christchurch",Christchurch,-43.53333,172.63333,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+586b8dfc,Harare Sports Club,Harare,-17.82772,31.05337,Africa/Harare,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Zimbabwe
+4e9b49e9,"Harry Barker Reserve, Gisborne",Gisborne,-38.65333,178.00417,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+7e0fa9a4,Headingley,Leeds,53.79648,-1.54785,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+a682fc55,"Himachal Pradesh Cricket Association Stadium, Dharamsala",Dharamsala,32.22006,76.32013,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+354f95b9,"Holkar Cricket Stadium, Indore",Indore,22.71792,75.8333,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+abca06f8,"ICC Academy, Dubai",Dubai,25.07725,55.30927,Asia/Dubai,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Arab Emirates
+dab94618,"Iqbal Stadium, Faisalabad",Faisalabad,31.41554,73.08969,Asia/Karachi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Pakistan
+cc5717a5,"JSCA International Stadium Complex, Ranchi",Ranchi,23.34316,85.3094,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+b4715b8e,"Jade Stadium, Christchurch",Christchurch,-43.53333,172.63333,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+6a114331,"Junction Oval, Melbourne",Melbourne,-37.814,144.96332,Australia/Melbourne,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+c533c6ab,"Karen Rolton Oval, Adelaide",Adelaide,-34.92866,138.59863,Australia/Adelaide,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+69d54ff1,"Karori Park, Wellington",Wellington,-41.28664,174.77557,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+d2a4ff70,Kensington Oval,Barbados,13.16453,-59.55165,America/Barbados,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Barbados
+6a2a3465,"Khan Shaheb Osman Ali Stadium, Fatullah",Fatullah,23.65,90.49,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+25b64fb5,"Kingsmead, Durban",Durban,-29.8579,31.0292,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+478adcab,"Lavington Sports Oval, Albury",Albury,-36.07482,146.92401,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+c6e9ea3f,Lord's,London,51.50853,-0.12574,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+351ac0b1,"M Chinnaswamy Stadium, Bangalore",Bengaluru,12.97194,77.59369,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+6b0a6071,MA Chidambaram Stadium,Chennai,13.08784,80.27847,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+6f9052c3,"Maharashtra Cricket Association Stadium, Pune",Pune,18.51957,73.85535,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+58512cad,"Mahinda Rajapaksa International Cricket Stadium, Sooriyawewa, Hambantota",Hambantota,6.1241,81.1185,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+20c7c4e4,"Mainpower Oval, Rangiora",Rangiora,-43.30437,172.58356,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+a656b2cd,"Malahide Cricket Ground, Dublin",Dublin,53.33306,-6.24889,Europe/Dublin,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Ireland
+405a8927,"Mangaung Oval, Bloemfontein",Bloemfontein,-29.12107,26.214,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+241ce892,"Manuka Oval, Canberra",Canberra,-35.28346,149.12807,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+65c9b4e7,"Maple Leaf South-West Ground, Toronto",King City,43.92,-79.52,America/Toronto,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Canada
+76b33ab4,"Marrara Cricket Ground, Darwin",Darwin,-12.46113,130.84184,Australia/Darwin,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+189d0732,"McLean Park, Napier",Napier,-39.4926,176.91232,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+291a7a33,Melbourne Cricket Ground,Melbourne,-37.814,144.96332,Australia/Melbourne,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+d9103e0a,"Merchant Taylors' School Ground, Northwood",Northwood,51.61,-0.42,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+7ec079d9,"Mission Road Ground, Mong Kok, Hong Kong",Hong Kong,22.32,114.17,Asia/Hong_Kong,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Hong Kong
+35f11f32,"Molyneux Park, Alexandra",Alexandra,-45.25,169.38,Pacific/Auckland,city,Manual city centroid correction 2026-12-29 (geocoding name collision),New Zealand
+c3607be2,Multan Cricket Stadium,Multan,30.19679,71.47824,Asia/Karachi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Pakistan
+024d9dc3,"National Cricket Stadium, St George's, Grenada",Grenada,12.11667,-61.66667,America/Grenada,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Grenada
+70795294,"National Stadium, Karachi",Karachi,24.8608,67.0104,Asia/Karachi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Pakistan
+c64f0774,"Navy Ground, Welisara",Welisara,7.0281,79.9014,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+7bd43e58,"Nelson Park, Napier",Napier,-39.4926,176.91232,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+d74c0a77,"Nevill Ground, Tunbridge Wells",Tunbridge Wells,51.13,0.26,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+62a31cb3,"New Close County Cricket Ground, Newport, Isle-of-Wight",Newport,50.7,-1.29,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+c28dafd8,"New Road, Worcester",Worcester,52.19,-2.22,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+a899c2b7,"Newlands, Cape Town",Cape Town,-33.92584,18.42322,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+d401b9a8,"Nondescripts Cricket Club Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+d9b94b57,"North Dalton Park, Wollongong",Wollongong,-34.424,150.89345,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+5e0fd54a,"North Marine Road Ground, Scarborough",Scarborough,54.27966,-0.40443,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+03b81561,Oakham School Ground,Oakham,52.66667,-0.73333,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+2a20f4bc,Old Trafford,Manchester,53.48095,-2.23743,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+163af78d,"P Saravanamuttu Stadium, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+b7eee9e3,Pallekele International Cricket Stadium,Kandy,7.2906,80.6336,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+d4582aa6,Panadura Esplanade,Panadura,6.7132,79.9026,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+06b0a3ab,"Park 25 No 2, Adelaide",Adelaide,-34.92866,138.59863,Australia/Adelaide,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+d7c03b20,"Penrhyn Avenue, Rhos-on-Sea, Colwyn Bay",Colwyn Bay,53.29483,-3.72674,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+ba1305a8,Perth Stadium,Perth,-31.95224,115.8614,Australia/Perth,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+bbbe0030,"Police Park Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+01a4fdb1,"Providence Stadium, Guyana",Guyana,5.0,-59.0,America/Guyana,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Guyana
+daf72acd,"Pukekura Park, New Plymouth",New Plymouth,-39.06667,174.08333,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+f4fe4119,"Punjab Cricket Association Stadium, Mohali, Chandigarh",Chandigarh,30.73629,76.7884,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+d2fdb0fb,"Queen's Park Oval, Port of Spain, Trinidad",Trinidad,10.46114,-61.25702,America/Port_of_Spain,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Trinidad and Tobago
+11938200,"Queen's Park, Chesterfield",Chesterfield,53.25,-1.41667,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+b5a89e18,"Queen's Park, Invercargill",Invercargill,-46.4,168.35,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+81137e75,"Queens Sports Club, Bulawayo",Bulawayo,-20.15,28.58333,Africa/Harare,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Zimbabwe
+f2b98fd6,Queenstown Events Centre,Queenstown,-45.03,168.66,Pacific/Auckland,city,Manual city centroid correction 2026-12-29 (geocoding name collision),New Zealand
+146a8a08,"R Premadasa Stadium, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+36a49c1a,"Radlett Cricket Club, Radlett",Radlett,51.68593,-0.31868,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+5094a793,"Rajiv Gandhi International Stadium, Uppal",Hyderabad,17.38405,78.45636,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+4bacac99,Rangiri Dambulla International Stadium,Dambulla,7.86,80.65167,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+64e8f8d7,Rawalpindi Cricket Stadium,Rawalpindi,33.59733,73.0479,Asia/Karachi,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Pakistan
+cc767911,"Riverside Ground, Chester-le-Street",Chester-le-Street,54.85862,-1.57408,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+9a7cfff8,Sabina Park,Jamaica,18.17717,-77.37122,America/Jamaica,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Jamaica
+dea6641b,"Sardar Patel Stadium, Motera, Ahmedabad",Ahmedabad,23.02579,72.58727,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+97ce693c,"Saurashtra Cricket Association Stadium, Rajkot",Rajkot,22.29161,70.79322,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+f380dc0d,"Saxton Oval, Nelson",Nelson,-41.27078,173.28404,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+a1d67071,"Seddon Park, Hamilton",Hamilton,-37.79,175.28,Pacific/Auckland,city,Manual city centroid correction 2026-12-29 (geocoding name collision),New Zealand
+80fc5774,"Senwes Park, Potchefstroom",Potchefstroom,-26.71667,27.1,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+73bb627b,"Shaheed Chandu Stadium, Bogra",Bogra,24.85098,89.37108,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+2fa1bb17,Sharjah Cricket Stadium,Sharjah Cricket Stadium,25.35,55.42,Asia/Dubai,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Arab Emirates
+044842ae,"Sheikh Abu Naser Stadium, Khulna",Khulna,22.80979,89.56439,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+12c104c1,"Sheikh Zayed Stadium, Abu Dhabi",Abu Dhabi,24.45118,54.39696,Asia/Dubai,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Arab Emirates
+a167b335,"Shere Bangla National Stadium, Mirpur",Dhaka,23.7104,90.40744,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+eadbad25,Sinhalese Sports Club Ground,Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+6f27a582,"Sinovich Park, Sinoville, Pretoria",Pretoria,-25.74486,28.18783,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+a1af6c3f,"Sir Vivian Richards Stadium, North Sound, Antigua",North Sound,17.11,-61.78,America/Antigua,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Antigua and Barbuda
+9eecb9ce,"Sophia Gardens, Cardiff",Cardiff,51.48,-3.18,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+9b888386,"Spytty Park, Newport",Newport,51.58,-3.0,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+e8345861,"St George's Park, Port Elizabeth",Port Elizabeth,-33.96109,25.61494,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+daeae01d,"St Helen's, Swansea",Swansea,51.62079,-3.94323,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+50039b09,"St Lawrence Ground, Canterbury",Canterbury,51.27904,1.07992,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+af2acf74,"Stanley Park, Blackpool",Blackpool,53.81667,-3.05,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+3dc422fc,"SuperSport Park, Centurion",Centurion,-25.85891,28.18577,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+7c258abe,"Surrey Village, Maggona",Maggona,6.5041,79.9811,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+3198489d,Sydney Cricket Ground,Sydney,-33.86785,151.20732,Australia/Sydney,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+f5913055,Sylhet International Cricket Stadium,Sylhet,24.89904,91.87198,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh
+4cd78d95,"The County Ground, Beckenham",Beckenham,51.40878,-0.02526,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+4f19260e,"The County Ground, Chelmsford",Chelmsford,51.73575,0.46958,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+d13044cf,"The County Ground, Derby",Derby,52.92277,-1.47663,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+f84ac755,"The County Ground, Hove",Brighton,50.82838,-0.13947,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+cc221190,"The County Ground, Taunton",Taunton,51.01494,-3.10293,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+ef3b90b8,"The Cricket Field, Sedbergh School",Sedbergh,54.32123,-2.52514,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+2363950a,"The John Fretwell Sporting Complex, Nettleworth",Nettleworth,53.2,-1.15,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+b97da5c8,The Oval,London,51.50853,-0.12574,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+0443d94f,"The Rose Bowl, Southampton",Southampton,50.90395,-1.40428,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+b8ad7d72,"Thurstan College Ground, Colombo",Colombo,6.93548,79.84868,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+8357eaa5,"Tony Ireland Stadium, Townsville",Townsville,-19.26639,146.8057,Australia/Brisbane,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+8917f85b,"Traeger Park, Alice Springs",Alice Springs,-23.69748,133.88362,Australia/Darwin,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+6dd8c4ab,"Trafalgar Road Ground, Southport",Southport,53.65,-3.01,Europe/London,city,Manual city centroid correction 2026-12-29 (geocoding name collision),United Kingdom
+93304ba7,Trent Bridge,Nottingham,52.9536,-1.15047,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+0b786e7b,"United Cricket Club Ground, Windhoek",Windhoek,-22.55941,17.08323,Africa/Windhoek,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Namibia
+d9627581,"University Oval, Dunedin",Dunedin,-45.87416,170.50362,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+a36ef8c9,Uxbridge Cricket Club Ground,Uxbridge,51.5489,-0.48211,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+dfed09f0,"Vidarbha Cricket Association Ground, Nagpur",Nagpur,21.14631,79.08491,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+a0fc5764,"Vidarbha Cricket Association Stadium, Jamtha, Nagpur",Nagpur,21.14631,79.08491,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+1fdf4def,"WACA, Perth",Perth,-31.95224,115.8614,Australia/Perth,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Australia
+8e7cb417,"Wanderers Cricket Ground, Windhoek",Windhoek,-22.55941,17.08323,Africa/Windhoek,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Namibia
+fcc90eb2,"Wanderers Stadium, Johannesburg",Johannesburg,-26.20227,28.04363,Africa/Johannesburg,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),South Africa
+9e236baa,"Wankhede Stadium, Mumbai",Mumbai,19.07283,72.88261,Asia/Kolkata,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),India
+ada144d6,"Warner Park, St Kitts",St Kitts,17.3,-62.72,America/St_Kitts,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Saint Kitts and Nevis
+b5b6785c,"Welagedara Stadium, Kurunegala",Kurunegala,7.4839,80.3683,Asia/Colombo,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Sri Lanka
+23d8819f,"Westpac Stadium, Wellington",Wellington,-41.28664,174.77557,Pacific/Auckland,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),New Zealand
+4414dcff,"Windsor Park, Roseau",Dominica,15.3,-61.39,America/Dominica,city,Manual city centroid correction 2026-12-29 (geocoding name collision),Dominica
+3e4de790,"Woodbridge Road, Guildford",Guildford,51.23536,-0.57427,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+bf50d31a,York Cricket Club,York,53.95763,-1.08271,Europe/London,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),United Kingdom
+425055d2,"Zahur Ahmed Chowdhury Stadium, Chittagong",Chattogram,22.3384,91.83168,Asia/Dhaka,city,Open-Meteo geocoding API city centroid (queried 2026-12-29),Bangladesh

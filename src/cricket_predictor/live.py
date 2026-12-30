@@ -22,11 +22,12 @@ Crawler notes (verified 2026-12-27 from the dev VM):
   to a clear "feed unavailable/delayed" state; the rest of the app is
   unaffected.
 
-Predictions are produced for supported men's T20 competitions (the
-pooled Milestone 8 model: IPL, other men's T20 leagues and men's T20
-internationals). Women's, ODI, Test, 100-ball and unrecognised
-competitions are score-only with an explicit reason; a model is never
-run outside its validated competition set. Live inference only: nothing
+Predictions are produced for supported men's competitions, routed by
+format: pooled men's T20 (Milestone 8), pooled men's ODI/List A
+(Milestone 12) and pooled men's Test/first-class (Milestone 13).
+Women's, 100-ball and unrecognised competitions are score-only with an
+explicit reason; a model is never run outside its validated competition
+set, and a format with no model in the served bundle stays score-only. Live inference only: nothing
 here persists live data or tunes anything on it (2026 remains the
 sealed final test).
 """
@@ -82,8 +83,10 @@ def feed_source_note(source: str) -> str:
     article = "an unofficial" if display == "an unofficial" else f"an unofficial {display}"
     return (
         f"Live scores via {article} feed (personal use); may break or "
-        "be delayed. Predictions use the pooled men's T20 model and are "
-        "only shown for supported men's T20 competitions."
+        "be delayed. Predictions use the format-specific men's model "
+        "(T20, ODI/List A or Test/first-class) for the competition and "
+        "are only shown for supported men's competitions in the served "
+        "bundle."
     )
 
 
@@ -186,26 +189,42 @@ def detect_competition(competition: str, description: str = "") -> str | None:
     if "asia cup" in text:
         return "t20i" if ("t20" in text or "twenty20" in text) else "odi"
     hint = _format_hint(competition, description)
-    ordered = sorted(
-        ALL_COMPETITIONS,
-        key=lambda entry: 0 if entry.format == hint else 1,
+    # Named competitions beat generic multi-day descriptors ("4-day",
+    # "first class"), so e.g. a "4-day" World Test Championship match
+    # routes to Tests, while County Championship still routes to fc.
+    generic = {"4 day", "four day", "first class", "test series", "test match", "tests"}
+    candidates = [
+        (entry, alias.replace("-", " "))
+        for entry in ALL_COMPETITIONS
+        for alias in entry.feed_aliases
+    ]
+    candidates.sort(
+        key=lambda item: (
+            0 if item[0].format == hint else 1,
+            1 if item[1] in generic else 0,
+            -len(item[1]),
+        )
     )
-    for entry in ordered:
-        for alias in entry.feed_aliases:
-            alias = alias.replace("-", " ")
-            if re.search(rf"\b{re.escape(alias)}\b", text):
-                return entry.competition_id
+    for entry, alias in candidates:
+        if re.search(rf"\b{re.escape(alias)}\b", text):
+            return entry.competition_id
+    if hint == "TEST" and re.search(r"\btest\b", text):
+        return "test"
     return None
 
 
 def _format_hint(competition: str, description: str, summary: str = "") -> str:
     text = f"{competition} {description} {summary}".lower()
+    if re.search(
+        r"\btest\b|4-day|first-class|first class|county championship|"
+        r"plunket shield|sheffield shield",
+        text,
+    ):
+        return "TEST"
     if "t20" in text or "twenty20" in text:
         return "T20"
-    if "odi" in text or "one-day" in text or "one day" in text:
+    if re.search(r"\bodi\b", text) or "one-day" in text or "one day" in text:
         return "ODI"
-    if "test" in text or "4-day" in text or "first-class" in text:
-        return "Test"
     return "unknown"
 
 
@@ -220,8 +239,8 @@ def predictions_reason(match: dict[str, Any]) -> tuple[bool, str]:
         return (
             False,
             "Predictions are not available for this competition yet "
-            "(supported: men's T20 leagues/internationals and men's "
-            "ODI/List A competitions in the served bundle).",
+            "(supported: men's T20, ODI/List A and Test/first-class "
+            "competitions in the served bundle).",
         )
     feed_format = match.get("format")
     if feed_format not in (None, "", "unknown") and feed_format != format_of(competition_id):
@@ -319,7 +338,7 @@ def parse_summary(payload: Any, *, match_id: str) -> dict[str, Any]:
     description = str(header.get("description", ""))
     match_class = competition.get("class") or {}
     event_type = str(match_class.get("eventType", ""))
-    fmt = {"T20": "T20", "ODI": "ODI", "Test": "Test"}.get(
+    fmt = {"T20": "T20", "ODI": "ODI", "Test": "TEST"}.get(
         event_type, _format_hint(league_name, description)
     )
     status = competition.get("status") or {}
@@ -426,6 +445,25 @@ def parse_summary(payload: Any, *, match_id: str) -> dict[str, Any]:
                     "balls": _overs_to_balls(detail.get("partnershipOvers")),
                 }
 
+    # Completed innings from linescores (multi-day state reconstruction).
+    previous_innings = []
+    for past_period in range(1, period):
+        for team in teams:
+            for linescore in team["linescores"]:
+                if _int(linescore.get("period")) == past_period and (
+                    linescore.get("isBatting") or _int(linescore.get("runs"))
+                ):
+                    previous_innings.append(
+                        {
+                            "number": past_period,
+                            "team": team["name"],
+                            "runs": _int(linescore.get("runs")),
+                            "wickets": _int(linescore.get("wickets")),
+                            "legal_balls": _overs_to_balls(linescore.get("overs")),
+                        }
+                    )
+    status_text = status.get("summary", "")
+    day_match = re.search(r"day\s*(\d)", status_text, flags=re.I)
     match = {
         "id": match_id,
         "competition": league_name,
@@ -444,6 +482,8 @@ def parse_summary(payload: Any, *, match_id: str) -> dict[str, Any]:
             for t in teams
         ],
         "innings": innings,
+        "previous_innings": previous_innings,
+        "day": int(day_match.group(1)) if day_match else None,
         "striker": roles["striker"],
         "non_striker": roles["non_striker"],
         "current_bowler": roles["current_bowler"],
@@ -733,6 +773,10 @@ LIVE_SIMS = int(os.environ.get("CRICKET_LIVE_SIMS", "1500"))
 # set CRICKET_LIVE_SIMS explicitly, ODI live predictions use fewer sims
 # (results are cached per state, so this bounds first-load latency).
 LIVE_SIMS_ODI = LIVE_SIMS if "CRICKET_LIVE_SIMS" in os.environ else min(LIVE_SIMS, 800)
+# Multi-day match sims are ~2,700 balls; live Test predictions default
+# to fewer sims (cached per state; ~46s for 500 from match start on
+# the throttled dev VM, less mid-match), env-overridable.
+LIVE_SIMS_TEST = int(os.environ.get("CRICKET_LIVE_SIMS_TEST", "250"))
 
 
 # --- Particle-filter registry (Milestone 10) --------------------------------
@@ -834,7 +878,12 @@ def live_predictions(
     *,
     n_sims: int = LIVE_SIMS,
 ) -> dict[str, Any]:
-    """Next-ball + simulation summary for a supported live state (T20/ODI).
+    """Next-ball + simulation summary for a supported live state.
+
+    T20/ODI: innings simulation. TEST: multi-innings win/draw/loss
+    simulation from the reconstructed state (completed innings totals
+    from the scorecard; overs remaining are estimated from the fitted
+    lost-time distribution, never presented as known).
 
     Returns a dict with ``available`` False and a reason when the state
     is incomplete (e.g. between innings, striker unknown); the caller
@@ -849,17 +898,22 @@ def live_predictions(
             "available": False,
             "reason": "Waiting for a complete live state (striker/bowler).",
         }
-    if innings.get("number", 1) > 2:
-        return {"available": False, "reason": "Super over: predictions not available."}
     competition_id_early = match.get("competition_id") or ("ipl" if match.get("is_ipl") else None)
     match_format = format_of(competition_id_early) if competition_id_early else "T20"
+    if match_format != "TEST" and innings.get("number", 1) > 2:
+        return {"available": False, "reason": "Super over: predictions not available."}
     if match_format == "ODI":
         n_sims = min(n_sims, LIVE_SIMS_ODI)
-    total_balls = FORMAT_OVERS[match_format] * 6
-    if innings.get("target_overs"):
-        total_balls = int(round(float(innings["target_overs"]) * 6))
-    if innings["wickets"] >= 10 or innings["legal_balls"] >= total_balls:
-        return {"available": False, "reason": "Innings complete."}
+    if match_format == "TEST":
+        n_sims = min(n_sims, LIVE_SIMS_TEST)
+        if innings["wickets"] >= 10:
+            return {"available": False, "reason": "Innings complete."}
+    else:
+        total_balls = FORMAT_OVERS[match_format] * 6
+        if innings.get("target_overs"):
+            total_balls = int(round(float(innings["target_overs"]) * 6))
+        if innings["wickets"] >= 10 or innings["legal_balls"] >= total_balls:
+            return {"available": False, "reason": "Innings complete."}
     if innings["target_runs"] and innings["score"] >= innings["target_runs"]:
         return {"available": False, "reason": "Target reached."}
 
@@ -922,18 +976,32 @@ def live_predictions(
         pool.append(f"live-unknown-bowler-x{filler}")
         filler += 1
 
+    innings_totals = []
+    if match_format == "TEST":
+        for total in match.get("previous_innings") or []:
+            innings_totals.append(
+                {
+                    "team": mapper.team_name(total.get("team", ""), competition_id),
+                    "runs": int(total.get("runs", 0)),
+                    "wickets": int(total.get("wickets", 0)),
+                    "legal_balls": int(total.get("legal_balls", 0)),
+                }
+            )
     state = {
         "competition": competition_id,
         "batting_team": batting_team,
         "bowling_team": bowling_team,
         "venue_id": venue_id,
-        "innings_number": min(innings["number"], 2),
+        "innings_number": (
+            innings["number"] if match_format == "TEST" else min(innings["number"], 2)
+        ),
         "over": innings["over"],
         "ball_in_over": innings["ball_in_over"],
         "score": innings["score"],
         "wickets": innings["wickets"],
         "target_runs": innings["target_runs"],
         "innings_overs": innings.get("target_overs"),
+        "innings_totals": innings_totals,
     }
     conditions = None
     latent_next: dict[str, Any] = {}
@@ -1015,11 +1083,23 @@ def live_predictions(
                 }
             )
     previous_id = mapper.player_id(match.get("previous_bowler"))
+    other_order: list[str] = []
+    for player in match.get("other_batting_order", []):
+        player_id, _known = mapped(player, f"live-unknown-other-batter-{len(other_order)}")
+        if player_id not in other_order:
+            other_order.append(player_id)
+    other_pool: list[str] = []
+    for player in match.get("other_bowling_pool", []):
+        player_id, _known = mapped(player, f"live-unknown-other-bowler-{len(other_pool)}")
+        if player_id not in other_pool:
+            other_pool.append(player_id)
     simulation = service.simulate_innings(
         {
             **state,
             "batting_order": order[:11],
             "bowling_pool": pool,
+            "other_batting_order": other_order[:11],
+            "other_bowling_pool": other_pool,
             "striker_id": striker_id,
             "non_striker_id": non_striker_id,
             "current_bowler_id": bowler_id,
@@ -1122,7 +1202,7 @@ def _cb_state(state: str) -> str:
 
 
 def _cb_format(match_format: str) -> str:
-    return {"T20": "T20", "ODI": "ODI", "TEST": "Test"}.get((match_format or "").upper(), "unknown")
+    return {"T20": "T20", "ODI": "ODI", "TEST": "TEST"}.get((match_format or "").upper(), "unknown")
 
 
 def _cb_score_text(team_score: dict[str, Any] | None) -> str:
@@ -1244,7 +1324,7 @@ def parse_cricbuzz_match(
         legal_balls = _overs_to_balls(miniscore.get("overs"))
         target = miniscore.get("target") or None
         innings = {
-            "number": min(current_id, 2) if current_id else 1,
+            "number": current_id if current_id else 1,
             "batting_team": batting_name,
             "bowling_team": bowling_name,
             "score": _int((miniscore.get("batTeam") or {}).get("teamScore")),
@@ -1302,6 +1382,73 @@ def parse_cricbuzz_match(
                 }
             )
 
+    # Completed innings + the other side's order/pool from the full
+    # scorecard (multi-day state reconstruction).
+    previous_innings = []
+    other_batting_order: list[dict[str, Any]] = []
+    other_bowling_pool: list[dict[str, Any]] = []
+    for past in scorecard.get("scoreCard", []):
+        past_id = _int(past.get("inningsId"))
+        if not past_id or past_id >= (current_id or 1):
+            continue
+        past_bat = past.get("batTeamDetails") or {}
+        past_details = past.get("scoreDetails") or {}
+        previous_innings.append(
+            {
+                "number": past_id,
+                "team": past_bat.get("batTeamName", ""),
+                "runs": _int(past_details.get("runs")),
+                "wickets": _int(past_details.get("wickets")),
+                "legal_balls": _overs_to_balls(past_details.get("overs")),
+            }
+        )
+        if past_bat.get("batTeamName") == bowling_name and not other_batting_order:
+            batsmen = past_bat.get("batsmenData") or {}
+            for position, key in enumerate(
+                sorted(batsmen, key=lambda k: _int(k.split("_")[-1])), start=1
+            ):
+                raw = batsmen[key]
+                other_batting_order.append(
+                    {
+                        "feed_id": str(raw.get("batId", "")),
+                        "name": raw.get("batName", ""),
+                        "batting_name": raw.get("batShortName", raw.get("batName", "")),
+                        "team": bowling_name,
+                        "role": "player",
+                        "runs": 0,
+                        "balls_faced": 0,
+                        "batting_position": position,
+                        "dismissed": False,
+                        "batted": False,
+                        "bowling_legal_balls": 0,
+                        "bowling_runs_conceded": 0,
+                        "bowling_wickets": 0,
+                        "bowled": False,
+                    }
+                )
+        past_bowl = past.get("bowlTeamDetails") or {}
+        if past_bowl.get("bowlTeamName") == batting_name and not other_bowling_pool:
+            bowlers = past_bowl.get("bowlersData") or {}
+            for key in sorted(bowlers, key=lambda k: _int(k.split("_")[-1])):
+                raw = bowlers[key]
+                other_bowling_pool.append(
+                    {
+                        "feed_id": str(raw.get("bowlerId", "")),
+                        "name": raw.get("bowlName", ""),
+                        "batting_name": raw.get("bowlShortName", raw.get("bowlName", "")),
+                        "team": batting_name,
+                        "role": "player",
+                        "runs": 0,
+                        "balls_faced": 0,
+                        "batting_position": 0,
+                        "dismissed": False,
+                        "batted": False,
+                        "bowling_legal_balls": 0,
+                        "bowling_runs_conceded": 0,
+                        "bowling_wickets": 0,
+                        "bowled": False,
+                    }
+                )
     partnership_raw = miniscore.get("partnerShip") or {}
     match = {
         "id": match_id,
@@ -1329,6 +1476,9 @@ def parse_cricbuzz_match(
             },
         ],
         "innings": innings,
+        "previous_innings": previous_innings,
+        "other_batting_order": other_batting_order,
+        "other_bowling_pool": other_bowling_pool,
         "striker": _cb_player(miniscore.get("batsmanStriker"), batting_name, "striker"),
         "non_striker": _cb_player(miniscore.get("batsmanNonStriker"), batting_name, "non-striker"),
         "current_bowler": _cb_player(
@@ -1395,8 +1545,20 @@ def _strip_html(text: str) -> str:
 
 def _slug_format(slug: str) -> str:
     s = slug.lower()
-    if "test" in s:
-        return "Test"
+    if any(
+        marker in s
+        for marker in (
+            "test",
+            "county-championship",
+            "plunket-shield",
+            "sheffield-shield",
+            "first-class",
+            "4-day",
+            "four-day",
+            "major-league-tournament",
+        )
+    ):
+        return "TEST"
     if "odi" in s or "list-a" in s or "one-day" in s:
         return "ODI"
     if "t20" in s or "indian-premier-league" in s or "ipl" in s:
@@ -1431,6 +1593,11 @@ def _html_match(match_id, slug, text, source):
     avail, reason = predictions_reason(
         {"state": state, "is_ipl": is_ipl, "competition_id": competition_id, "format": fmt}
     )
+    if fmt == "TEST" and avail:
+        # HTML sources carry no multi-innings state; be score-only at
+        # list time too, not just in the detail view.
+        avail = False
+        reason = "Multi-innings Test state is not available from this source; score only."
     return {
         "id": match_id,
         "competition": competition,
@@ -1559,7 +1726,12 @@ def _html_detail(match_id, slug, page, source):
             "partnership": {"runs": 0, "balls": 0},
         }
     )
-    if base["predictions_available"] and not (striker and innings):
+    if base.get("format") == "TEST":
+        base["predictions_available"] = False
+        base["predictions_reason"] = (
+            "Multi-innings Test state is not available from this source; score only."
+        )
+    elif base["predictions_available"] and not (striker and innings):
         base["predictions_available"] = False
         base["predictions_reason"] = "live state incomplete from this source"
     return base

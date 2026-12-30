@@ -66,9 +66,29 @@ ODI_PRIOR_SD = np.array([0.04, 0.12], dtype=np.float64)
 ODI_INNINGS_DRIFT_SD = 0.01
 ODI_GATE_PASSED = True
 
+# Men's Test/first-class constants (Milestone 13): loadings fitted on
+# 2024 only (398,373 deliveries, ridge empirical Bayes around the T20
+# loadings); prior scales/drift selected by 2024 sequential replay
+# (best 0.03/0.12/0.005). 2025 gate passed: log loss 1.005758 ->
+# 1.005528 overall (diff -0.000231, match-bootstrap 95% CI
+# [-0.000282, -0.000184]), Test internationals 1.034626 -> 1.034492
+# (diff -0.000134, CI [-0.000223, -0.000049]), ECE intact; enabled by
+# default. See reports/milestone-13-mens-test.md.
+TEST_LOADINGS = np.array(
+    [
+        [-0.3336, 0.9981, -0.0570, 0.3855, 0.1964, 1.0536, 1.0232, -0.7930, 0.1549, 0.2719],
+        [-0.2116, -0.1060, 0.5709, 0.5412, -0.7013, -0.3777, -0.3698, 0.2137, -0.1767, 0.1163],
+    ],
+    dtype=np.float64,
+)
+TEST_PRIOR_SD = np.array([0.03, 0.12], dtype=np.float64)
+TEST_INNINGS_DRIFT_SD = 0.005
+TEST_GATE_PASSED = True
+
 _FORMAT_CONSTANTS = {
     "T20": (LOADINGS, PRIOR_SD, INNINGS_DRIFT_SD, True),
     "ODI": (ODI_LOADINGS, ODI_PRIOR_SD, ODI_INNINGS_DRIFT_SD, ODI_GATE_PASSED),
+    "TEST": (TEST_LOADINGS, TEST_PRIOR_SD, TEST_INNINGS_DRIFT_SD, TEST_GATE_PASSED),
 }
 
 

@@ -545,6 +545,34 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   par score, women's T20, Test; sealed-2026 final test at design
   freeze.
 
+### Milestone 13 — Men's Test / first-class model
+
+- Cricsheet men's Tests (909 matches / 1,750,491 deliveries) + domestic
+  first-class multi-day (2,263 / 3,849,485), all years; 2026 sealed.
+  First-class is County Championship/Plunket/Sheffield/Sri Lanka heavy;
+  no Ranji Trophy archive exists.
+- Point-in-time features + 16 Test extras (lead/deficit, day/session
+  and ball-age proxies, follow-on state, 4th-innings target/required
+  rate, draw pressure); scheduled days assumed 5 (Test) / 4 (FC).
+- Predeclared gates: pooling non-inferiority on Test 2025 (+0.002
+  margin, dual bundle on failure), beat phase/logistic in both
+  buckets, and a weather ablation (per-day morning conditions, no
+  post-start actuals) enabled only if its Test 2025 bootstrap CI is
+  entirely below zero with calibration intact.
+  Pooling gate passed strongly: pooled beats test-only even on Test internationals (2025 log loss 1.0346 vs 1.0370, diff -0.00234, bootstrap CI [-0.00286, -0.00181]), and pooled beats phase/logistic in both buckets (overall 1.0058, ECE 0.0019; logistic 1.0244, phase 1.0442), so a single pooled model ships. Weather ablation failed its gate: on Test internationals pooled+weather was slightly worse (1.0348, diff +0.00018, CI [-0.00016, +0.00054]); overall it was trivially better (1.0057, diff -0.00008, CI [-0.00022, +0.00005]) but not significantly, so weather stays off for Tests.
+- Multi-innings simulator: win/draw/loss from any state, empirical
+  declaration/follow-on policies, fitted lost-time budget, spell/rest
+  bowling allocation. 2025 replay: W/D/L log loss Tests 0.704 vs climatology 0.956 across
+  checkpoints (start worse than climatology, draws under-predicted);
+  FC 1.144 vs 1.078. See report.
+- Bundle format v6 (T20 + ODI + Test), loader accepts v2-v6;
+  format-aware Matchup/Simulator/Live/Model Report; what-if stays
+  limited-overs only (Test what-if deferred).
+- See `reports/milestone-13-mens-test.md`.
+- Queue after this: batting-order/bowling-allocation optimizer + par
+  score, women's T20 then ODI, Test what-if; sealed-2026 final test
+  at design freeze.
+
 ## 12. Decisions already made in this plan
 
 - IPL first, then pooled men's T20 (Milestone 8); women's/ODI/Test separate models later

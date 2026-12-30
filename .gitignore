@@ -12,10 +12,16 @@ data/raw/*
 !data/raw/.gitkeep
 !data/raw/source_manifest.json
 !data/raw/t20_source_manifest.json
+!data/raw/odi_source_manifest.json
+!data/raw/test_source_manifest.json
 data/processed/*
 !data/processed/.gitkeep
 data/processed-t20/*
 !data/processed-t20/.gitkeep
+data/processed-odi/*
+!data/processed-odi/.gitkeep
+data/processed-test/*
+!data/processed-test/.gitkeep
 artifacts/*
 !artifacts/.gitkeep
 *.egg-info/

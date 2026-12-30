@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field, model_validator
 from cricket_predictor.api.bundle import BundleError
 from cricket_predictor.api.report_data import MODEL_VERSION
 from cricket_predictor.api.service import MAX_SIMS, MIN_SIMS, PredictorService
+from cricket_predictor.competitions import format_of
 from cricket_predictor.live import (
     LiveFeedService,
     live_enabled,
@@ -49,6 +50,15 @@ logger = logging.getLogger("cricket_predictor.api")
 SIM_TIMEOUT_SECONDS = float(os.environ.get("CRICKET_SIM_TIMEOUT_SECONDS", "120"))
 
 
+class InningsTotal(BaseModel):
+    """Completed innings total for multi-day states (Milestone 13)."""
+
+    team: str
+    runs: int = Field(ge=0, le=1200)
+    wickets: int = Field(default=10, ge=0, le=10)
+    legal_balls: int = Field(default=0, ge=0, le=3000)
+
+
 class NextBallRequest(BaseModel):
     competition: str = "ipl"
     batting_team: str
@@ -57,28 +67,36 @@ class NextBallRequest(BaseModel):
     non_striker_id: str
     bowler_id: str
     venue_id: str | None = None
-    innings_number: int = Field(default=1, ge=1, le=2)
-    over: int = Field(default=0, ge=0, le=49)
+    innings_number: int = Field(default=1, ge=1, le=4)
+    over: int = Field(default=0, ge=0, le=300)
     ball_in_over: int = Field(default=0, ge=0, le=5)
-    score: int = Field(default=0, ge=0, le=600)
+    score: int = Field(default=0, ge=0, le=1200)
     wickets: int = Field(default=0, ge=0, le=9)
-    target_runs: int | None = Field(default=None, ge=1, le=650)
+    target_runs: int | None = Field(default=None, ge=1, le=1300)
     innings_overs: float | None = Field(default=None, ge=5, le=50)
-    striker_runs: int = Field(default=0, ge=0, le=300)
-    striker_balls: int = Field(default=0, ge=0, le=300)
-    non_striker_runs: int = Field(default=0, ge=0, le=300)
-    non_striker_balls: int = Field(default=0, ge=0, le=300)
-    partnership_runs: int = Field(default=0, ge=0, le=600)
-    partnership_balls: int = Field(default=0, ge=0, le=300)
-    bowler_legal_balls: int = Field(default=0, ge=0, le=59)
-    bowler_runs_conceded: int = Field(default=0, ge=0, le=300)
-    bowler_wickets: int = Field(default=0, ge=0, le=10)
+    striker_runs: int = Field(default=0, ge=0, le=500)
+    striker_balls: int = Field(default=0, ge=0, le=900)
+    non_striker_runs: int = Field(default=0, ge=0, le=500)
+    non_striker_balls: int = Field(default=0, ge=0, le=900)
+    partnership_runs: int = Field(default=0, ge=0, le=800)
+    partnership_balls: int = Field(default=0, ge=0, le=1200)
+    bowler_legal_balls: int = Field(default=0, ge=0, le=900)
+    bowler_runs_conceded: int = Field(default=0, ge=0, le=600)
+    bowler_wickets: int = Field(default=0, ge=0, le=20)
+    innings_totals: list[InningsTotal] = Field(default_factory=list, max_length=3)
+    match_legal_balls_before_innings: int | None = Field(default=None, ge=0, le=4000)
 
     @model_validator(mode="after")
     def _check_state(self) -> NextBallRequest:
         if self.striker_id == self.non_striker_id:
             raise ValueError("striker and non-striker must differ")
-        if self.innings_number == 2 and self.target_runs is None:
+        if format_of(self.competition) == "TEST":
+            if len(self.innings_totals) != self.innings_number - 1:
+                raise ValueError(
+                    "innings_totals must list every completed innings "
+                    f"({self.innings_number - 1} expected for innings {self.innings_number})"
+                )
+        elif self.innings_number == 2 and self.target_runs is None and not self.innings_totals:
             raise ValueError("target_runs is required for a chase (innings 2)")
         if self.target_runs is not None and self.score >= self.target_runs:
             raise ValueError("score has already reached the target")
@@ -87,15 +105,15 @@ class NextBallRequest(BaseModel):
 
 class BatterFigures(BaseModel):
     player_id: str
-    runs: int = Field(default=0, ge=0, le=300)
-    balls: int = Field(default=0, ge=0, le=300)
+    runs: int = Field(default=0, ge=0, le=500)
+    balls: int = Field(default=0, ge=0, le=900)
 
 
 class BowlerFigures(BaseModel):
     player_id: str
-    legal_balls: int = Field(default=0, ge=0, le=60)
-    runs_conceded: int = Field(default=0, ge=0, le=300)
-    wickets: int = Field(default=0, ge=0, le=10)
+    legal_balls: int = Field(default=0, ge=0, le=900)
+    runs_conceded: int = Field(default=0, ge=0, le=600)
+    wickets: int = Field(default=0, ge=0, le=20)
 
 
 class SimulateRequest(BaseModel):
@@ -103,14 +121,14 @@ class SimulateRequest(BaseModel):
     batting_team: str
     bowling_team: str
     batting_order: list[str] = Field(min_length=2, max_length=11)
-    bowling_pool: list[str] = Field(min_length=5, max_length=11)
+    bowling_pool: list[str] = Field(min_length=2, max_length=11)
     venue_id: str | None = None
-    innings_number: int = Field(default=1, ge=1, le=2)
-    over: int = Field(default=0, ge=0, le=49)
+    innings_number: int = Field(default=1, ge=1, le=4)
+    over: int = Field(default=0, ge=0, le=300)
     ball_in_over: int = Field(default=0, ge=0, le=5)
-    score: int = Field(default=0, ge=0, le=600)
+    score: int = Field(default=0, ge=0, le=1200)
     wickets: int = Field(default=0, ge=0, le=9)
-    target_runs: int | None = Field(default=None, ge=1, le=650)
+    target_runs: int | None = Field(default=None, ge=1, le=1300)
     innings_overs: float | None = Field(default=None, ge=5, le=50)
     striker_id: str | None = None
     non_striker_id: str | None = None
@@ -118,6 +136,10 @@ class SimulateRequest(BaseModel):
     previous_bowler_id: str | None = None
     batter_figures: list[BatterFigures] = Field(default_factory=list)
     bowler_figures: list[BowlerFigures] = Field(default_factory=list)
+    innings_totals: list[InningsTotal] = Field(default_factory=list, max_length=3)
+    match_legal_balls_before_innings: int | None = Field(default=None, ge=0, le=4000)
+    other_batting_order: list[str] = Field(default_factory=list, max_length=11)
+    other_bowling_pool: list[str] = Field(default_factory=list, max_length=11)
     n_sims: int = Field(default=2000, ge=MIN_SIMS, le=MAX_SIMS)
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
 
@@ -127,7 +149,13 @@ class SimulateRequest(BaseModel):
             raise ValueError("batting_order contains duplicates")
         if len(set(self.bowling_pool)) != len(self.bowling_pool):
             raise ValueError("bowling_pool contains duplicates")
-        if self.innings_number == 2 and self.target_runs is None:
+        if format_of(self.competition) == "TEST":
+            if len(self.innings_totals) != self.innings_number - 1:
+                raise ValueError(
+                    "innings_totals must list every completed innings "
+                    f"({self.innings_number - 1} expected for innings {self.innings_number})"
+                )
+        elif self.innings_number == 2 and self.target_runs is None and not self.innings_totals:
             raise ValueError("target_runs is required for a chase (innings 2)")
         if self.target_runs is not None and self.score >= self.target_runs:
             raise ValueError("score has already reached the target")
@@ -364,7 +392,10 @@ def create_app(
 
     @app.get("/api/model-report")
     async def model_report() -> dict[str, Any]:
-        return get_service().model_report() if service else _report_without_bundle()
+        try:
+            return get_service().model_report()
+        except HTTPException:
+            return _report_without_bundle()
 
     @app.exception_handler(404)
     async def not_found(request: Request, exc: Any) -> JSONResponse:

@@ -98,7 +98,7 @@ def test_detect_competition() -> None:
     assert detect_competition("SA20", "Match 3") == "sat"
     assert detect_competition("Women's Premier League", "WPL T20") is None
     assert detect_competition("The Hundred", "") is None
-    assert detect_competition("County Championship", "") is None
+    assert detect_competition("County Championship", "") == "fc"  # M13
     assert detect_competition("ICC Men's T20 World Cup", "") == "t20i"
     assert detect_competition("Asia Cup", "T20 final") == "t20i"
     assert detect_competition("Asia Cup", "ODI final") == "odi"

@@ -1,4 +1,4 @@
-"""Canonical men's competition registry (Milestones 8 and 12).
+"""Canonical men's competition registry (Milestones 8, 12 and 13).
 
 One entry per Cricsheet download included in the pooled men's T20 model.
 ``competition_id`` is the stable internal key used in canonical tables,
@@ -7,10 +7,10 @@ features, model embeddings, bundle metadata, the API and live-feed mapping;
 under https://cricsheet.org/downloads/.
 
 Excluded by design (see reports/milestone-8-pooled-t20.md): The Hundred
-(100-ball), all women's competitions (separate model later), Test/
-multi-day formats, non-official T20 internationals, and the European T20
-Premier League / CSA Pro20 downloads whose archive codes could not be
-verified against Cricsheet's download index.
+(100-ball), all women's competitions (separate model later), non-official
+T20 internationals, and the European T20 Premier League / CSA Pro20
+downloads whose archive codes could not be verified against Cricsheet's
+download index.
 
 Milestone 12 adds men's ODI/List A (``ODI_COMPETITIONS``). Cricsheet
 coverage verified against its download index on 2026-12-28: men's ODIs
@@ -23,6 +23,19 @@ One-Day Cup/Marsh Cup (``odc``, 127), Sri Lanka Major Clubs Limited Over
 League / Challenge League / ACC events), bucketed as ``ola``. There is
 no Cricsheet archive for the Vijay Hazare Trophy, Ford Trophy, CSA
 One-Day Cup or Super50; those competitions are absent, not assumed.
+
+Milestone 13 adds men's Test / first-class (``TEST_COMPETITIONS``):
+Cricsheet men's Tests (``tests_male_json.zip``, 909 matches, 16 further
+matches withheld under Cricsheet's Afghanistan policy) and men's
+multi-day matches (``mdms_male_json.zip``, 2,263 matches: County
+Championship, Plunket Shield, Sheffield Shield, Sri Lanka Major League
+Tournament, ICC Intercontinental Cup). Both buckets carry canonical
+format ``TEST``; there is no fixed overs-per-innings, so
+``overs_per_innings``/``max_bowler_overs`` are 0 sentinels (unlimited)
+and the scheduled length is in days (``scheduled_days``: 5 for Tests,
+4 for first-class; individual exceptions such as 4-day Tests or 5-day
+county finals are not identifiable from Cricsheet and are documented as
+an assumption in reports/milestone-13-mens-test.md).
 """
 
 from __future__ import annotations
@@ -39,16 +52,22 @@ class Competition:
     # series/match names. Order in COMPETITIONS matters: more specific
     # competitions are listed before generic ones.
     feed_aliases: tuple[str, ...] = ()
-    # "T20" (20 overs) or "ODI" (50 overs, incl. domestic List A).
+    # "T20" (20 overs), "ODI" (50 overs, incl. domestic List A) or
+    # "TEST" (multi-day; no fixed innings length).
     format: str = "T20"
+    # Scheduled match length in days for multi-day formats (0 otherwise).
+    scheduled_days: int = 0
 
     @property
     def overs_per_innings(self) -> int:
-        return 50 if self.format == "ODI" else 20
+        # 0 is the multi-day sentinel: innings end at 10 wickets or a
+        # declaration, never at an overs allocation.
+        return {"ODI": 50, "TEST": 0}.get(self.format, 20)
 
     @property
     def max_bowler_overs(self) -> int:
-        return 10 if self.format == "ODI" else 4
+        # 0 = unlimited (multi-day).
+        return {"ODI": 10, "TEST": 0}.get(self.format, 4)
 
     @property
     def url(self) -> str:
@@ -247,16 +266,99 @@ ODI_COMPETITIONS: tuple[Competition, ...] = (
 ODI_COMPETITION_BY_ID: dict[str, Competition] = {c.competition_id: c for c in ODI_COMPETITIONS}
 ODI_COMPETITION_IDS: tuple[str, ...] = tuple(c.competition_id for c in ODI_COMPETITIONS)
 
-ALL_COMPETITIONS: tuple[Competition, ...] = COMPETITIONS + ODI_COMPETITIONS
+# Men's Test / first-class registry (Milestone 13). Ingest order: Test
+# internationals first, then the multi-day archive (the archives do not
+# overlap by match ID; de-duplication is a safety net). Feed aliases are
+# deliberately specific: a bare "test" appears in series names for other
+# formats' warm-ups and in "test championship" branding, so recognition
+# requires a championship/series marker or an explicit first-class
+# competition name; the live format hint breaks remaining ties.
+TEST_COMPETITIONS: tuple[Competition, ...] = (
+    Competition(
+        "test",
+        "Men's Test Internationals",
+        "tests_male_json.zip",
+        (
+            "world test championship",
+            "test championship",
+            "ashes",
+            "border gavaskar trophy",
+            "basil d'oliveira trophy",
+            "basil doliveira trophy",
+            "wisden trophy",
+            "frank worrell trophy",
+            "trans tasman trophy",
+            "southern cross trophy",
+            "anthony de mello trophy",
+            "pataudi trophy",
+            "sobers tissera trophy",
+            "warne muralitharan trophy",
+            "test series",
+            "test match",
+            "tests",
+        ),
+        format="TEST",
+        scheduled_days=5,
+    ),
+    Competition(
+        "fc",
+        "Men's First-Class (Multi-Day)",
+        "mdms_male_json.zip",
+        (
+            "county championship",
+            "plunket shield",
+            "sheffield shield",
+            "major league tournament",
+            "intercontinental cup",
+            "bob willis trophy",
+            "first class",
+            "first-class",
+            "4-day",
+            "four-day",
+        ),
+        format="TEST",
+        scheduled_days=4,
+    ),
+)
+
+TEST_COMPETITION_BY_ID: dict[str, Competition] = {c.competition_id: c for c in TEST_COMPETITIONS}
+TEST_COMPETITION_IDS: tuple[str, ...] = tuple(c.competition_id for c in TEST_COMPETITIONS)
+
+ALL_COMPETITIONS: tuple[Competition, ...] = COMPETITIONS + ODI_COMPETITIONS + TEST_COMPETITIONS
 ALL_COMPETITION_BY_ID: dict[str, Competition] = {c.competition_id: c for c in ALL_COMPETITIONS}
 
-FORMAT_OVERS: dict[str, int] = {"T20": 20, "ODI": 50}
-FORMAT_MAX_BOWLER_OVERS: dict[str, int] = {"T20": 4, "ODI": 10}
+# Scheduled overs per innings / bowler cap by format; 0 = unlimited
+# (multi-day sentinel, see Competition.overs_per_innings).
+FORMAT_OVERS: dict[str, int] = {"T20": 20, "ODI": 50, "TEST": 0}
+FORMAT_MAX_BOWLER_OVERS: dict[str, int] = {"T20": 4, "ODI": 10, "TEST": 0}
 FORMAT_PHASES: dict[str, tuple[str, ...]] = {
     "T20": ("powerplay", "middle", "death"),
     "ODI": ("powerplay", "consolidation", "middle", "death"),
+    # Multi-day phases are ball-age windows within the innings: a new
+    # ball is available every 80 overs, so phase cycles with period 80.
+    "TEST": ("new_ball", "middle", "old_ball"),
 }
-ALL_PHASES: tuple[str, ...] = ("powerplay", "consolidation", "middle", "death")
+ALL_PHASES: tuple[str, ...] = (
+    "powerplay",
+    "consolidation",
+    "middle",
+    "death",
+    "new_ball",
+    "old_ball",
+)
+
+# Multi-day match budget assumptions (Milestone 13): 90 overs scheduled
+# per day is the Test playing-conditions standard (first-class varies
+# 96-104 in some competitions; 90 is used uniformly and the simulator's
+# rain/time-loss distribution absorbs the difference).
+OVERS_PER_DAY = 90
+LEGAL_BALLS_PER_DAY = OVERS_PER_DAY * 6
+NEW_BALL_OVERS = 80
+
+
+def scheduled_days_of(competition_id: str) -> int:
+    competition = ALL_COMPETITION_BY_ID.get(competition_id)
+    return competition.scheduled_days if competition else 0
 
 
 def format_of(competition_id: str) -> str:
@@ -278,8 +380,19 @@ def phase_for_over(match_format: str, over_index: int) -> str:
     powerplays, two new balls from 2011, 2015 restriction changes) are
     carried by ``rules_version_for`` rather than by relabelling phases,
     so phase stays a pure function of over and format.
+    TEST: ball-age windows cycling every 80 overs (new ball available):
+    overs 1-10 of each 80-over cycle are ``new_ball``, 11-40 ``middle``,
+    41-80 ``old_ball``. Whether the bowling side actually took the new
+    ball is not in Cricsheet; the window is the observable proxy.
     """
 
+    if match_format == "TEST":
+        cycle_over = over_index % NEW_BALL_OVERS
+        if cycle_over < 10:
+            return "new_ball"
+        if cycle_over < 40:
+            return "middle"
+        return "old_ball"
     if match_format == "ODI":
         if over_index < 10:
             return "powerplay"
@@ -355,6 +468,19 @@ def rules_version_for(competition_id: str, season_start_year: int | None) -> str
         if season_start_year is not None and season_start_year >= 2023:
             return "ipl-impact-player-era"
         return "ipl-pre-impact-player-era"
+    if format_of(competition_id) == "TEST":
+        # Coarse multi-day eras: DRS was introduced in Tests in 2008 and
+        # became near-universal in the 2010s; day/night pink-ball Tests
+        # began in 2015 but are not identifiable per match in Cricsheet,
+        # so they ride on the season feature, not a rules label.
+        year = season_start_year or 9999
+        if year < 2008:
+            era = "pre-drs"
+        elif year <= 2015:
+            era = "drs-adoption"
+        else:
+            era = "drs-modern"
+        return f"{competition_id}-{era}"
     if format_of(competition_id) == "ODI":
         year = season_start_year or 9999
         if year < 2005:

@@ -362,7 +362,7 @@ cycle, after the image step, `deploy/bundle_deploy.py`:
 
    ```bash
    python3 deploy/bundle_descriptor.py cricket-serving-bundle-v6.zip \
-       --release-tag v0.9.0 --whatif-formats ODI,T20,TEST \
+       --release-tag v0.9.0 --whatif-formats ODI,T20 \
        > deploy/bundle-release.json
    ```
 
@@ -561,6 +561,82 @@ v5, so order matters exactly as for v4: **image first, bundle second**.
    `artifacts/serving-bundle.prev`, `chmod -R a+rX`, and
    `docker compose up --detach --force-recreate --wait`. Never pin a
    pre-v0.8.0 image while the v5 bundle is in place.
+
+
+### Milestone 13 bundle (format v6, men's Test/first-class) safe sequence
+
+The v0.9.0 image reads bundle formats **v2-v6**; older images reject
+v6, so order matters exactly as for v5: **image first, bundle second**.
+With automated bundle deploys set up (above), the primary path is:
+merge this PR, cut tag `v0.9.0`, upload
+`cricket-serving-bundle-v6.zip` as a release asset on `v0.9.0`, then
+land the descriptor PR generated with
+
+```bash
+python3 deploy/bundle_descriptor.py cricket-serving-bundle-v6.zip \
+    --release-tag v0.9.0 --whatif-formats ODI,T20 \
+    > deploy/bundle-release.json
+```
+
+(what-if stays limited-overs only, so the expected formats remain
+`ODI,T20`.) The deployer proves the running image can read v6 before
+swapping, so image-first ordering is enforced; verify health shows
+`m13-t20-odi-test-v1` afterwards. The manual sequence below is the
+fallback if bundle automation is not set up yet.
+
+1. Merge the PR and cut tag `v0.9.0` first. Wait for the release
+   workflow, then confirm the new image deployed against the current
+   v5 bundle (the `cricket-deploy` timer checks about every 5 minutes;
+   force a check with `systemctl start cricket-deploy.service`, then
+   `journalctl -u cricket-deploy.service -n 20`). Health stays
+   `m12-t20-odi-v1` and metadata shows
+   `"whatif_formats":["ODI","T20"]` — expected until the bundle swap.
+   Do not swap the bundle before this intermediate state is confirmed.
+2. Unzip the prebuilt v6 bundle zip so you have `serving-bundle/`,
+   check `serving-bundle/manifest.json`
+   (`bundle_format_version: 6`, `model_version: m13-t20-odi-test-v1`,
+   `test_dual_bundle: false`,
+   `test_weather_enabled: false`), then upload to a fresh
+   path (remove any stale `/tmp/serving-bundle-v6` on the server
+   first — `scp -r` into an existing directory nests):
+
+   ```bash
+   scp -r serving-bundle sanath@<server>:/tmp/serving-bundle-v6
+   ```
+
+3. On the server (`ssh sanath@<server>`, then `sudo -i`), validate,
+   keep the old bundle, swap, force-recreate, verify:
+
+   ```bash
+   cd /opt/cricket
+   test -f /tmp/serving-bundle-v6/manifest.json
+   grep -E 'bundle_format_version|model_version|test_' /tmp/serving-bundle-v6/manifest.json
+   rm -rf artifacts/serving-bundle.prev
+   cp -r artifacts/serving-bundle artifacts/serving-bundle.prev
+   rm -rf artifacts/serving-bundle
+   mv /tmp/serving-bundle-v6 artifacts/serving-bundle
+   chmod -R a+rX artifacts/serving-bundle
+   docker compose up --detach --force-recreate --wait
+   curl -s http://127.0.0.1:3400/api/healthz
+   # {"status":"ok","model_version":"m13-t20-odi-test-v1","bundle_loaded":true}
+   curl -s "http://127.0.0.1:3400/api/metadata" | grep -o '"whatif_formats":\[[^]]*\]'
+   # "whatif_formats":["ODI","T20"]  (what-if stays limited-overs only)
+   curl -s http://127.0.0.1:3400/api/model-report | head -c 300
+   ```
+
+   `--force-recreate` is required (bundle is read only at startup;
+   plain `up --wait` does not recreate an unchanged compose service).
+   No server `git pull`, compose or Caddy change is needed.
+4. Verify https://cricket.sanathupadhya.com — Matchup/Simulator
+   competition picker has a Men's Test / First-Class group, a Test
+   simulation shows win/draw/loss, Model Report has the Test section,
+   and Live shows Test predictions when a supported match is in play
+   via Cricbuzz/ESPNcricinfo (score-only otherwise, with the reason).
+5. Rollback (bundle only; the v0.9.0 image reads the v5 bundle, Test
+   screens go unavailable again): restore
+   `artifacts/serving-bundle.prev`, `chmod -R a+rX`, and
+   `docker compose up --detach --force-recreate --wait`. Never pin a
+   pre-v0.9.0 image while the v6 bundle is in place.
 
 
 ## Rollback

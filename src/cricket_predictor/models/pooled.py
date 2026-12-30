@@ -1,4 +1,4 @@
-"""Pooled neural model training/evaluation (Milestones 8 and 12).
+"""Pooled neural model training/evaluation (Milestones 8, 12 and 13).
 
 Predeclared protocol (written before any 2025 evaluation; see
 reports/milestone-8-pooled-t20.md):
@@ -55,6 +55,42 @@ Milestone 12 (men's ODI/List A) reuses the same machinery via
 - The pooled variant's 2024 predictions (final ensemble, in-sample for
   2024) are persisted for particle-filter constant fitting, mirroring
   Milestone 10's disclosed caveat; the PF gate itself is 2025 held-out.
+
+Milestone 13 (men's Test/first-class) reuses the same machinery via
+``train_test`` with its own predeclared protocol, written before any
+Test 2025 evaluation:
+
+- Data: Cricsheet men's Tests (``test``) + men's multi-day/first-class
+  (``fc``), canonical format TEST. 2026 sealed, filtered in the scan.
+  Draws/declarations/follow-ons/rain-ruined matches all contribute
+  deliveries; there are no super overs.
+- Splits identical: inner <2024 / inner-validation 2024 (early stopping
+  + temperature), final train <2025, validation 2025.
+- Features: base pooled columns + ``TEST_EXTRA_COLUMNS`` (match lead,
+  day/session proxies, ball-age cycle, follow-on state, fourth-innings
+  target/required rate, draw pressure). Same architecture, seeds and
+  ensemble; compute-adjusted config for ~5M rows (batch 4096, max 6
+  inner epochs, patience 2; tabular/sequence arrays stored float16 in
+  the trainer to fit VM memory -- input quantisation ~1e-3, documented
+  in the milestone report).
+- Variants: ``pooled`` (Test + first-class), ``test_only`` (training
+  rows from Test internationals only) and ``pooled_weather`` (pooled +
+  per-day morning weather features, Milestone 6 pipeline; see
+  enrichment.weather TEST_WEATHER_FEATURE_COLUMNS). All evaluated on
+  the identical full 2025 validation set.
+- Gates: (1) Test non-inferiority -- match-bootstrap 95% CI for
+  (pooled - test_only) log loss on Test 2025 entirely below +0.002;
+  (2) pooled beats phase and logistic baselines on every major
+  competition (>=25 validation matches: both buckets qualify);
+  (3) weather -- match-bootstrap 95% CI for (pooled_weather - pooled)
+  log loss on Test-international 2025 rows entirely below 0 and ECE no
+  more than +0.002 worse; overall-rows diff and per-country breakdown
+  are secondary/descriptive. Weather is enabled for serving only if
+  gate 3 passes. If gate 1 or 2 fails, serving ships dual within the
+  format: test_only model for Test internationals, pooled model for
+  first-class.
+- The pooled variant's 2024 predictions are persisted for
+  particle-filter constant fitting, as Milestone 12.
 """
 
 from __future__ import annotations
@@ -69,12 +105,14 @@ import numpy as np
 import polars as pl
 
 from cricket_predictor.competitions import FULL_MEMBER_TEAMS, split_team_key
+from cricket_predictor.enrichment.weather import TEST_WEATHER_FEATURE_COLUMNS
 from cricket_predictor.evaluation.metrics import (
     OUTCOME_CLASSES,
     bootstrap_log_loss_diff,
     encode_outcomes,
     summarise,
 )
+from cricket_predictor.features.build import TEST_EXTRA_COLUMNS
 from cricket_predictor.models.neural import (
     DEFAULT_SEEDS,
     ENTITY_COLUMNS,
@@ -85,7 +123,7 @@ from cricket_predictor.models.neural import (
     apply_temperature,
     build_sequences,
     build_vocab,
-    encode_ids,
+    encode_ids_series,
     fit_temperature,
     softmax,
 )
@@ -98,6 +136,9 @@ from cricket_predictor.models.train import (
 VARIANTS: tuple[str, ...] = ("all", "restricted")
 ODI_VARIANTS: tuple[str, ...] = ("pooled", "odi_only")
 ODI_NONINFERIORITY_MARGIN = 0.002
+TEST_VARIANTS: tuple[str, ...] = ("pooled", "test_only", "pooled_weather")
+TEST_NONINFERIORITY_MARGIN = 0.002
+WEATHER_ECE_TOLERANCE = 0.002
 MAJOR_COMPETITION_MIN_MATCHES = 25
 IPL_NONINFERIORITY_MARGIN = 0.002
 IPL_REFERENCE_LOG_LOSS = 1.5955
@@ -114,6 +155,14 @@ POOLED_CONFIG = {
     **NEURAL_CONFIG,
     "batch_size": 2048,
     "max_epochs": 8,
+    "patience": 2,
+}
+
+# Milestone 13 compute adjustment for ~5M eligible rows (predeclared).
+TEST_CONFIG = {
+    **NEURAL_CONFIG,
+    "batch_size": 4096,
+    "max_epochs": 6,
     "patience": 2,
 }
 
@@ -138,10 +187,12 @@ _LOAD_COLUMNS = [
 def variant_mask(frame: pl.DataFrame, variant: str) -> np.ndarray:
     """Rows included in a variant's training data (validation is always all)."""
 
-    if variant in ("all", "pooled"):
+    if variant in ("all", "pooled", "pooled_weather"):
         return np.ones(frame.height, dtype=bool)
     if variant == "odi_only":
         return (frame["competition_id"] == "odi").to_numpy()
+    if variant == "test_only":
+        return (frame["competition_id"] == "test").to_numpy()
     if variant != "restricted":
         raise ValueError(f"Unknown variant {variant!r}")
     competition = frame["competition_id"].to_numpy()
@@ -169,12 +220,25 @@ def _encoder_to_json(encoder: OneHotFeatureEncoder) -> dict[str, Any]:
     }
 
 
+def _encode_labels(frame: pl.DataFrame) -> np.ndarray:
+    """Outcome codes without materialising 5M label strings."""
+    series = frame["label_outcome_class"]
+    if series.dtype != pl.Categorical:
+        return encode_outcomes(series.to_list())
+    pairs = pl.DataFrame({"value": series, "code": series.to_physical()}).unique()
+    physical = series.to_physical().to_numpy().astype(np.int64)
+    lut = np.zeros(int(physical.max()) + 1 if len(physical) else 0, dtype=np.int64)
+    for value, code in zip(pairs["value"].to_list(), pairs["code"].to_list(), strict=True):
+        lut[code] = encode_outcomes([str(value)])[0]
+    return lut[physical]
+
+
 def _phase_baseline(
     frame: pl.DataFrame, train_mask: np.ndarray, validation_mask: np.ndarray
 ) -> np.ndarray:
     """Per-competition phase distribution from pre-2025 rows, pooled fallback."""
 
-    y = encode_outcomes(frame["label_outcome_class"].to_list())
+    y = _encode_labels(frame)
     phases = frame["phase"].to_list()
     competitions = frame["competition_id"].to_list()
     alpha = 1.0
@@ -200,6 +264,7 @@ def _logistic_baseline(
     *,
     epochs: int = 3,
     chunk_rows: int = 200_000,
+    columns: list[str] | None = None,
 ) -> np.ndarray:
     """Pooled multinomial logistic (SGD log-loss, chunked partial_fit).
 
@@ -212,8 +277,8 @@ def _logistic_baseline(
     from sklearn.linear_model import SGDClassifier
 
     train = frame.filter(pl.Series(train_mask))
-    encoder = OneHotFeatureEncoder(LOGISTIC_FEATURE_COLUMNS).fit(train)
-    y_all = encode_outcomes(frame["label_outcome_class"].to_list())
+    encoder = OneHotFeatureEncoder(columns or LOGISTIC_FEATURE_COLUMNS).fit(train)
+    y_all = _encode_labels(frame)
     train_idx = np.flatnonzero(train_mask)
     rng = np.random.default_rng(42)
     model = SGDClassifier(
@@ -278,18 +343,42 @@ def _prepare_all(
     vocabs: dict[str, dict],
     sequences: dict[str, np.ndarray],
 ) -> dict[str, Any]:
-    """Model arrays for every eligible row, shared across splits."""
+    """Model arrays for every eligible row, shared across splits.
 
+    The tabular matrix is stored float16 (standardised inputs; quantisation
+    ~1e-3) and built in chunks: at multi-day scale (~5M rows) a float32
+    matrix plus the feature frame would exceed VM memory. ``_batch``
+    casts back to float32 per batch.
+    """
+    chunk_rows = 100_000
+    if frame.height > 3_000_000:
+        # Memory-map the tabular matrix: at multi-day scale it is
+        # ~1.6 GB resident on top of the feature frame and sequences.
+        import os
+
+        os.makedirs("artifacts/.memmap", exist_ok=True)
+        path = os.path.join("artifacts/.memmap", f"cricket_tabular_{os.getpid()}.npy")
+        tabular = np.lib.format.open_memmap(
+            path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(frame.height, len(encoder.feature_names_)),
+        )
+    else:
+        tabular = np.empty((frame.height, len(encoder.feature_names_)), dtype=np.float16)
+    for start in range(0, frame.height, chunk_rows):
+        stop = min(start + chunk_rows, frame.height)
+        tabular[start:stop] = encoder.transform(frame.slice(start, stop - start)).astype(np.float16)
     return {
-        "tabular": encoder.transform(frame),
+        "tabular": tabular,
         "ids": {
-            column: encode_ids(frame[column].to_list(), vocabs[column]).astype(np.int32)
+            column: encode_ids_series(frame[column], vocabs[column]).astype(np.int32)
             for column, _ in ENTITY_COLUMNS
         },
         "seq_outcome": sequences["seq_outcome"],
         "seq_numeric": sequences["seq_numeric"],
         "seq_len": sequences["seq_len"],
-        "y_all": encode_outcomes(frame["label_outcome_class"].to_list()),
+        "y_all": _encode_labels(frame),
     }
 
 
@@ -298,6 +387,16 @@ def _view(prepared: dict[str, Any], mask: np.ndarray) -> dict[str, Any]:
 
     rows = np.flatnonzero(mask)
     return {**prepared, "row_index": rows, "y": prepared["y_all"][rows]}
+
+
+def _malloc_trim() -> None:
+    """Return freed arenas to the OS (multi-GB transient allocations)."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
 
 
 def train_pooled(
@@ -313,6 +412,8 @@ def train_pooled(
     ),
     baselines: bool = True,
     format_name: str = "t20",
+    extra_columns: tuple[str, ...] = (),
+    weather_columns: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     torch = _require_torch()
     if threads is not None:
@@ -322,27 +423,30 @@ def train_pooled(
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
 
-    frame = (
-        pl.scan_parquet(features_path)
-        .filter((pl.col("match_date") < pl.date(2026, 1, 1)) & (~pl.col("is_super_over")))
-        .select(_LOAD_COLUMNS)
-        .collect()
+    load_weather = weather_columns if "pooled_weather" in variants else ()
+    load_columns = list(dict.fromkeys([*_LOAD_COLUMNS, *extra_columns, *load_weather]))
+    # Downcast in the scan itself: at multi-day scale (5.1M rows) the
+    # plain collect plus a post-hoc cast copy OOMs the VM.
+    lazy = pl.scan_parquet(features_path).filter(
+        (pl.col("match_date") < pl.date(2026, 1, 1)) & (~pl.col("is_super_over"))
     )
-    # Downcast numerics and categorise strings: the pooled frame is
-    # millions of rows wide and training must fit in a few GB.
-    frame = frame.with_columns(
-        [
-            pl.col(name).cast(pl.Float32)
-            for name, dtype in frame.schema.items()
-            if dtype in (pl.Float64, pl.Int64, pl.Int32)
-            and name not in ("innings_index", "delivery_index_in_innings")
-        ]
-        + [
-            pl.col(name).cast(pl.Categorical)
-            for name, dtype in frame.schema.items()
-            if dtype == pl.String and name != "delivery_id"
-        ]
-    )
+    schema = lazy.collect_schema()
+    expressions = []
+    for name in load_columns:
+        dtype = schema[name]
+        if dtype in (pl.Float64, pl.Int64, pl.Int32) and name not in (
+            "innings_index",
+            "delivery_index_in_innings",
+            "label_runs_total",
+        ):
+            # float16 feature storage: the standardised tabular matrix
+            # is float16 anyway; this halves the resident frame.
+            expressions.append(pl.col(name).cast(pl.Float16))
+        elif dtype == pl.String:
+            expressions.append(pl.col(name).cast(pl.Categorical))
+        else:
+            expressions.append(pl.col(name))
+    frame = lazy.select(expressions).collect(engine="streaming")
     # Defensive: feature files built before the 7+ fold carry a "7+" label.
     frame = frame.with_columns(
         pl.when(pl.col("label_outcome_class") == "7+")
@@ -357,6 +461,12 @@ def train_pooled(
         flush=True,
     )
     sequences = build_sequences(frame)
+    # float16 sequence storage at pooled scale (see _prepare_all);
+    # build_sequences already memory-maps float16 at that scale, and
+    # astype would copy it back into RAM.
+    if sequences["seq_numeric"].dtype != np.float16:
+        sequences["seq_numeric"] = sequences["seq_numeric"].astype(np.float16)
+    _malloc_trim()
     y_val = encode_outcomes(
         frame.filter(pl.Series(validation_mask))["label_outcome_class"].to_list()
     )
@@ -382,6 +492,11 @@ def train_pooled(
 
     for variant in variants:
         variant_started = time.monotonic()
+        variant_columns = [
+            *POOLED_FEATURE_COLUMNS,
+            *extra_columns,
+            *(weather_columns if variant == "pooled_weather" else ()),
+        ]
         included = variant_mask(frame, variant)
         masks = {
             "inner_train": included & (years < 2024),
@@ -393,12 +508,21 @@ def train_pooled(
         variant_dir.mkdir(parents=True, exist_ok=True)
 
         # Inner phase: early stopping + temperature.
-        inner_train_frame = frame.filter(pl.Series(masks["inner_train"])).select(
-            [*POOLED_FEATURE_COLUMNS, *[c for c, _ in ENTITY_COLUMNS]]
-        )
-        inner_encoder = OneHotFeatureEncoder(POOLED_FEATURE_COLUMNS).fit(inner_train_frame)
+        train_columns = [*variant_columns, *[c for c, _ in ENTITY_COLUMNS]]
+
+        def _train_frame(
+            mask: np.ndarray, columns: tuple[str, ...] = tuple(train_columns)
+        ) -> pl.DataFrame:
+            count = int(mask.sum())
+            if count and mask[:count].all() and not mask[count:].any():
+                return frame.slice(0, count).select(list(columns))
+            return frame.filter(pl.Series(mask)).select(list(columns))
+
+        inner_train_frame = _train_frame(masks["inner_train"])
+        inner_encoder = OneHotFeatureEncoder(variant_columns).fit(inner_train_frame)
         inner_vocabs = {
-            column: build_vocab(inner_train_frame[column].to_list()) for column, _ in ENTITY_COLUMNS
+            column: build_vocab(inner_train_frame[column].unique().to_list())
+            for column, _ in ENTITY_COLUMNS
         }
         inner_vocab_sizes = {c: len(v) for c, v in inner_vocabs.items()}
         inner_tabular_dim = len(inner_encoder.feature_names_)
@@ -443,6 +567,7 @@ def train_pooled(
             gc.collect()
         del inner_data, inner_prepared, inner_encoder, inner_vocabs
         gc.collect()
+        _malloc_trim()
         selected_epochs = int(np.median([r["best_epoch"] for r in inner_runs]))
         print(
             f"{variant}: inner best epochs {[r['best_epoch'] for r in inner_runs]}, "
@@ -451,12 +576,11 @@ def train_pooled(
         )
 
         # Final phase: retrain on all pre-2025 variant rows.
-        final_train_frame = frame.filter(pl.Series(masks["full_train"])).select(
-            [*POOLED_FEATURE_COLUMNS, *[c for c, _ in ENTITY_COLUMNS]]
-        )
-        final_encoder = OneHotFeatureEncoder(POOLED_FEATURE_COLUMNS).fit(final_train_frame)
+        final_train_frame = _train_frame(masks["full_train"])
+        final_encoder = OneHotFeatureEncoder(variant_columns).fit(final_train_frame)
         final_vocabs = {
-            column: build_vocab(final_train_frame[column].to_list()) for column, _ in ENTITY_COLUMNS
+            column: build_vocab(final_train_frame[column].unique().to_list())
+            for column, _ in ENTITY_COLUMNS
         }
         final_vocab_sizes = {c: len(v) for c, v in final_vocabs.items()}
         tabular_dim = len(final_encoder.feature_names_)
@@ -501,7 +625,7 @@ def train_pooled(
             logits = _predict_logits(run["model"], final_data["validation"])
             torch.save(run["model"].state_dict(), checkpoint_path)
             np.save(logits_path, logits.astype(np.float32))
-            if format_name == "odi":
+            if format_name in ("odi", "test") and variant == "pooled":
                 inner_logits = _predict_logits(run["model"], _view(final_prepared, inner_year_mask))
                 np.save(inner_logits_path, inner_logits.astype(np.float32))
                 inner_year_logits.append(inner_logits)
@@ -520,6 +644,7 @@ def train_pooled(
             gc.collect()
         del final_data, final_prepared
         gc.collect()
+        _malloc_trim()
 
         raw_ensemble = np.mean([softmax(logits) for logits in validation_logits], axis=0)
         scaled_ensemble = np.mean(
@@ -530,7 +655,11 @@ def train_pooled(
             axis=0,
         )
         predictions[f"pooled_{variant}"] = scaled_ensemble
-        if format_name == "odi" and variant == "pooled" and len(inner_year_logits) == len(seeds):
+        if (
+            format_name in ("odi", "test")
+            and variant == "pooled"
+            and len(inner_year_logits) == len(seeds)
+        ):
             inner_scaled = np.mean(
                 [
                     apply_temperature(logits, run["temperature"])
@@ -577,7 +706,12 @@ def train_pooled(
     if baselines:
         predictions["phase"] = _phase_baseline(frame, years < 2025, validation_mask)
         print("phase baseline done", flush=True)
-        predictions["logistic"] = _logistic_baseline(frame, years < 2025, validation_mask)
+        predictions["logistic"] = _logistic_baseline(
+            frame,
+            years < 2025,
+            validation_mask,
+            columns=[*LOGISTIC_FEATURE_COLUMNS, *extra_columns],
+        )
         print("logistic baseline done", flush=True)
         results["baselines"] = {
             name: {
@@ -628,6 +762,79 @@ def train_pooled(
             )["log_loss"]
             for variant in variants
         }
+    if format_name == "test":
+        # Test non-inferiority gate: pooled vs Test-only on Test 2025 rows.
+        test_rows = (validation["competition_id"] == "test").to_numpy()
+        boot = bootstrap_log_loss_diff(
+            y_val[test_rows],
+            predictions["pooled_pooled"][test_rows],
+            predictions["pooled_test_only"][test_rows],
+            validation["match_id"].to_numpy()[test_rows],
+        )
+        results["test_gate"] = {
+            **boot,
+            "margin": TEST_NONINFERIORITY_MARGIN,
+            "passed": bool(boot["ci_95_high"] < TEST_NONINFERIORITY_MARGIN),
+            "test_log_loss_pooled": summarise(
+                y_val[test_rows],
+                predictions["pooled_pooled"][test_rows],
+                runs_val[test_rows],
+                mean_runs,
+            )["log_loss"],
+            "test_log_loss_test_only": summarise(
+                y_val[test_rows],
+                predictions["pooled_test_only"][test_rows],
+                runs_val[test_rows],
+                mean_runs,
+            )["log_loss"],
+        }
+        results["fc_log_loss"] = {
+            variant: summarise(
+                y_val[~test_rows],
+                predictions[f"pooled_{variant}"][~test_rows],
+                runs_val[~test_rows],
+                mean_runs,
+            )["log_loss"]
+            for variant in variants
+        }
+        if "pooled_pooled_weather" in predictions:
+            # Weather gate (predeclared): primary rows are Test
+            # internationals 2025; overall diff is secondary.
+            weather_boot = bootstrap_log_loss_diff(
+                y_val[test_rows],
+                predictions["pooled_pooled_weather"][test_rows],
+                predictions["pooled_pooled"][test_rows],
+                validation["match_id"].to_numpy()[test_rows],
+            )
+            overall_boot = bootstrap_log_loss_diff(
+                y_val,
+                predictions["pooled_pooled_weather"],
+                predictions["pooled_pooled"],
+                validation["match_id"].to_numpy(),
+            )
+            ece_pooled = summarise(
+                y_val[test_rows],
+                predictions["pooled_pooled"][test_rows],
+                runs_val[test_rows],
+                mean_runs,
+            )["binned_ece"]
+            ece_weather = summarise(
+                y_val[test_rows],
+                predictions["pooled_pooled_weather"][test_rows],
+                runs_val[test_rows],
+                mean_runs,
+            )["binned_ece"]
+            results["weather_gate"] = {
+                **weather_boot,
+                "overall": overall_boot,
+                "ece_pooled_test_rows": ece_pooled,
+                "ece_weather_test_rows": ece_weather,
+                "ece_tolerance": WEATHER_ECE_TOLERANCE,
+                "passed": bool(
+                    weather_boot["ci_95_high"] < 0
+                    and ece_weather <= ece_pooled + WEATHER_ECE_TOLERANCE
+                ),
+            }
     # Baseline gate per major competition.
     results["baseline_gate"] = {}
     for variant in variants:
@@ -655,7 +862,30 @@ def train_pooled(
             "failures": failures,
         }
 
-    if format_name == "odi":
+    if format_name == "test":
+        baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
+        single = bool(results["test_gate"]["passed"] and baseline_passed)
+        weather_passed = bool(results.get("weather_gate", {}).get("passed"))
+        results["shipping"] = {
+            "variant": "pooled_weather" if weather_passed else "pooled",
+            "dual_bundle": not single,
+            "weather_enabled": weather_passed,
+            "rule": (
+                "single pooled Test/first-class model"
+                + (" with weather features (weather gate passed)" if weather_passed else "")
+                + ": Test non-inferiority and baseline gates passed"
+                if single
+                else "dual within format: test_only model for Test "
+                "internationals, pooled model for first-class "
+                "(gate failure reported, not hidden)"
+                + (
+                    "; weather gate passed for the pooled route"
+                    if weather_passed
+                    else "; weather stays off (gate not passed)"
+                )
+            ),
+        }
+    elif format_name == "odi":
         baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
         single = bool(results["odi_gate"]["passed"] and baseline_passed)
         results["shipping"] = {
@@ -790,4 +1020,38 @@ def train_odi(
         config=config,
         ipl_reference_predictions=None,
         format_name="odi",
+    )
+
+
+def train_test(
+    features_path: str | Path = "data/processed-test/features.parquet",
+    output_dir: str | Path = "artifacts/milestone-13",
+    *,
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    threads: int | None = 4,
+    config: dict | None = None,
+    weather_features_path: str | Path | None = None,
+    variants: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Train men's Test/first-class models (Milestone 13).
+
+    When ``weather_features_path`` is given it must be a features parquet
+    carrying the base + TEST_EXTRA + weather columns; all variants train
+    from it (non-weather variants simply do not select the weather
+    columns) so every variant sees identical rows.
+    """
+
+    path = weather_features_path or features_path
+    chosen = variants or (TEST_VARIANTS if weather_features_path else ("pooled", "test_only"))
+    return train_pooled(
+        path,
+        output_dir,
+        variants=chosen,
+        seeds=seeds,
+        threads=threads,
+        config={**TEST_CONFIG, **(config or {})},
+        ipl_reference_predictions=None,
+        format_name="test",
+        extra_columns=tuple(TEST_EXTRA_COLUMNS),
+        weather_columns=tuple(TEST_WEATHER_FEATURE_COLUMNS),
     )
