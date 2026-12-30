@@ -282,16 +282,105 @@ Two things remain manual, by design:
   server (root via `sudo -i`); re-copy systemd units and
   `systemctl daemon-reload` if they changed. This keeps a bad compose
   change from reaching the deployer unattended.
-- **Model bundle updates**: build or obtain the new bundle (step 2),
-  `scp -r artifacts/serving-bundle-v5 sanath@<server>:/tmp/serving-bundle
-# (legacy v2 bundle: scp -r artifacts/serving-bundle sanath@<server>:/tmp/)`, then on the
-  server (root via `sudo -i`) keep the old one
-  (`cp -r artifacts/serving-bundle artifacts/serving-bundle.prev`),
-  replace it, `chmod -R a+rX artifacts/serving-bundle`, and
-  `docker compose up --detach --force-recreate --wait` (plain
-  `docker compose up` does not recreate the container, and the app
-  reads the bundle only at startup). Bundle changes don't need a release
-  tag unless code changed too.
+- **Model bundle updates** are automated once the one-time setup in
+  "Automated bundle deploys" below is done: publish the bundle zip as a
+  GitHub Release asset and merge the `deploy/bundle-release.json`
+  descriptor change; the server timer downloads, verifies, swaps,
+  force-recreates and verifies the new model serving, rolling back to
+  `artifacts/serving-bundle.prev` on any failure. The manual
+  scp/unzip/chmod/force-recreate sequences further down remain as the
+  fallback (and as the record of how v3-v5 were deployed).
+
+## Automated bundle deploys
+
+The serving bundle is built where the training artifacts live, not in
+CI, so publishing stays a builder step; everything after publishing is
+automatic. The desired bundle is declared in `deploy/bundle-release.json`
+on `main` (bundle id, model version, format, release-asset URL,
+SHA-256, expected what-if formats). On every `cricket-deploy` timer
+cycle, after the image step, `deploy/bundle_deploy.py`:
+
+1. fetches the descriptor raw from `main` (the server checkout is never
+   git-pulled by the deployer, as before);
+2. stops quietly if that bundle is already verified serving
+   (`artifacts/.bundle-deployed.json` marker + health model match);
+3. downloads the release asset, verifies its SHA-256, safe-unzips to a
+   staging directory, and checks the manifest matches the descriptor;
+4. proves the target image can read the bundle by running the image's
+   own `check_bundle` against it -- an old image never receives a
+   bundle format it rejects, so the image-first ordering of the manual
+   sequences below is enforced by construction;
+5. swaps atomically (current bundle becomes
+   `artifacts/serving-bundle.prev`), `chmod -R a+rX`, and
+   `docker compose up --detach --force-recreate --wait`;
+6. verifies `/api/healthz` reports `status: ok`, `bundle_loaded: true`
+   and the descriptor's `model_version`, plus the expected
+   `whatif_formats` in `/api/metadata`. Only then is the deploy done.
+   Any failure swaps `.prev` back, force-recreates, verifies the old
+   model, keeps the bad bundle at `artifacts/serving-bundle.bad`, and
+   records the failure in `artifacts/.bundle-failed.json` so it is not
+   retried until the image or descriptor changes.
+
+### One-time setup (bundle automation)
+
+1. Merge the bundle-automation PR.
+2. Update the release workflow: copy `deploy/github-workflows/release.yml`
+   over `.github/workflows/release.yml` via the GitHub web UI (Muse's
+   integration cannot write workflow files). The change adds an
+   `org.opencontainers.image.version` label so the running release is
+   identifiable on the server.
+3. Publish the current bundle as the first automated asset, so the
+   first run proves the path on a known-good bundle: create release
+   tag `v0.8.0` on `main` (this also builds the image with the version
+   label) and upload `cricket-serving-bundle-v5.zip` as a release asset
+   with exactly that filename. The committed descriptor already pins
+   this asset's SHA-256 and model `m12-t20-odi-v1`.
+4. On the server (`ssh sanath@<server>`, then `sudo -i`), pull the new
+   deployer once -- script changes are never auto-pulled:
+
+   ```bash
+   cd /opt/cricket && git pull --ff-only origin main
+   systemctl start cricket-deploy.service
+   journalctl -u cricket-deploy.service -n 30 --no-pager
+   curl -s http://127.0.0.1:3400/api/healthz
+   # {"status":"ok","model_version":"m12-t20-odi-v1","bundle_loaded":true}
+   ```
+
+   Expected journal lines: the image deploy (or "already on the latest
+   release" silence), then `bundle deploy OK: v5-m12-t20-odi-v1
+   verified serving (model m12-t20-odi-v1)`. No systemd unit change is
+   needed; the existing timer/service run the updated script. If the
+   asset is not uploaded yet, the journal shows `skipping bundle
+   deploy: asset download failed` and it retries next cycle -- upload
+   the asset and wait, nothing else to redo.
+
+### Publishing a future bundle
+
+1. Build the bundle zip where the artifacts live (step 2), named
+   `cricket-serving-bundle-v<N>.zip` containing `serving-bundle/`.
+2. Generate the descriptor and land it through a PR:
+
+   ```bash
+   python3 deploy/bundle_descriptor.py cricket-serving-bundle-v6.zip \
+       --release-tag v0.9.0 --whatif-formats ODI,T20,TEST \
+       > deploy/bundle-release.json
+   ```
+
+3. Upload the zip as an asset on release `v0.9.0` (exact filename), and
+   cut that tag if code changed too -- image and bundle then deploy in
+   the same timer cycle, image first. Bundle-only updates need no tag:
+   attach the asset to any existing release and point the descriptor
+   at it.
+4. Merge the descriptor PR. Within ~5 minutes the server swaps and
+   verifies; watch `journalctl -u cricket-deploy.service -f`. Verify
+   `curl -s https://cricket.sanathupadhya.com/api/healthz` shows the
+   new `model_version`.
+
+Rollback is automatic on verification failure. To roll back a bundle
+that verified but misbehaves later, revert the descriptor PR (the
+previous descriptor re-deploys the previous asset the same way), or use
+the manual `.prev` restore in the sequences below.
+
 
 ### Milestone 8 bundle (format v3) safe sequence
 
