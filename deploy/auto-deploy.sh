@@ -13,11 +13,21 @@
 # so a bad release is not retried every 5 minutes; pushing a fixed release
 # (new image ID) clears the way automatically.
 #
+# After the image step, deploy/bundle_deploy.py runs on every cycle: the
+# desired serving bundle is declared in deploy/bundle-release.json on main
+# and published as a GitHub Release asset; it is downloaded, checksum- and
+# manifest-verified, proven readable by the target image, swapped in
+# (previous bundle kept as artifacts/serving-bundle.prev), force-recreated
+# and verified actually serving, with automatic rollback on any failure.
+# Bundle-only updates therefore need no tag and no manual server steps:
+# publish the asset, merge the descriptor change, wait one cycle.
+#
 # Deliberately NOT done here: `git pull` of this checkout. Image releases
 # are automatic; repo changes (docker-compose.yml, this script, systemd
 # units) are pulled manually per DEPLOYMENT.md, so a bad compose change on
 # main cannot break the deployer before anyone has looked at it. The
-# serving bundle volume is never touched.
+# bundle descriptor is fetched raw from main instead of pulled, and the
+# bundle swap itself is verified/rolled-back by bundle_deploy.py.
 #
 # Switched off on purpose: when App controls on sanathupadhya.com (server-edge's app-switch)
 # has this app switched off, it's listed in /var/lib/app-switch/off.json, and this deployer
@@ -80,6 +90,19 @@ compose_up() {
     docker compose up --detach --wait
 }
 
+deploy_bundle() {
+  # $1 = ID of the image now running (keys the failed-bundle record, so a
+  # bundle the old image could not read is retried once a new image lands).
+  # Runs under the same flock as the image step. A missing script (server
+  # checkout not pulled since this change) is a quiet skip, not an error.
+  if [ ! -f "$APP_DIR/deploy/bundle_deploy.py" ]; then
+    return 0
+  fi
+  CRICKET_APP_DIR="$APP_DIR" CRICKET_IMAGE="$IMAGE" \
+    CRICKET_HEALTH_URL="$HEALTH_URL" \
+    python3 "$APP_DIR/deploy/bundle_deploy.py" --image-id "$1"
+}
+
 if ! docker pull --quiet "$IMAGE" >/dev/null; then
   log "ERROR: docker pull $IMAGE failed (registry unreachable or package not public?)"
   exit 1
@@ -93,14 +116,19 @@ if [ -n "$container_id" ]; then
 fi
 
 if [ "$pulled_id" = "$running_id" ]; then
-  exit 0  # already on the latest release; stay quiet in the journal
+  # Image unchanged; a bundle-only update may still be pending.
+  deploy_bundle "$pulled_id"
+  exit $?
 fi
 
 if [ -f "$STATE_FILE" ]; then
   failed_id="$(head -n 1 "$STATE_FILE")"
   if [ "$pulled_id" = "$failed_id" ]; then
     log "skipping $IMAGE ($pulled_id): this image failed a previous deploy; push a fixed release to retry"
-    exit 0
+    # The running (old) image may still take a bundle update; the bundle
+    # deployer's in-image compatibility check guards the format.
+    deploy_bundle "$running_id"
+    exit $?
   fi
 fi
 
@@ -125,7 +153,8 @@ fi
 if compose_up "$IMAGE" && check_health; then
   rm -f "$STATE_FILE"
   log "deploy OK: now running $IMAGE ($pulled_id), health check passed"
-  exit 0
+  deploy_bundle "$pulled_id"
+  exit $?
 fi
 
 log "ERROR: deploy of $pulled_id failed health check; recording it as failed"

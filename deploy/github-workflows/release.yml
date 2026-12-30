@@ -10,7 +10,9 @@
 # restarts the container (deploy/auto-deploy.sh), rolling back on failure.
 #
 # The serving bundle is never in the image; it stays a mounted volume on
-# the server, so a release is code/frontend only.
+# the server. Bundle updates travel separately as GitHub Release assets
+# declared in deploy/bundle-release.json and are swapped in by the same
+# server timer (deploy/bundle_deploy.py; see DEPLOYMENT.md).
 
 name: Release
 
@@ -76,5 +78,7 @@ jobs:
           tags: |
             ghcr.io/sanath-upadhya/cricket-predictor:${{ github.ref_name }}
             ghcr.io/sanath-upadhya/cricket-predictor:latest
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
