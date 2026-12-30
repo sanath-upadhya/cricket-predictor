@@ -1,11 +1,11 @@
 {
-  "asset_url": "https://github.com/sanath-upadhya/cricket-predictor/releases/download/v0.8.0/cricket-serving-bundle-v5.zip",
-  "bundle_format_version": 5,
-  "bundle_id": "v5-m12-t20-odi-v1",
+  "asset_url": "https://github.com/sanath-upadhya/cricket-predictor/releases/download/v1.0.0/cricket-serving-bundle-v6.zip",
+  "bundle_format_version": 6,
+  "bundle_id": "v6-m13-t20-odi-test-v1",
   "expected_whatif_formats": [
     "ODI",
     "T20"
   ],
-  "model_version": "m12-t20-odi-v1",
-  "sha256": "f606deb9abc96b03179c4ccb6e5359d95b2d893cac693e7691b4e855bf7c94ba"
+  "model_version": "m13-t20-odi-test-v1",
+  "sha256": "b8399b4ddecf6bc45dfd45df6eb683d67975647bbc44945bfe4f10e0bfbe7d40"
 }
