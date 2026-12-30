@@ -64,8 +64,9 @@ def test_split_is_chronological_and_seals_2026() -> None:
 def test_feature_groups_partition_all_features() -> None:
     grouped = [c for columns in FEATURE_GROUPS.values() for c in columns]
     assert sorted(grouped) == sorted(FEATURE_COLUMNS)
-    assert len(grouped) == len(set(grouped)) == 136
-    assert FEATURE_GROUPS["excluded"] == ["is_super_over"]
+    assert len(grouped) == len(set(grouped)) == 152
+    assert FEATURE_GROUPS["excluded"][0] == "is_super_over"
+    assert len(FEATURE_GROUPS["excluded"]) == 17  # + 16 Test extras (M13)
     full = columns_for_groups(("state", "career", "form", "matchup", "venue_team"))
     assert full == MODEL_FEATURE_COLUMNS
     assert len(full) == 135

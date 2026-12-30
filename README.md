@@ -6,8 +6,10 @@ match simulation, and batter-run / bowler-wicket distributions.
 V1 focused on the IPL; Milestone 8 pools men's T20 cricket from 18 Cricsheet competitions (IPL, 16
 other men's leagues and men's T20 internationals) into one model with a
 competition embedding, and Milestone 12 adds a pooled men's ODI/List A
-model (ODI internationals + domestic List A, 6 buckets) behind the same
-app. Women's and Test models are separate later milestones. Data is Cricsheet ball-by-ball, with point-in-time player form
+model (ODI internationals + domestic List A, 6 buckets), and Milestone 13
+adds a pooled men's Test/first-class model (Test internationals + domestic
+first-class) with a multi-innings win/draw/loss simulator, behind the same
+app. The women's model is a separate later milestone. Data is Cricsheet ball-by-ball, with point-in-time player form
 features and a model ladder from phase-only baselines through LightGBM to a
 neural network with player embeddings.
 
@@ -21,7 +23,11 @@ and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
 (weather/tracking ablations), 7 (web app), 8 (pooled men's T20), 9 (exact DP chase win
 probability), 10 (particle filtering over latent match conditions
 for live mode), 11 (what-if counterfactual simulator with common
-random numbers) and 12 (men's ODI/List A model) are complete; see
+random numbers), 12 (men's ODI/List A model) and 13 (men's
+Test/first-class model) are complete; see
+[reports/milestone-13-mens-test.md](reports/milestone-13-mens-test.md) for
+the Test data audit, pooling/weather gates, simulator replay and bundle
+v6,
 [reports/milestone-12-mens-odi.md](reports/milestone-12-mens-odi.md) for
 the ODI data audit, pooling gate, per-competition 2025 validation,
 particle-filter re-gate and bundle v5, and
@@ -35,10 +41,11 @@ the DP design/validation and
 for the pooled data audit, protocol, per-competition 2025 validation and
 gate verdict. The app
 (FastAPI + React: Live, Matchup Lab, Match Simulator, What-If, Model Report)
-serves the pooled men's T20 and ODI/List A ensembles from a locally
-built bundle (bundle format v5 with what-if historical match indexes
-for both formats; the loader still accepts v4/v3 pooled and IPL-only
-v2 bundles, with the missing formats' screens unavailable on those); see
+serves the pooled men's T20, ODI/List A and Test/first-class ensembles
+from a locally built bundle (bundle format v6 with what-if historical
+match indexes for the limited-overs formats; the loader still accepts
+v5/v4/v3 pooled and IPL-only v2 bundles, with the missing formats'
+screens unavailable on those); see
 [reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
 [DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
 its gate, so both stay off by default; see
@@ -409,6 +416,29 @@ baselines in every competition, so a single pooled model ships.
 (cached per state) and ODI what-if defaults to 500 paired sims. See
 [reports/milestone-12-mens-odi.md](reports/milestone-12-mens-odi.md).
 
+## Men's Test / First-Class (Milestone 13)
+
+```bash
+cricket-predictor download-test         # Test + multi-day Cricsheet archives
+cricket-predictor build-test            # canonical tables -> data/processed-test
+cricket-predictor build-features --input-dir data/processed-test \
+  --output-dir data/processed-test
+cricket-predictor fetch-weather --source open-meteo \
+  --data-dir data/processed-test --cache-dir data/raw/weather-test \
+  --venue-reference data/reference/venues_test.csv --pad-after-days 6
+cricket-predictor build-test-weather-features
+cricket-predictor train-test \
+  --weather-input data/processed-test/features_weather.parquet
+cricket-predictor build-bundle          # bundle format v6 (T20 + ODI + Test)
+# v5 instead: build-bundle --no-test ; v4: build-bundle --no-odi
+```
+
+909 Tests + 2,263 first-class matches (5,599,976 deliveries, all years;
+2026 sealed). Pooling gate passed strongly: pooled beats test-only even on Test internationals (2025 log loss 1.0346 vs 1.0370, diff -0.00234, bootstrap CI [-0.00286, -0.00181]), and pooled beats phase/logistic in both buckets (overall 1.0058, ECE 0.0019; logistic 1.0244, phase 1.0442), so a single pooled model ships. Weather ablation failed its gate: on Test internationals pooled+weather was slightly worse (1.0348, diff +0.00018, CI [-0.00016, +0.00054]); overall it was trivially better (1.0057, diff -0.00008, CI [-0.00022, +0.00005]) but not significantly, so weather stays off for Tests. Multi-innings simulation reports
+win/draw/loss with empirical declaration/follow-on policies and a fitted
+lost-time distribution; live Test sims default to 250 (cap 1,000). See
+[reports/milestone-13-mens-test.md](reports/milestone-13-mens-test.md).
+
 ## Web app (Milestone 7)
 
 Build the serving bundle from existing artifacts (model checkpoints,
@@ -463,13 +493,17 @@ are used locally only and are not redistributed here.
 ## Live mode
 
 The Live screen lists current/upcoming/recent matches and, for supported
-men's T20 or ODI/List A matches in play (competition identified from
-the feed; ODI/List A needs bundle v5), shows next-ball probabilities, a
-projected-total distribution (median + 80% interval), next-over outlook
-and chase win/tie/loss, refreshing every 30 seconds. Women's, Test,
-100-ball and unrecognised competitions are score-only with an explicit
-reason; a
-model is never run outside its validated competition set.
+men's T20, ODI/List A or Test/first-class matches in play (competition
+identified from the feed; ODI/List A needs bundle v5, Test needs v6),
+shows next-ball probabilities, a projected-total distribution (median +
+80% interval), next-over outlook and chase win/tie/loss — or
+win/draw/loss for multi-day matches — refreshing every 30 seconds.
+Women's, 100-ball and unrecognised competitions are score-only with an
+explicit reason; a model is never run outside its validated competition
+set. Live Test predictions need a source with multi-innings state
+(Cricbuzz/ESPNcricinfo); Sportskeeda/Crex stay score-only for Tests, and
+overs remaining are estimated from the lost-time distribution, never
+presented as known.
 
 Live scores come from unofficial crawler adapters behind a swappable
 interface (`src/cricket_predictor/live.py`), in fallback order

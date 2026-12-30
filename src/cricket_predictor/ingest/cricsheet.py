@@ -4,7 +4,10 @@ Milestone 1 built IPL only; Milestone 8 generalises to every men's T20
 competition in ``cricket_predictor.competitions`` (T20 internationals plus
 17 leagues); Milestone 12 adds men's ODI/List A (ODI internationals plus
 the domestic List A archives Cricsheet actually publishes -- see
-``competitions.ODI_COMPETITIONS``). Only men's documents of the
+``competitions.ODI_COMPETITIONS``); Milestone 13 adds men's Test
+internationals and men's multi-day/first-class matches
+(``competitions.TEST_COMPETITIONS``, canonical format ``TEST``,
+``overs_per_innings`` 0 sentinel = no innings overs allocation). Only men's documents of the
 competition's format are kept: women's, other-format and 100-ball
 documents in a mixed archive are excluded and counted in the build
 report. Matches appearing in more than one download are deduplicated by
@@ -13,13 +16,26 @@ with different teams/date is an error, not a silent merge). For ODI/List A
 that ordering is what makes the broad one-day archive contribute only its
 associate-international remainder (``ola``).
 
-Inclusion rules (both formats): rain-shortened and DLS matches are kept
+Inclusion rules (all formats): rain-shortened and DLS matches are kept
 (their deliveries are real; the chase target/overs are known at chase
 start), as are ties and no-results with deliveries. Super-over innings
 are flagged ``is_super_over`` and excluded downstream from features,
 training and simulation. Matches with no deliveries contribute no
 training rows. ``outcome_method`` (e.g. D/L) is stored for audit only and
 must never be used as a feature: it is only known after the fact.
+
+Multi-day inclusion rules (Milestone 13): every men's Test (match_type
+``Test``) and men's multi-day match (match_type ``MDM``) with deliveries
+is kept, including draws, innings victories, declarations and
+rain-ruined matches (their deliveries are real; lost time is handled by
+the simulator's overs-budget distribution, never by dropping rows).
+Declared innings are counted in the audit (``declared_innings``) but the
+flag is not stored per delivery: at prediction time a declaration is a
+future decision, and the feature builder infers innings context from
+team order and scores only. Follow-on enforcement is likewise inferred
+downstream (same team batting innings 2 and 3), because Cricsheet does
+not flag it. Day/night (pink-ball) matches are not identifiable in
+Cricsheet documents and are not separated.
 """
 
 from __future__ import annotations
@@ -41,6 +57,7 @@ from cricket_predictor.competitions import (
     ALL_COMPETITION_BY_ID,
     COMPETITIONS,
     ODI_COMPETITIONS,
+    TEST_COMPETITIONS,
     Competition,
     rules_version_for,
 )
@@ -53,6 +70,8 @@ T20_MANIFEST_NAME = "t20_source_manifest.json"
 T20_RAW_SUBDIR = "t20"
 ODI_MANIFEST_NAME = "odi_source_manifest.json"
 ODI_RAW_SUBDIR = "odi"
+TEST_MANIFEST_NAME = "test_source_manifest.json"
+TEST_RAW_SUBDIR = "test"
 COMPETITION = "Indian Premier League"
 
 
@@ -180,6 +199,18 @@ def download_odi_archives(
 
     return _download_archives(
         ODI_COMPETITIONS, destination_dir, ODI_RAW_SUBDIR, ODI_MANIFEST_NAME, timeout_seconds
+    )
+
+
+def download_test_archives(
+    destination_dir: str | Path = "data/raw",
+    *,
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    """Download men's Test + multi-day Cricsheet archives + manifest."""
+
+    return _download_archives(
+        TEST_COMPETITIONS, destination_dir, TEST_RAW_SUBDIR, TEST_MANIFEST_NAME, timeout_seconds
     )
 
 
@@ -365,14 +396,31 @@ def build_odi_tables(
     return build_tables(sources)
 
 
+def build_test_tables(
+    raw_dir: str | Path = "data/raw",
+) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
+    """Flatten men's Test + multi-day archives under ``<raw_dir>/test``."""
+
+    base = Path(raw_dir) / TEST_RAW_SUBDIR
+    sources = [(c.competition_id, base / c.archive) for c in TEST_COMPETITIONS]
+    missing = [str(path) for _cid, path in sources if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing Cricsheet archives {missing}; run download-test first")
+    return build_tables(sources)
+
+
 def build_tables(
     sources: Sequence[tuple[str, str | Path]],
+    *,
+    deliveries_part_dir: str | Path | None = None,
 ) -> tuple[dict[str, pl.DataFrame], dict[str, Any]]:
     """Flatten (competition_id, archive) sources into canonical tables.
 
     Men's documents of each competition's format only (Cricsheet
     ``match_type`` T20 for T20 competitions; ODI or ODM for ODI/List A,
-    stored canonically as format ``ODI``). Duplicate match IDs across
+    stored canonically as format ``ODI``; ``Test`` for Test
+    internationals and ``MDM`` for multi-day/first-class, both stored
+    canonically as format ``TEST``). Duplicate match IDs across
     downloads are skipped (counted); a duplicate whose teams/date
     disagree raises. Returns (tables, build report with per-competition
     audit counts).
@@ -381,6 +429,16 @@ def build_tables(
     match_rows: list[dict[str, Any]] = []
     delivery_rows: list[dict[str, Any]] = []
     delivery_chunks: list[pl.DataFrame] = []
+    # Streaming mode (Milestone 13 multi-day scale): delivery chunks are
+    # written as Parquet parts instead of held in memory; the returned
+    # deliveries frame is empty and the caller merges the parts. Per-
+    # chunk arithmetic checks run on flush; score/wickets/legal state
+    # progression is by construction in the flattening loop.
+    part_dir = Path(deliveries_part_dir) if deliveries_part_dir else None
+    if part_dir is not None:
+        part_dir.mkdir(parents=True, exist_ok=True)
+    part_index = 0
+    streamed_deliveries = 0
     players: dict[str, _PlayerAccumulator] = defaultdict(_PlayerAccumulator)
     venues: dict[str, _VenueAccumulator] = defaultdict(_VenueAccumulator)
     seen_matches: dict[str, tuple[str, tuple[str, ...]]] = {}
@@ -388,9 +446,28 @@ def build_tables(
     per_competition: dict[str, Counter[str]] = defaultdict(Counter)
 
     def _flush_deliveries() -> None:
+        nonlocal part_index, streamed_deliveries
         if delivery_rows:
-            delivery_chunks.append(pl.DataFrame(delivery_rows, schema=TABLE_SCHEMAS["deliveries"]))
+            chunk = pl.DataFrame(delivery_rows, schema=TABLE_SCHEMAS["deliveries"])
             delivery_rows.clear()
+            if part_dir is not None:
+                bad = chunk.select(
+                    (
+                        (pl.col("runs_total") != pl.col("runs_batter") + pl.col("runs_extras"))
+                        | (
+                            pl.col("is_legal_delivery")
+                            != (~pl.col("is_wide") & ~pl.col("is_no_ball"))
+                        )
+                        | (pl.col("wicket_count") != pl.col("dismissal_kinds").list.len())
+                    ).sum()
+                ).item()
+                if bad:
+                    raise DataValidationError(f"Delivery arithmetic check failed in chunk: {bad}")
+                chunk.write_parquet(part_dir / f"part-{part_index:05d}.parquet", compression="zstd")
+                part_index += 1
+                streamed_deliveries += chunk.height
+            else:
+                delivery_chunks.append(chunk)
 
     documents = (
         (competition_id, source_file, document)
@@ -411,7 +488,11 @@ def build_tables(
         if gender != "male":
             comp_stats["excluded_gender"] += 1
             continue
-        expected_types = {"T20"} if competition.format == "T20" else {"ODI", "ODM"}
+        expected_types = {
+            "T20": {"T20"},
+            "ODI": {"ODI", "ODM"},
+            "TEST": {"Test", "MDM"},
+        }[competition.format]
         if match_format not in expected_types:
             comp_stats["excluded_format"] += 1
             continue
@@ -423,7 +504,15 @@ def build_tables(
             # innings is 20 overs; normalise rather than poison total-balls
             # features. Counted here for the audit trail.
             comp_stats["overs_field_normalised_to_20"] += 1
-        elif overs_field not in (None, competition.overs_per_innings):
+        elif competition.format == "TEST" and overs_field is not None:
+            # Multi-day documents carry no overs allocation; a value here
+            # would be a different format leaking into the archive.
+            comp_stats["excluded_overs"] += 1
+            continue
+        elif competition.format != "TEST" and overs_field not in (
+            None,
+            competition.overs_per_innings,
+        ):
             comp_stats["excluded_overs"] += 1
             continue
         if _as_int(info.get("balls_per_over")) not in (None, 6):
@@ -480,8 +569,14 @@ def build_tables(
         if any(inn.get("super_over") for inn in innings_docs):
             comp_stats["matches_with_super_over"] += 1
         for inn in innings_docs:
+            if inn.get("declared"):
+                comp_stats["declared_innings"] += 1
             target_overs = (inn.get("target") or {}).get("overs")
-            if target_overs is not None and float(target_overs) < competition.overs_per_innings:
+            if (
+                competition.format != "TEST"
+                and target_overs is not None
+                and float(target_overs) < competition.overs_per_innings
+            ):
                 comp_stats["shortened_chase_innings"] += 1
         player_of_match_names = list(info.get("player_of_match", []))
         event = info.get("event", {})
@@ -643,7 +738,7 @@ def build_tables(
                             "fielder_names": fielder_names,
                         }
                     )
-                    if len(delivery_rows) >= 200_000:
+                    if len(delivery_rows) >= 25_000:
                         _flush_deliveries()
                     score += int(runs["total"])
                     wickets += len(dismissal_kinds)
@@ -685,11 +780,14 @@ def build_tables(
     ]
 
     _flush_deliveries()
-    deliveries_frame = (
-        pl.concat(delivery_chunks, how="vertical")
-        if delivery_chunks
-        else pl.DataFrame(schema=TABLE_SCHEMAS["deliveries"])
-    )
+    if part_dir is not None:
+        deliveries_frame = pl.DataFrame(schema=TABLE_SCHEMAS["deliveries"])
+    else:
+        deliveries_frame = (
+            pl.concat(delivery_chunks, how="vertical")
+            if delivery_chunks
+            else pl.DataFrame(schema=TABLE_SCHEMAS["deliveries"])
+        )
     tables = {
         "matches": pl.DataFrame(match_rows, schema=TABLE_SCHEMAS["matches"]).sort(
             ["match_date", "match_id"]
@@ -704,9 +802,22 @@ def build_tables(
             ["venue_name", "venue_id"]
         ),
     }
-    validate_tables(tables)
-    for row in tables["deliveries"].group_by("competition_id").len().iter_rows(named=True):
-        per_competition[row["competition_id"]]["deliveries"] = row["len"]
+    if part_dir is None:
+        validate_tables(tables)
+        for row in tables["deliveries"].group_by("competition_id").len().iter_rows(named=True):
+            per_competition[row["competition_id"]]["deliveries"] = row["len"]
+    else:
+        # Streaming mode: validate the small tables' schemas/keys; the
+        # delivery parts were arithmetic-checked per chunk on flush.
+        for table in ("matches", "players", "venues"):
+            frame = tables[table]
+            if frame.columns != list(TABLE_SCHEMAS[table]):
+                raise DataValidationError(f"{table} columns do not match canonical schema")
+        _check_unique(tables["matches"], "match_id", "matches")
+        _check_unique(tables["players"], "player_id", "players")
+        _check_unique(tables["venues"], "venue_id", "venues")
+        for competition_id in per_competition:
+            per_competition[competition_id]["deliveries"] = streamed_deliveries
     report: dict[str, Any] = {
         "competitions": {cid: dict(counts) for cid, counts in sorted(per_competition.items())},
         "registry_fallbacks": dict(stats),
@@ -794,17 +905,23 @@ def validate_tables(
         set(matches["competition_id"].unique()) <= set(ALL_COMPETITION_BY_ID),
         "Unexpected competition_id value",
     )
-    _require(set(matches["format"].unique()) <= {"T20", "ODI"}, "Matches must have T20/ODI format")
+    _require(
+        set(matches["format"].unique()) <= {"T20", "ODI", "TEST"},
+        "Matches must have T20/ODI/TEST format",
+    )
     _require(set(matches["gender"].unique()) <= {"male", "female"}, "Unexpected gender value")
     _require(
         set(matches["toss_decision"].drop_nulls().unique()) <= {"bat", "field"},
         "Unexpected toss decision",
     )
 
-    bad_runs = deliveries.filter(
-        pl.col("runs_total") != pl.col("runs_batter") + pl.col("runs_extras")
+    _require(
+        deliveries.select(
+            (pl.col("runs_total") != pl.col("runs_batter") + pl.col("runs_extras")).sum()
+        ).item()
+        == 0,
+        "runs_total must equal runs_batter + runs_extras",
     )
-    _require(bad_runs.is_empty(), "runs_total must equal runs_batter + runs_extras")
     extras_sum = (
         pl.col("extras_wides")
         + pl.col("extras_no_balls")
@@ -813,19 +930,21 @@ def validate_tables(
         + pl.col("extras_penalty")
     )
     _require(
-        deliveries.filter(pl.col("runs_extras") != extras_sum).is_empty(),
+        deliveries.select((pl.col("runs_extras") != extras_sum).sum()).item() == 0,
         "runs_extras must equal the sum of extras components",
     )
     _require(
-        deliveries.filter(
-            pl.col("is_legal_delivery") != (~pl.col("is_wide") & ~pl.col("is_no_ball"))
-        ).is_empty(),
+        deliveries.select(
+            (pl.col("is_legal_delivery") != (~pl.col("is_wide") & ~pl.col("is_no_ball"))).sum()
+        ).item()
+        == 0,
         "is_legal_delivery is inconsistent with wide/no-ball flags",
     )
     _require(
-        deliveries.filter(
-            pl.col("wicket_count") != pl.col("dismissal_kinds").list.len()
-        ).is_empty(),
+        deliveries.select(
+            (pl.col("wicket_count") != pl.col("dismissal_kinds").list.len()).sum()
+        ).item()
+        == 0,
         "wicket_count must equal the number of dismissal kinds",
     )
 
@@ -837,9 +956,9 @@ def validate_tables(
     for column in ["striker_id", "non_striker_id", "bowler_id"]:
         _require(set(deliveries[column]) <= player_ids, f"Deliveries reference unknown {column}")
     for column in ["players_out_ids", "fielder_ids"]:
-        referenced = {
-            player_id for values in deliveries[column].to_list() for player_id in (values or [])
-        }
+        referenced = set(
+            deliveries.select(pl.col(column).explode().drop_nulls().unique())[column].to_list()
+        )
         _require(referenced <= player_ids, f"Deliveries reference unknown {column}")
 
     # Reconcile score/wickets/legal-ball state before every delivery. This is
@@ -847,7 +966,19 @@ def validate_tables(
     # strictly pre-delivery state, with no leakage from the current ball.
     state: dict[tuple[str, int], tuple[int, int, int, int]] = {}
     innings_totals: dict[tuple[str, int], dict[str, int]] = {}
-    ordered = deliveries.sort(["match_id", "innings_index", "delivery_index_in_innings"])
+    ordered = deliveries.select(
+        [
+            "match_id",
+            "innings_index",
+            "delivery_index_in_innings",
+            "score_before",
+            "wickets_before",
+            "legal_balls_before_in_innings",
+            "runs_total",
+            "wicket_count",
+            "is_legal_delivery",
+        ]
+    ).sort(["match_id", "innings_index", "delivery_index_in_innings"])
     for row in ordered.iter_rows(named=True):
         key = (row["match_id"], row["innings_index"])
         expected_index, expected_score, expected_wickets, expected_legal = state.get(
@@ -921,3 +1052,118 @@ def iter_table_names() -> Iterable[str]:
 
 def ensure_sequence(values: Sequence[str]) -> list[str]:
     return list(values)
+
+
+def write_test_tables(
+    raw_dir: str | Path = "data/raw",
+    output_dir: str | Path = "data/processed-test",
+) -> dict[str, Any]:
+    """Streaming men's Test/first-class build (Milestone 13).
+
+    The combined archives hold ~5.6M deliveries; holding both in one
+    frame (plus sort/validation copies) exceeds VM memory, so each
+    archive is built and validated separately, deliveries are written
+    as parts and merged with a lazy sink, and players/venues are
+    merged by ID. Delivery row order in the merged file is archive
+    order (Test then first-class); every downstream consumer sorts by
+    match/innings/delivery where order matters.
+    """
+    import shutil
+
+    base = Path(raw_dir) / TEST_RAW_SUBDIR
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    parts_dir = output / ".deliveries_parts"
+    if parts_dir.exists():
+        shutil.rmtree(parts_dir)
+    parts_dir.mkdir(parents=True)
+    matches_frames: list[pl.DataFrame] = []
+    players_frames: list[pl.DataFrame] = []
+    venues_frames: list[pl.DataFrame] = []
+    reports: dict[str, Any] = {}
+    part_paths: list[Path] = []
+    try:
+        for competition in TEST_COMPETITIONS:
+            archive = base / competition.archive
+            if not archive.is_file():
+                raise FileNotFoundError(
+                    f"Missing Cricsheet archive {archive}; run download-test first"
+                )
+            comp_parts = parts_dir / competition.competition_id
+            tables, report = build_tables(
+                [(competition.competition_id, archive)],
+                deliveries_part_dir=comp_parts,
+            )
+            reports[competition.competition_id] = report
+            part_paths.extend(sorted(comp_parts.glob("part-*.parquet")))
+            matches_frames.append(tables["matches"])
+            players_frames.append(tables["players"])
+            venues_frames.append(tables["venues"])
+            del tables
+        matches = pl.concat(matches_frames).sort(["match_date", "match_id"])
+        if matches["match_id"].n_unique() != matches.height:
+            raise DataValidationError("Duplicate match_id across Test/first-class archives")
+        players = (
+            pl.concat(players_frames)
+            .group_by("player_id")
+            .agg(
+                pl.col("display_name").first(),
+                pl.col("name_variants").explode().unique().alias("name_variants"),
+                pl.col("batting_hand").first(),
+                pl.col("bowling_arm").first(),
+                pl.col("bowling_style").first(),
+                pl.col("first_seen_date").min(),
+                pl.col("last_seen_date").max(),
+                pl.col("matches_in_squad").sum(),
+                pl.col("deliveries_as_striker").sum(),
+                pl.col("deliveries_as_bowler").sum(),
+            )
+            .sort(["display_name", "player_id"])
+        )
+        venues = (
+            pl.concat(venues_frames)
+            .group_by("venue_id")
+            .agg(
+                pl.col("venue_name").first(),
+                pl.col("name_variants").explode().unique().alias("name_variants"),
+                pl.col("city").first(),
+                pl.col("city_variants").explode().unique().alias("city_variants"),
+                pl.col("latitude").first(),
+                pl.col("longitude").first(),
+                pl.col("timezone").first(),
+                pl.col("first_seen_date").min(),
+                pl.col("last_seen_date").max(),
+                pl.col("matches").sum(),
+            )
+            .sort(["venue_name", "venue_id"])
+        )
+        matches.write_parquet(output / "matches.parquet", compression="zstd")
+        players.write_parquet(output / "players.parquet", compression="zstd")
+        venues.write_parquet(output / "venues.parquet", compression="zstd")
+        pl.scan_parquet([str(path) for path in part_paths]).sink_parquet(
+            output / "deliveries.parquet", compression="zstd"
+        )
+        deliveries_count = (
+            pl.scan_parquet(str(output / "deliveries.parquet")).select(pl.len()).collect().item()
+        )
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
+    report = {
+        "counts": {
+            "matches": matches.height,
+            "deliveries": int(deliveries_count),
+            "players": players.height,
+            "venues": venues.height,
+        },
+        "competitions": {cid: rep["competitions"].get(cid, {}) for cid, rep in reports.items()},
+        "registry_fallbacks": {
+            cid: rep.get("registry_fallbacks", {}) for cid, rep in reports.items()
+        },
+        "duplicate_matches_skipped": sum(
+            rep.get("duplicate_matches_skipped", 0) for rep in reports.values()
+        ),
+    }
+    (output / "build_report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return report

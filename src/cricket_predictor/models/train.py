@@ -36,6 +36,7 @@ from cricket_predictor.evaluation.metrics import (
     summarise,
 )
 from cricket_predictor.features import FEATURE_COLUMNS
+from cricket_predictor.features.build import TEST_EXTRA_COLUMNS
 
 TRAIN_MAX_SEASON = 2024
 VALIDATION_SEASON = 2025
@@ -47,8 +48,10 @@ SEED = 42
 # ---------------------------------------------------------------------------
 
 # Constant (always false) once super-over rows are excluded, so it carries
-# no signal and is dropped from every model.
-EXCLUDED_FEATURES: tuple[str, ...] = ("is_super_over",)
+# no signal and is dropped from every model. TEST_EXTRA_COLUMNS are
+# multi-day context (Milestone 13): constant defaults in limited-overs
+# builds, selected explicitly only by the Test model (models.pooled).
+EXCLUDED_FEATURES: tuple[str, ...] = ("is_super_over", *TEST_EXTRA_COLUMNS)
 
 _CAREER_PREFIXES = (
     "batter_career_",
@@ -587,7 +590,7 @@ def render_report(
         "",
         "## LightGBM feature-group ablations",
         "",
-        "Groups partition the 136 feature columns exactly once "
+        "Groups partition the 152 feature columns exactly once "
         "(`is_super_over` is excluded from every model: constant once "
         "super-over rows are dropped). State = match/chase/toss/team context "
         "plus current-match batter/bowler state; career = prior-match career "

@@ -10,6 +10,53 @@ from __future__ import annotations
 
 MODEL_VERSION = "m8-pooled-t20-v1"
 
+# Men's Test/first-class report section (Milestone 13), filled from
+# artifacts/milestone-13 metrics/replay/particle-filter/weather results;
+# see reports/milestone-13-mens-test.md. None until the milestone lands.
+TEST_MODEL_REPORT: dict | None = {
+    "model": "Pooled men's Test/first-class neural ensemble (3 seeds, embeddings + MLP + "
+    "GRU over previous 12 deliveries, competition embedding, 16 multi-day context "
+    "features); single model for Test internationals and domestic first-class after "
+    "passing the pooling gate. Weather features were ablated and stay off (gate failed).",
+    "training_window": "Cricsheet men's Tests + multi-day first-class, pre-2025 "
+    "(4,668,641 deliveries); inner validation calendar 2024 for early "
+    "stopping/temperature. 2026 sealed.",
+    "validation_window": "Calendar 2025: 501,625 deliveries, 305 matches "
+    "(40 Tests, 265 first-class).",
+    "gate": "Pooled vs test-only on Test internationals 2025: log loss 1.0346 vs 1.0370 "
+    "(diff -0.00234, match-bootstrap 95% CI [-0.00286, -0.00181]); pooled also beat "
+    "phase/logistic baselines in both buckets. Weather ablation on Tests: diff +0.00018, "
+    "CI [-0.00016, +0.00054] - gate failed, weather stays off.",
+    "particle_filter": "Refit on 2024, gated on 2025: log loss 1.005758 -> 1.005528 "
+    "(diff -0.000231, 95% CI [-0.000282, -0.000184]), ECE 0.0019 -> 0.0019. "
+    "Enabled by default for TEST.",
+    "ladder": [
+        {"model": "Phase-only baseline", "log_loss": 1.0442, "ece": 0.0075},
+        {"model": "Logistic regression", "log_loss": 1.0244, "ece": 0.0117},
+        {"model": "Test-only neural (gate comparator)", "log_loss": 1.0447, "ece": 0.0092},
+        {"model": "Pooled Test/FC neural (shipped)", "log_loss": 1.0058, "ece": 0.0019},
+        {"model": "Pooled + weather (not shipped)", "log_loss": 1.0057, "ece": 0.0018},
+    ],
+    "simulator_replay": {
+        "protocol": "All 40 Tests + 20 first-class matches from 2025, 200 sims at "
+        "start/innings-start/day-proxy checkpoints (298 states).",
+        "wdl_log_loss": 0.837,
+        "climatology_log_loss": 0.993,
+        "bias_runs": -13.3,
+    },
+    "limitations": [
+        "Scheduled days assumed (5 for Tests, 4 for first-class); day/session are "
+        "ball-count proxies, not clock time, and lost time enters only through a "
+        "fitted distribution - overs remaining in live matches are estimated, never known.",
+        "Declaration and follow-on policies are empirical heuristics, not captain-specific.",
+        "First-class coverage is County Championship/Plunket Shield/Sheffield Shield/"
+        "Sri Lanka heavy; Cricsheet has no Ranji Trophy archive, and pink-ball Tests "
+        "are not identifiable in the data.",
+        "Live Test predictions need a feed with multi-innings state (Cricbuzz/"
+        "ESPNcricinfo); Sportskeeda/Crex stay score-only for Tests.",
+    ],
+}
+
 # Men's ODI/List A report section (Milestone 12), filled from
 # artifacts/milestone-12 metrics/replay/particle-filter results;
 # see reports/milestone-12-mens-odi.md.
@@ -234,8 +281,9 @@ MODEL_REPORT: dict = {
     ],
     "limitations": [
         (
-            "Men's T20 only: women's, ODI, Test and 100-ball matches are score-only "
-            "in Live mode and are never run through this model."
+            "This model is men's T20 only and is never run on other formats; "
+            "ODI/List A and Test/first-class have their own models, while women's "
+            "and 100-ball matches stay score-only in Live mode."
         ),
         (
             "Player/venue snapshots are as of the end of 2025; debutants and new "

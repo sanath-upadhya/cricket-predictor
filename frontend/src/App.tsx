@@ -131,10 +131,15 @@ function formatOf(metadata: Metadata, competitionId: string): string {
 }
 
 function oversOf(format: string): number {
-  return format === "ODI" ? 50 : 20;
+  // TEST has no innings over cap; 200 is a UI bound for a single innings.
+  return format === "ODI" ? 50 : format === "TEST" ? 200 : 20;
 }
 
 function phaseLabel(format: string, over: number): string {
+  if (format === "TEST") {
+    const cycle = over % 80;
+    return cycle < 10 ? "new ball" : cycle >= 40 ? "old ball" : "middle";
+  }
   if (format === "ODI") {
     return over < 10
       ? "powerplay"
@@ -514,7 +519,7 @@ function TeamVenueFields(props: {
           value={props.competition}
           onChange={(e) => props.setCompetition(e.target.value)}
         >
-          {(["T20", "ODI"] as const).map((format) => {
+          {(["T20", "ODI", "TEST"] as const).map((format) => {
             const group = competitionsOf(props.metadata).filter(
               (c) => (c.format ?? "T20") === format,
             );
@@ -522,7 +527,7 @@ function TeamVenueFields(props: {
             return (
               <optgroup
                 key={format}
-                label={format === "ODI" ? "Men's ODI / List A (50 overs)" : "Men's T20"}
+                label={format === "ODI" ? "Men's ODI / List A (50 overs)" : format === "TEST" ? "Men's Test / First-Class" : "Men's T20"}
               >
                 {group.map((c) => (
                   <option key={c.competition_id} value={c.competition_id}>
@@ -588,6 +593,30 @@ interface MatchState {
   score: number;
   wickets: number;
   target: number;
+  // Completed innings totals for multi-day states (runs + overs each).
+  prevRuns: [number, number, number];
+  prevOvers: [number, number, number];
+}
+
+function inningsTotalsPayload(
+  format: string,
+  s: MatchState,
+  battingTeam: string,
+  bowlingTeam: string,
+) {
+  if (format !== "TEST") return [];
+  // Teams alternate innings (follow-on states: enter via Live instead).
+  const totals = [];
+  for (let i = 0; i < s.innings - 1; i += 1) {
+    const team = (s.innings - 1 - i) % 2 === 1 ? bowlingTeam : battingTeam;
+    totals.push({
+      team,
+      runs: s.prevRuns[i],
+      wickets: 10,
+      legal_balls: Math.round(s.prevOvers[i] * 6),
+    });
+  }
+  return totals;
 }
 
 function StateFields(props: {
@@ -605,8 +634,19 @@ function StateFields(props: {
           value={s.innings}
           onChange={(e) => props.set({ innings: Number(e.target.value) })}
         >
-          <option value={1}>1st innings (setting a total)</option>
-          <option value={2}>Chase (2nd innings)</option>
+          {format === "TEST" ? (
+            <>
+              <option value={1}>1st innings</option>
+              <option value={2}>2nd innings</option>
+              <option value={3}>3rd innings</option>
+              <option value={4}>4th innings (chase)</option>
+            </>
+          ) : (
+            <>
+              <option value={1}>1st innings (setting a total)</option>
+              <option value={2}>Chase (2nd innings)</option>
+            </>
+          )}
         </select>
       </Field>
       <SliderField
@@ -629,7 +669,7 @@ function StateFields(props: {
           type="number"
           value={s.score}
           min={0}
-          max={600}
+          max={1200}
           onChange={(e) => props.set({ score: Number(e.target.value) })}
         />
       </Field>
@@ -640,17 +680,45 @@ function StateFields(props: {
         min={0}
         max={9}
       />
-      {s.innings === 2 && (
+      {format === "TEST" && s.innings > 1
+        ? Array.from({ length: s.innings - 1 }, (_, i) => (
+            <span key={i} className="slider-row">
+              <Field label={`Innings ${i + 1} total (runs)`}>
+                <input type="number" min={0} max={1200} value={s.prevRuns[i]}
+                  onChange={(e) => {
+                    const prevRuns = [...s.prevRuns] as MatchState["prevRuns"];
+                    prevRuns[i] = Number(e.target.value);
+                    props.set({ prevRuns });
+                  }} />
+              </Field>
+              <Field label={`Innings ${i + 1} overs`}>
+                <input type="number" min={0} max={300} value={s.prevOvers[i]}
+                  onChange={(e) => {
+                    const prevOvers = [...s.prevOvers] as MatchState["prevOvers"];
+                    prevOvers[i] = Number(e.target.value);
+                    props.set({ prevOvers });
+                  }} />
+              </Field>
+            </span>
+          ))
+        : null}
+      {format === "TEST" && s.innings === 4 ? (
+        <p className="note">
+          Target is computed from the completed innings totals above
+          (teams assumed to alternate; follow-on states are handled in Live).
+        </p>
+      ) : null}
+      {s.innings === 2 && format !== "TEST" ? (
         <Field label="Target (runs to win)">
           <input
             type="number"
             value={s.target}
             min={1}
-            max={650}
+            max={1300}
             onChange={(e) => props.set({ target: Number(e.target.value) })}
           />
         </Field>
-      )}
+      ) : null}
     </>
   );
 }
@@ -670,8 +738,17 @@ function stateErrors(
   if (s.score < 0) errors.push("Score can't be negative.");
   if (s.wickets < 0 || s.wickets > 9)
     errors.push("Wickets lost must be between 0 and 9 (10 means all out).");
-  if (s.innings === 2 && s.target <= s.score)
+  if (format !== "TEST" && s.innings === 2 && s.target <= s.score)
     errors.push("In a chase the target must be more than the current score.");
+  if (format === "TEST" && s.innings === 4) {
+    const target = s.prevRuns[0] + s.prevRuns[2] - s.prevRuns[1] + 1;
+    if (target <= s.score)
+      errors.push(
+        `Completed totals imply a target of ${target}, already reached by the current score.`,
+      );
+  }
+  if (format === "TEST" && s.prevRuns.some((r) => r < 0))
+    errors.push("Completed innings totals can't be negative.");
   return errors;
 }
 
@@ -763,12 +840,14 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
     validPlayer(metadata, paramStr(params, stored, "m_bowler", defaults.bowlers[0].player_id), defaults.bowlers[0].player_id),
   );
   const [state, setState] = useState<MatchState>({
-    innings: paramNum(params, stored, "m_innings", 1) === 2 ? 2 : 1,
+    innings: Math.min(4, Math.max(1, paramNum(params, stored, "m_innings", 1))),
     over: paramNum(params, stored, "m_over", 6),
     ball: paramNum(params, stored, "m_ball", 0),
     score: paramNum(params, stored, "m_score", 58),
     wickets: paramNum(params, stored, "m_wickets", 1),
     target: paramNum(params, stored, "m_target", 181),
+    prevRuns: [320, 280, 240],
+    prevOvers: [110, 95, 80],
   });
   const [strikerRuns, setStrikerRuns] = useState(() => paramNum(params, stored, "m_sruns", 34));
   const [strikerBalls, setStrikerBalls] = useState(() => paramNum(params, stored, "m_sballs", 21));
@@ -809,7 +888,8 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         ball_in_over: state.ball,
         score: state.score,
         wickets: state.wickets,
-        target_runs: state.innings === 2 ? state.target : null,
+        target_runs: formatOf(metadata, competition) !== "TEST" && state.innings === 2 ? state.target : null,
+        innings_totals: inningsTotalsPayload(formatOf(metadata, competition), state, battingTeam, bowlingTeam),
         striker_runs: strikerRuns,
         striker_balls: strikerBalls,
       }),
@@ -854,10 +934,10 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         What happens on the <strong>next ball</strong> of this matchup? Pick the
         teams, players and match state — or start from a preset — and get the
         full probability distribution over outcomes. Player form and career
-        snapshots are as of the end of 2025 (men's T20 and ODI/List A models). Use{" "}
+        snapshots are as of the end of 2025 (men's T20, ODI/List A and Test/first-class models). Use{" "}
         <strong>Copy share link</strong> to share a scenario.
       </p>
-      <PresetBar presets={presets} getShareUrl={() => buildShareUrl("matchup", snapshotEntries)} />
+      {formatOf(metadata, competition) === "T20" && (<PresetBar presets={presets} getShareUrl={() => buildShareUrl("matchup", snapshotEntries)} />)}
       <div className="grid">
         <div className="card form form-card">
           <TeamVenueFields
@@ -1006,6 +1086,57 @@ function WinGauge(props: { win: number; tie: number; loss: number; battingTeam: 
   );
 }
 
+function TestMatchPanel({ result }: { result: SimulateResult }) {
+  const tm = result.test_match;
+  if (!tm) return null;
+  const [teamA, teamB] = tm.teams;
+  const winA = tm.win_draw_loss[teamA] ?? 0;
+  const draw = tm.win_draw_loss["draw"] ?? 0;
+  const winB = tm.win_draw_loss[teamB] ?? 0;
+  const tie = tm.win_draw_loss["tie"] ?? 0;
+  return (
+    <>
+      <p className="headline">
+        {teamA} win <strong>{pct(winA, 0)}</strong>, draw{" "}
+        <strong>{pct(draw, 0)}</strong>, {teamB} win{" "}
+        <strong>{pct(winB, 0)}</strong>
+        {tie > 0.001 ? <>, tie {pct(tie, 1)}</> : null} — from{" "}
+        {result.n_sims.toLocaleString()} simulated matches.
+      </p>
+      <div className="win-gauge" role="img"
+        aria-label={`${teamA} win ${pct(winA, 0)}, draw ${pct(draw, 0)}, ${teamB} win ${pct(winB, 0)}`}>
+        <div style={{ width: `${winA * 100}%`, background: "#1e3a5f" }} />
+        <div style={{ width: `${draw * 100}%`, background: "#94a3b8" }} />
+        <div style={{ width: `${winB * 100}%`, background: "#c2410c" }} />
+      </div>
+      <div className="win-legend">
+        <span><i style={{ background: "#1e3a5f" }} /> {teamA} win {pct(winA, 0)}</span>
+        <span><i className="tie-swatch" /> Draw {pct(draw, 0)}</span>
+        <span><i style={{ background: "#c2410c" }} /> {teamB} win {pct(winB, 0)}</span>
+      </div>
+      <h3>Innings projections</h3>
+      <table>
+        <thead>
+          <tr><th>Innings</th><th>Team</th><th>Played</th><th>Median</th><th>80% interval</th><th>Declared</th></tr>
+        </thead>
+        <tbody>
+          {tm.innings.map((inn) => (
+            <tr key={inn.innings_number}>
+              <td>{inn.innings_number}</td>
+              <td>{inn.batting_team ?? "—"}</td>
+              <td>{pct(inn.played_probability, 0)}</td>
+              <td>{inn.runs ? num(inn.runs.median, 0) : "—"}</td>
+              <td>{inn.runs ? `${num(inn.runs.p10, 0)}–${num(inn.runs.p90, 0)}` : "—"}</td>
+              <td>{inn.declared_probability != null ? pct(inn.declared_probability, 0) : "—"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="note">{tm.assumptions}</p>
+    </>
+  );
+}
+
 function Simulator({ metadata }: { metadata: Metadata }) {
   const params = useMemo(urlParams, []);
   const stored = useMemo(() => readSession("cp_simulator_state"), []);
@@ -1026,12 +1157,14 @@ function Simulator({ metadata }: { metadata: Metadata }) {
     validVenue(metadata, paramStr(params, stored, "s_venue", defaults.venue.venue_id), defaults.venue.venue_id, competition),
   );
   const [state, setState] = useState<MatchState>({
-    innings: paramNum(params, stored, "s_innings", 2) === 1 ? 1 : 2,
+    innings: Math.min(4, Math.max(1, paramNum(params, stored, "s_innings", 2))),
     over: paramNum(params, stored, "s_over", 10),
     ball: paramNum(params, stored, "s_ball", 0),
     score: paramNum(params, stored, "s_score", 92),
     wickets: paramNum(params, stored, "s_wickets", 2),
     target: paramNum(params, stored, "s_target", 181),
+    prevRuns: [320, 280, 240],
+    prevOvers: [110, 95, 80],
   });
   const [nSims, setNSims] = useState(() => {
     const n = paramNum(params, stored, "s_sims", metadata.default_sims);
@@ -1081,7 +1214,8 @@ function Simulator({ metadata }: { metadata: Metadata }) {
         ball_in_over: state.ball,
         score: state.score,
         wickets: state.wickets,
-        target_runs: state.innings === 2 ? state.target : null,
+        target_runs: formatOf(metadata, competition) !== "TEST" && state.innings === 2 ? state.target : null,
+        innings_totals: inningsTotalsPayload(formatOf(metadata, competition), state, battingTeam, bowlingTeam),
         striker_id: battingSquad[0]?.player_id,
         non_striker_id: battingSquad[1]?.player_id,
         current_bowler_id: bowlingPool[0],
@@ -1091,15 +1225,17 @@ function Simulator({ metadata }: { metadata: Metadata }) {
   });
   const result = mutation.data;
   const fs = result?.innings.final_score;
-  const histogram = result?.final_score_histogram.map((b) => ({
+  const histogram = result?.final_score_histogram?.map((b) => ({
     range: `${b.bin_start}–${b.bin_end - 1}`,
     probability: b.probability * 100,
     inInterval: fs ? b.bin_end > fs.p10 && b.bin_start < fs.p90 : false,
   }));
-  const binLabel = (value: number) =>
-    result?.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)
-      ? `${result.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)!.bin_start}–${result.final_score_histogram.find((b) => value >= b.bin_start && value < b.bin_end)!.bin_end - 1}`
-      : undefined;
+  const binLabel = (value: number) => {
+    const bin = result?.final_score_histogram?.find(
+      (b) => value >= b.bin_start && value < b.bin_end,
+    );
+    return bin ? `${bin.bin_start}–${bin.bin_end - 1}` : undefined;
+  };
 
   const presets = [
     { label: "Powerplay start", apply: () => patch({ innings: 1, over: 0, ball: 0, score: 0, wickets: 0 }) },
@@ -1117,13 +1253,14 @@ function Simulator({ metadata }: { metadata: Metadata }) {
     <section>
       <h2>Match Simulator</h2>
       <p className="lede">
-        Plays out the rest of the innings <strong>thousands of times</strong>{" "}
+        Plays out the rest of the match <strong>thousands of times</strong>{" "}
         ball by ball and reports the spread of outcomes — median total, an 80%
-        interval, and win/tie/loss chances in a chase. Uses each team&apos;s
+        interval, win/tie/loss in a limited-overs chase, and
+        win/draw/loss for Tests. Uses each team&apos;s
         most recent XI (end of 2025). Use <strong>Copy share link</strong> to
         share a scenario.
       </p>
-      <PresetBar presets={presets} getShareUrl={() => buildShareUrl("simulator", snapshotEntries)} />
+      {formatOf(metadata, competition) === "T20" && (<PresetBar presets={presets} getShareUrl={() => buildShareUrl("simulator", snapshotEntries)} />)}
       <div className="grid">
         <div className="card form form-card">
           <TeamVenueFields
@@ -1145,7 +1282,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
             setVenueId={setVenueId}
           />
           <StateFields state={state} set={patch} format={formatOf(metadata, competition)} />
-          {state.innings === 2 && errors.length === 0 && (
+          {state.innings === 2 && formatOf(metadata, competition) !== "TEST" && errors.length === 0 && (
             <p className="note">
               {runsNeeded} needed off {ballsLeft} balls
               {ballsLeft > 0 && <> — required rate {num((runsNeeded / ballsLeft) * 6, 1)} per over</>}.
@@ -1174,10 +1311,13 @@ function Simulator({ metadata }: { metadata: Metadata }) {
             {mutation.isPending && (
               <p className="loading">
                 <span className="spinner" aria-hidden="true" /> Playing out{" "}
-                {nSims.toLocaleString()} innings —{" "}
-                {formatOf(metadata, competition) === "ODI"
-                  ? "50-over simulations are slower (2,000 can take ~15–20s; 500–1,000 is quicker)"
-                  : "usually a few seconds"}
+                {nSims.toLocaleString()}{" "}
+                {formatOf(metadata, competition) === "TEST" ? "matches" : "innings"} —{" "}
+                {formatOf(metadata, competition) === "TEST"
+                  ? "multi-day match simulations are slower (capped at 1,000; 500 is quicker)"
+                  : formatOf(metadata, competition) === "ODI"
+                    ? "50-over simulations are slower (2,000 can take ~15–20s; 500–1,000 is quicker)"
+                    : "usually a few seconds"}
                 {nSims >= 5000 ? " (5,000 can take ~10s+)" : ""}…
               </p>
             )}
@@ -1190,7 +1330,8 @@ function Simulator({ metadata }: { metadata: Metadata }) {
           {result && fs ? (
             <>
               <p className="headline">
-                Median total <strong>{num(fs.median, 0)}</strong>, with an 80%
+                {result.test_match ? "Current innings median total" : "Median total"}{" "}
+                <strong>{num(fs.median, 0)}</strong>, with an 80%
                 interval of <strong>{num(fs.p10, 0)}–{num(fs.p90, 0)}</strong>
                 {chase && (
                   <> — {battingTeam} win <strong>{pct(chase.win, 0)}</strong>
@@ -1206,6 +1347,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                 <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
                   battingTeam={battingTeam} bowlingTeam={bowlingTeam} />
               )}
+              <TestMatchPanel result={result} />
               {chase && result.innings.chase_method === "exact-dp" && (
                 <p className="note">
                   Win/tie/loss computed exactly by dynamic programming over
@@ -1224,18 +1366,23 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                   <span>80% interval</span>
                   <strong>{num(fs.p10, 0)}–{num(fs.p90, 0)}</strong>
                 </div>
-                <div>
-                  <span>Next over runs (median, 80% int.)</span>
-                  <strong>
-                    {num(result.next_over.runs.median, 0)} ({num(result.next_over.runs.p10, 0)}–
-                    {num(result.next_over.runs.p90, 0)})
-                  </strong>
-                </div>
-                <div>
-                  <span>Wicket next over</span>
-                  <strong>{pct(result.next_over.prob_wicket, 0)}</strong>
-                </div>
+                {result.next_over && (
+                  <>
+                    <div>
+                      <span>Next over runs (median, 80% int.)</span>
+                      <strong>
+                        {num(result.next_over.runs.median, 0)} ({num(result.next_over.runs.p10, 0)}–
+                        {num(result.next_over.runs.p90, 0)})
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Wicket next over</span>
+                      <strong>{pct(result.next_over.prob_wicket, 0)}</strong>
+                    </div>
+                  </>
+                )}
               </div>
+              {histogram && (<>
               <div className="chart-header">
                 <h3>Final total distribution</h3>
                 <div className="chart-pills">
@@ -1274,6 +1421,8 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                 innings the total lands there. The median is the middle outcome
                 — half of simulations finish above it, half below.
               </p>
+              </>)}
+              {result.batters && (<>
               <h3>Batters — additional runs from here</h3>
               <table>
                 <thead>
@@ -1292,6 +1441,8 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                   ))}
                 </tbody>
               </table>
+              </>)}
+              {result.bowlers && (<>
               <h3>Bowlers — additional wickets from here</h3>
               <table>
                 <thead>
@@ -1309,6 +1460,7 @@ function Simulator({ metadata }: { metadata: Metadata }) {
                   ))}
                 </tbody>
               </table>
+              </>)}
               <p className="note">
                 {result.n_sims.toLocaleString()} simulations, seed {result.seed}.
                 Intervals are 10th–90th percentiles. Re-running with the same
@@ -1491,6 +1643,46 @@ function ModelReport() {
           </table>
         </div>
       )}
+      {report.test && (
+        <div className="card">
+          <h3>Men&apos;s Test / first-class model (2025 validation)</h3>
+          <p><strong>Model:</strong> {report.test.model}</p>
+          <p><strong>Training:</strong> {report.test.training_window}</p>
+          <p><strong>Validation:</strong> {report.test.validation_window}</p>
+          <p><strong>Pooling / weather gates:</strong> {report.test.gate}</p>
+          <p><strong>Particle filter:</strong> {report.test.particle_filter}</p>
+          <table>
+            <thead>
+              <tr><th>Model</th><th>Log loss</th><th>ECE</th></tr>
+            </thead>
+            <tbody>
+              {report.test.ladder.map((row) => (
+                <tr key={row.model}>
+                  <td>{row.model}</td>
+                  <td>{num(row.log_loss, 4)}</td>
+                  <td>{row.ece == null ? "—" : num(row.ece, 4)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="note">
+            Simulator replay: {String(report.test.simulator_replay.protocol)}{" "}
+            win/draw/loss log loss{" "}
+            {num(Number(report.test.simulator_replay.wdl_log_loss ?? 0), 3)}{" "}
+            vs climatology{" "}
+            {num(Number(report.test.simulator_replay.climatology_log_loss ?? 0), 3)},
+            innings-total median bias{" "}
+            {num(Number(report.test.simulator_replay.bias_runs ?? 0), 1)} runs.
+            Draws are under-predicted early in a match; see the milestone
+            report.
+          </p>
+          <ul>
+            {report.test.limitations.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {report.odi && (
         <div className="card">
           <h3>Men&apos;s ODI / List A model (2025 validation)</h3>
@@ -1602,8 +1794,8 @@ function Live() {
     <section>
       <p className="lede">
         Live scores refresh every 30 seconds. Predictions run for supported
-        men's T20 and ODI/List A competitions in the served bundle;
-        women's, Test, 100-ball and unrecognised competitions are
+        men's T20, ODI/List A and Test/first-class competitions in the served bundle;
+        women's, 100-ball and unrecognised competitions are
         score-only rather than fed through the wrong model. If the feed is
         down, enter the state manually in the Matchup Lab / Match Simulator.
       </p>
@@ -1648,7 +1840,7 @@ function Live() {
             </div>
             <div>
               {selected === null ? (
-                <div className="card"><p className="note">Pick a match to see its live state and, for IPL games, predictions.</p></div>
+                <div className="card"><p className="note">Pick a match to see its live state and, for supported games, predictions.</p></div>
               ) : detail.isPending ? (
                 <p className="loading"><span className="spinner" aria-hidden="true" /> Loading match…</p>
               ) : detail.isError || !d ? (
@@ -1671,13 +1863,18 @@ function Live() {
                   )}
                   {pred?.available && sim ? (
                     <>
+                      {sim.innings.final_score && (
                       <p className="headline">
-                        Projected total: median {num(sim.innings.final_score.median)} (
+                        Projected {sim.test_match ? "current-innings " : ""}total: median {num(sim.innings.final_score.median)} (
                         80% interval {num(sim.innings.final_score.p10)}–{num(sim.innings.final_score.p90)}),
-                        from {pred.n_sims?.toLocaleString()} simulations. Next over:
-                        median {num(sim.next_over.runs.median)} runs,{" "}
-                        {pct(sim.next_over.prob_wicket)} chance of a wicket.
+                        from {pred.n_sims?.toLocaleString()} simulations.
+                        {sim.next_over && (
+                          <> Next over: median {num(sim.next_over.runs.median)} runs,{" "}
+                          {pct(sim.next_over.prob_wicket)} chance of a wicket.</>
+                        )}
                       </p>
+                      )}
+                      <TestMatchPanel result={sim} />
                       {chase && d.innings && (
                         <WinGauge win={chase.win} tie={chase.tie} loss={chase.loss}
                           battingTeam={d.innings.batting_team} bowlingTeam={d.innings.bowling_team} />
@@ -1765,7 +1962,7 @@ export default function App() {
                 )}
               </div>
               <p className="brand-sub">
-                Probabilistic men&apos;s T20 &amp; ODI predictions — distributions, not certainties.
+                Probabilistic men&apos;s T20, ODI &amp; Test predictions — distributions, not certainties.
               </p>
             </div>
           </div>

@@ -75,8 +75,17 @@ def phase_for_over(over_index: int, match_format: str = "T20") -> str:
 
 
 def sequence_phase(phase: str) -> str:
-    """Map a phase label onto the fixed GRU sequence slots."""
-    return "middle" if phase == "consolidation" else phase
+    """Map a phase label onto the fixed GRU sequence slots.
+
+    ODI consolidation -> middle; multi-day new_ball -> powerplay slot,
+    old_ball -> death slot (Milestone 13). The tabular phase feature
+    keeps the true label.
+    """
+    return {
+        "consolidation": "middle",
+        "new_ball": "powerplay",
+        "old_ball": "death",
+    }.get(phase, phase)
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +381,15 @@ class InningsContext:
     # even when ``total_legal_balls`` is shorter (rain-shortened chase).
     match_format: str | None = None
     overs_per_innings: int | None = None
+    # Multi-day context (Milestone 13): scheduled days and completed
+    # innings totals (team/runs/wickets/legal_balls dicts) so the
+    # assembler can rebuild TEST_EXTRA_COLUMNS for simulated states.
+    # ``match_legal_balls_before_innings`` is legal balls bowled in the
+    # match before this innings; the Test simulator updates per-row
+    # values through SimulationState.test_rows instead.
+    scheduled_days: int = 0
+    innings_totals: tuple[dict[str, Any], ...] = ()
+    match_legal_balls_before_innings: int = 0
     bowling_plan: tuple[str | None, ...] | None = None
     bowler_priority: tuple[str, ...] | None = None
     snapshot: SnapshotBundle | None = None
@@ -382,7 +400,15 @@ class InningsContext:
         if self.match_format is None:
             object.__setattr__(self, "match_format", format_of(self.competition))
         if self.overs_per_innings is None:
-            object.__setattr__(self, "overs_per_innings", 50 if self.match_format == "ODI" else 20)
+            object.__setattr__(
+                self,
+                "overs_per_innings",
+                {"ODI": 50, "TEST": 0}.get(self.match_format or "T20", 20),
+            )
+        if self.match_format == "TEST" and not self.scheduled_days:
+            from cricket_predictor.competitions import scheduled_days_of
+
+            object.__setattr__(self, "scheduled_days", scheduled_days_of(self.competition) or 5)
         if len(self.batting_order) < 2 or len(set(self.batting_order)) != len(self.batting_order):
             raise ValueError("batting_order must contain at least two unique player IDs")
         if not self.bowling_pool or len(set(self.bowling_pool)) != len(self.bowling_pool):
@@ -555,6 +581,10 @@ class SimulationState:
         self.initial_states = initial_states or [InitialState() for _ in contexts]
         self.max_batters = max(len(c.batting_order) for c in contexts)
         self.max_bowlers = max(len(c.bowling_pool) for c in contexts)
+        # Optional per-row multi-day context (Milestone 13): dict of
+        # TEST_EXTRA_COLUMNS arrays maintained by the Test match
+        # simulator; the assembler falls back to context-derived values.
+        self.test_rows: dict[str, np.ndarray] | None = None
         self.context_idx = np.repeat(
             np.arange(len(contexts), dtype=np.int32), np.array(sims_per_context)
         )

@@ -33,8 +33,13 @@ import numpy as np
 import polars as pl
 
 from cricket_predictor.competitions import ALL_PHASES, phase_for_over
+from cricket_predictor.enrichment.weather import TEST_WEATHER_FEATURE_COLUMNS
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, align_probabilities
-from cricket_predictor.features.build import FEATURE_COLUMNS
+from cricket_predictor.features.build import (
+    FEATURE_COLUMNS,
+    TEST_EXTRA_COLUMNS,
+    _default_test_extra,
+)
 from cricket_predictor.models.train import (
     MODEL_FEATURE_COLUMNS,
     OneHotFeatureEncoder,
@@ -69,6 +74,71 @@ def _snapshot_matrix(snapshots: list[dict[str, Any] | None], columns: list[str])
             if value is not None:
                 matrix[i, j] = float(value)
     return matrix
+
+
+def _derived_test_extra(
+    context: InningsContext,
+    *,
+    score: float,
+    wickets: float,
+    legal: float,
+    match_legal_before: float,
+    target: float | None,
+) -> dict[str, Any]:
+    """TEST_EXTRA_COLUMNS from context innings totals + current state.
+
+    Mirrors features.build._test_context_features for a single state;
+    the assembler-exactness replay test pins the two together.
+    """
+    from cricket_predictor.competitions import LEGAL_BALLS_PER_DAY, NEW_BALL_OVERS
+    from cricket_predictor.features.build import follow_on_threshold
+
+    scheduled_days = context.scheduled_days or 5
+    budget = scheduled_days * LEGAL_BALLS_PER_DAY
+    balls_remaining_est = max(budget - match_legal_before, 0)
+    innings_number = context.innings_number
+    totals = list(context.innings_totals)
+    batting_prev = sum(e["runs"] for e in totals if e["team"] == context.batting_team)
+    other_total = sum(e["runs"] for e in totals if e["team"] != context.batting_team)
+    lead = batting_prev + score - other_total
+    prev_innings_runs = totals[-1]["runs"] if totals else None
+    follow_on_enforced = bool(
+        innings_number == 3 and len(totals) >= 2 and totals[1]["team"] == context.batting_team
+    )
+    threshold = follow_on_threshold(scheduled_days)
+    follow_on_margin = (
+        (totals[0]["runs"] - threshold + 1) - score if innings_number == 2 and totals else None
+    )
+    target_4th = target if innings_number >= 4 else None
+    if target_4th is None and innings_number >= 4:
+        target_4th = other_total - batting_prev + 1
+    runs_required_4th = max(target_4th - score, 0) if target_4th is not None else None
+    required_rate_4th = (
+        runs_required_4th / (balls_remaining_est / 6)
+        if runs_required_4th is not None and balls_remaining_est > 0
+        else None
+    )
+    wickets_in_hand = max(10 - wickets, 0) + (10 if innings_number <= 2 else 0)
+    cycle_overs = int(legal // 6) % NEW_BALL_OVERS
+    return {
+        "test_scheduled_days": scheduled_days,
+        "test_match_legal_balls_before": match_legal_before,
+        "test_match_balls_remaining_est": balls_remaining_est,
+        "test_day_proxy": min(int(match_legal_before // LEGAL_BALLS_PER_DAY) + 1, scheduled_days),
+        "test_session_proxy": int(match_legal_before % LEGAL_BALLS_PER_DAY)
+        // (LEGAL_BALLS_PER_DAY // 3),
+        "test_ball_age_overs": (legal % (NEW_BALL_OVERS * 6)) / 6,
+        "test_overs_until_new_ball": (NEW_BALL_OVERS - cycle_overs) % NEW_BALL_OVERS,
+        "test_innings_lead": lead,
+        "test_prev_innings_runs": prev_innings_runs,
+        "test_follow_on_enforced": follow_on_enforced,
+        "test_follow_on_margin": follow_on_margin,
+        "test_target_runs_4th": target_4th,
+        "test_runs_required_4th": runs_required_4th,
+        "test_required_rate_4th": required_rate_4th,
+        "test_wickets_in_hand_match": wickets_in_hand,
+        "test_draw_pressure": min(balls_remaining_est / max(wickets_in_hand * 54, 1), 3.0),
+    }
 
 
 class FeatureAssembler:
@@ -136,7 +206,11 @@ class FeatureAssembler:
         )
         self.total_balls = np.array([c.total_legal_balls for c in contexts], dtype=np.float64)
         self.scheduled_overs = np.array(
-            [c.overs_per_innings or 20 for c in contexts], dtype=np.float64
+            [
+                0 if (c.match_format or "T20") == "TEST" else (c.overs_per_innings or 20)
+                for c in contexts
+            ],
+            dtype=np.float64,
         )
         self.max_bowler_balls = np.array(
             [c.max_bowler_overs * 6 for c in contexts], dtype=np.float64
@@ -158,12 +232,32 @@ class FeatureAssembler:
         wickets = state.wickets[rows].astype(np.float64)
         over = (legal // 6).astype(np.int64)
         total_balls = self.total_balls[ctx]
-        legal_remaining = np.maximum(total_balls - legal, 0)
+        formats = [self.formats[i] for i in ctx]
+        is_test = np.array([fmt == "TEST" for fmt in formats])
+        test_rows = getattr(state, "test_rows", None)
+        if test_rows is not None and "test_match_legal_balls_before" in test_rows:
+            match_legal_before = test_rows["test_match_legal_balls_before"][rows].astype(np.float64)
+        else:
+            match_legal_before = (
+                np.array(
+                    [self.contexts[i].match_legal_balls_before_innings for i in ctx],
+                    dtype=np.float64,
+                )
+                + legal
+            )
+        legal_remaining = np.where(
+            is_test,
+            np.maximum(total_balls - match_legal_before, 0),
+            np.maximum(total_balls - legal, 0),
+        )
         target = self.target[ctx]
         override = getattr(state, "target_override", None)
         if override is not None:
             row_target = override[rows]
             target = np.where(np.isnan(row_target), target, row_target)
+        if test_rows is not None and "test_target_runs_4th" in test_rows:
+            row_target = test_rows["test_target_runs_4th"][rows].astype(np.float64)
+            target = np.where(is_test & ~np.isnan(row_target), row_target, target)
         is_chase = ~np.isnan(target)
         runs_required = np.where(is_chase, np.maximum(target - score, 0), np.nan)
 
@@ -219,18 +313,26 @@ class FeatureAssembler:
             "legal_balls_remaining_fraction": np.where(
                 total_balls > 0, legal_remaining / np.maximum(total_balls, 1), 0.0
             ),
-            "is_shortened_innings": total_balls < self.scheduled_overs[ctx] * 6,
-            "estimated_ball_age_overs": legal
-            / np.array(
-                [
-                    12.0
-                    if self.formats[i] == "ODI" and self.contexts[i].season_start_year >= 2011
-                    else 6.0
-                    for i in ctx
-                ]
+            "is_shortened_innings": (~is_test) & (total_balls < self.scheduled_overs[ctx] * 6),
+            "estimated_ball_age_overs": np.where(
+                is_test,
+                (legal % 480) / 6.0,
+                legal
+                / np.array(
+                    [
+                        12.0
+                        if self.formats[i] == "ODI" and self.contexts[i].season_start_year >= 2011
+                        else 6.0
+                        for i in ctx
+                    ]
+                ),
             ),
-            "bowler_balls_remaining_allowance": np.maximum(
-                self.max_bowler_balls[ctx] - bowler_fig[:, 1], 0
+            # Multi-day bowler allowance is unlimited; the feature is the
+            # constant 0 exactly as in training.
+            "bowler_balls_remaining_allowance": np.where(
+                is_test,
+                0.0,
+                np.maximum(self.max_bowler_balls[ctx] - bowler_fig[:, 1], 0),
             ),
             "wickets_balls_resource": np.maximum(10 - wickets, 0) * legal_remaining,
             "batter_batting_position": striker + 1,
@@ -278,6 +380,46 @@ class FeatureAssembler:
             "bowler_prev12_wickets": bowler_prev12[:, 1],
             "bowler_prev12_dots": bowler_prev12[:, 2],
         }
+        # Multi-day context columns: per-row values from the Test
+        # simulator when present, else context-derived (single-state
+        # next-ball / innings entry), else neutral defaults.
+        defaults = _default_test_extra()
+        for column in TEST_EXTRA_COLUMNS:
+            if test_rows is not None and column in test_rows:
+                features[column] = test_rows[column][rows].astype(np.float64)
+            elif is_test.any():
+                values = np.full(len(rows), np.nan, dtype=np.float64)
+                for j, context_index in enumerate(ctx):
+                    if not is_test[j]:
+                        default = defaults[column]
+                        values[j] = float(default or 0) if default is not None else np.nan
+                        continue
+                    context = self.contexts[context_index]
+                    derived = _derived_test_extra(
+                        context,
+                        score=float(score[j]),
+                        wickets=float(wickets[j]),
+                        legal=float(legal[j]),
+                        match_legal_before=float(match_legal_before[j]),
+                        target=float(target[j]) if not np.isnan(target[j]) else None,
+                    )
+                    value = derived[column]
+                    values[j] = np.nan if value is None else float(value)
+                features[column] = values
+            else:
+                value = defaults[column]
+                features[column] = np.full(
+                    len(rows), np.nan if value is None else float(value), dtype=np.float64
+                )
+        for column in TEST_WEATHER_FEATURE_COLUMNS:
+            if test_rows is not None and column in test_rows:
+                features[column] = test_rows[column][rows].astype(np.float64)
+            else:
+                # No weather input at serving unless supplied per row;
+                # the encoder imputes train medians (wx_available=0).
+                features[column] = np.full(
+                    len(rows), 0.0 if column == "wx_available" else np.nan, dtype=np.float64
+                )
         batter_snapshot = self.batter_snap[ctx, striker]
         for j, column in enumerate(BATTER_SNAPSHOT_COLUMNS):
             features[column] = batter_snapshot[:, j]

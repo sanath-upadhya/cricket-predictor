@@ -1,4 +1,14 @@
-"""Serving-bundle builder (Milestones 7-8, 11-12).
+"""Serving-bundle builder (Milestones 7-8, 11-13).
+
+Bundle format v6 (Milestone 13) is v5 plus the men's Test/first-class
+route: ``models/test_pooled/`` (+ ``models/test_only/`` only if the
+Test gate failed), ``state/test_pooled/`` snapshots,
+``state/event_table_test.npz``, and multi-day simulator calibration
+(``state/test_time_budget.npz`` lost-balls samples +
+``state/test_follow_on.json`` enforcement rates, both fitted pre-2025).
+What-if history for Test matches is deferred (documented in the
+milestone report); ``whatif_formats`` stays ["ODI", "T20"]. The loader
+accepts v2-v6.
 
 Bundle format v5 (Milestone 12) is v4 plus the men's ODI/List A route:
 ``models/odi_pooled/`` (+ ``models/odi_only/`` only if the ODI gate
@@ -69,7 +79,7 @@ from cricket_predictor.api.report_data import MODEL_VERSION
 
 SEALED_FROM = date(2026, 1, 1)
 SNAPSHOT_AS_OF = date(2026, 1, 1)
-BUNDLE_FORMAT_VERSION = 5
+BUNDLE_FORMAT_VERSION = 6
 UNKNOWN_KEY = "__unknown__"
 
 REQUIRED_FILES = (
@@ -86,6 +96,25 @@ REQUIRED_FILES = (
 
 class BundleError(RuntimeError):
     """The serving bundle is missing or incomplete."""
+
+
+def _release_memory() -> None:
+    """Return freed arenas to the OS between format sections.
+
+    The v6 build loads each format's deliveries in turn (Test alone is
+    5.2M rows); without this, retained T20+ODI tables plus allocator
+    arenas OOM a 6GB build VM even though each format fits alone.
+    """
+
+    import gc
+
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - best-effort on non-glibc
+        pass
 
 
 def _sha256(path: Path) -> str:
@@ -126,6 +155,7 @@ def _build_metadata(
             coalesce=True,
         )
         .fill_null(0)
+        .with_columns(pl.col("player_id").cast(pl.String))
     )
     player_rows = (
         players.join(activity, on="player_id", how="left")
@@ -230,9 +260,7 @@ def _build_legacy_bundle(
         .collect()
     )
     matches = pl.read_parquet(data / "matches.parquet").filter(pl.col("match_date") < SEALED_FROM)
-    deliveries = pl.read_parquet(data / "deliveries.parquet").filter(
-        pl.col("match_date") < SEALED_FROM
-    )
+    deliveries = _load_bundle_deliveries(data)
     last_seen: dict[str, date] = {}
     for row in matches.to_dicts():
         for side in ("team_1_player_ids", "team_2_player_ids"):
@@ -430,7 +458,7 @@ def _build_legacy_bundle(
 
 
 def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Validate a bundle directory (format v2-v5) and return its manifest."""
+    """Validate a bundle directory (format v2-v6) and return its manifest."""
     bundle = Path(bundle_dir)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
@@ -441,13 +469,13 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("bundle_format_version", 2)
-    if version not in (2, 3, 4, 5):
+    if version not in (2, 3, 4, 5, 6):
         raise BundleError(
             f"Serving bundle at {bundle} has unsupported bundle_format_version "
-            f"{version!r} (this image reads v2-v5); deploy a newer image "
+            f"{version!r} (this image reads v2-v6); deploy a newer image "
             "or restore the previous bundle."
         )
-    if version in (3, 4, 5):
+    if version in (3, 4, 5, 6):
         # Manifest is authoritative: a dual bundle must carry the IPL
         # route, and a non-dual bundle must not carry a stray one. Silent
         # fallback would defeat the IPL non-inferiority gate.
@@ -465,10 +493,10 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             "state/event_table.npz",
             "data/metadata.json",
         ]
-        if version in (4, 5):
+        if version in (4, 5, 6):
             # v4 adds the what-if historical match index (pre-2026 only).
             required += ["data/history.npz", "data/history_index.json"]
-        if version == 5:
+        if version in (5, 6):
             required += [
                 "models/odi_pooled/encoder.json",
                 "models/odi_pooled/vocabs.json",
@@ -499,6 +527,37 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                     f"Serving bundle at {bundle} is non-dual for ODI in its "
                     "manifest but carries an odi_only route; rebuild it."
                 )
+        if version == 6:
+            required += [
+                "models/test_pooled/encoder.json",
+                "models/test_pooled/vocabs.json",
+                "models/test_pooled/metrics.json",
+                "state/test_pooled/snapshots.npz",
+                "state/test_pooled/snapshots_index.json",
+                "state/event_table_test.npz",
+                "state/test_time_budget.npz",
+                "state/test_follow_on.json",
+            ]
+            test_dual = manifest.get("test_dual_bundle")
+            if not isinstance(test_dual, bool):
+                raise BundleError(
+                    f"Serving bundle at {bundle} manifest lacks a boolean test_dual_bundle flag."
+                )
+            if test_dual:
+                required += [
+                    "models/test_only/encoder.json",
+                    "models/test_only/vocabs.json",
+                    "models/test_only/metrics.json",
+                    "state/test_only/snapshots.npz",
+                    "state/test_only/snapshots_index.json",
+                ]
+            elif (bundle / "models" / "test_only").exists() or (
+                bundle / "state" / "test_only"
+            ).exists():
+                raise BundleError(
+                    f"Serving bundle at {bundle} is non-dual for Test in its "
+                    "manifest but carries a test_only route; rebuild it."
+                )
         if dual:
             required += [
                 "models/ipl/encoder.json",
@@ -519,7 +578,7 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             raise BundleError(f"Serving bundle at {bundle} has no pooled checkpoints; rebuild it.")
         if dual and not sorted((bundle / "models" / "ipl").glob("full_seed*.pt")):
             raise BundleError(f"Serving bundle at {bundle} has no IPL checkpoints; rebuild it.")
-        if version == 5:
+        if version in (5, 6):
             if not sorted((bundle / "models" / "odi_pooled").glob("full_seed*.pt")):
                 raise BundleError(f"Serving bundle at {bundle} has no ODI checkpoints; rebuild it.")
             if manifest.get("odi_dual_bundle") and not sorted(
@@ -527,6 +586,17 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             ):
                 raise BundleError(
                     f"Serving bundle at {bundle} has no odi_only checkpoints; rebuild it."
+                )
+        if version == 6:
+            if not sorted((bundle / "models" / "test_pooled").glob("full_seed*.pt")):
+                raise BundleError(
+                    f"Serving bundle at {bundle} has no Test checkpoints; rebuild it."
+                )
+            if manifest.get("test_dual_bundle") and not sorted(
+                (bundle / "models" / "test_only").glob("full_seed*.pt")
+            ):
+                raise BundleError(
+                    f"Serving bundle at {bundle} has no test_only checkpoints; rebuild it."
                 )
         return manifest
     if (bundle / "models" / "pooled").exists():
@@ -720,15 +790,76 @@ def _write_pooled_snapshots(
     }
 
 
+# Delivery columns the bundle build actually reads (snapshots, event
+# table, metadata activity, what-if history, Test time/follow-on fits).
+# Loading only these, with IDs/teams as categoricals, keeps the v6
+# build (5.2M Test deliveries) inside a 6GB VM; the full canonical
+# frame with name/list columns OOMs alongside the other formats.
+_BUNDLE_DELIVERY_COLUMNS = [
+    "match_id",
+    "competition_id",
+    "match_date",
+    "innings_index",
+    "innings_team",
+    "bowling_team",
+    "is_super_over",
+    "target_runs",
+    "target_overs",
+    "over_index",
+    "delivery_index_in_innings",
+    "delivery_index_in_over",
+    "legal_balls_before_in_innings",
+    "legal_balls_before_in_over",
+    "score_before",
+    "wickets_before",
+    "striker_id",
+    "non_striker_id",
+    "bowler_id",
+    "runs_batter",
+    "runs_extras",
+    "runs_total",
+    "extras_wides",
+    "extras_no_balls",
+    "extras_byes",
+    "extras_leg_byes",
+    "extras_penalty",
+    "is_wide",
+    "is_no_ball",
+    "is_legal_delivery",
+    "wicket_count",
+    "dismissal_kinds",
+    "players_out_ids",
+]
+_BUNDLE_CATEGORICAL_COLUMNS = [
+    "match_id",
+    "competition_id",
+    "innings_team",
+    "bowling_team",
+    "striker_id",
+    "non_striker_id",
+    "bowler_id",
+]
+
+
+def _load_bundle_deliveries(data: Path) -> pl.DataFrame:
+    """Pre-2026 deliveries, slim columns + categorical IDs (memory)."""
+
+    return (
+        pl.scan_parquet(data / "deliveries.parquet")
+        .filter(pl.col("match_date") < SEALED_FROM)
+        .select(_BUNDLE_DELIVERY_COLUMNS)
+        .with_columns([pl.col(name).cast(pl.Categorical) for name in _BUNDLE_CATEGORICAL_COLUMNS])
+        .collect(engine="streaming")
+    )
+
+
 def _load_bundle_tables(
     data: Path,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Pre-2026 matches/deliveries/players/venues for one format's data dir."""
 
     matches = pl.read_parquet(data / "matches.parquet").filter(pl.col("match_date") < SEALED_FROM)
-    deliveries = pl.read_parquet(data / "deliveries.parquet").filter(
-        pl.col("match_date") < SEALED_FROM
-    )
+    deliveries = _load_bundle_deliveries(data)
     last_seen: dict[str, date] = {}
     for row in matches.select("match_date", "team_1_player_ids", "team_2_player_ids").to_dicts():
         for side in ("team_1_player_ids", "team_2_player_ids"):
@@ -804,8 +935,10 @@ def build_pooled_bundle(
     ipl_bundle_dir: str | Path | None = None,
     odi_data_dir: str | Path | None = None,
     odi_artifact_dir: str | Path | None = None,
+    test_data_dir: str | Path | None = None,
+    test_artifact_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build bundle format v4 (T20 only) or v5 (T20 + men's ODI/List A).
+    """Build bundle v4 (T20), v5 (+ODI/List A) or v6 (+Test/first-class).
 
     Dual design: when the pooled model failed the IPL gate
     (``metrics.json`` shipping.dual_bundle), ``ipl_bundle_dir`` must point
@@ -840,9 +973,7 @@ def build_pooled_bundle(
             raise BundleError(f"{checkpoint} not found; rerun train-pooled")
 
     matches = pl.read_parquet(data / "matches.parquet").filter(pl.col("match_date") < SEALED_FROM)
-    deliveries = pl.read_parquet(data / "deliveries.parquet").filter(
-        pl.col("match_date") < SEALED_FROM
-    )
+    deliveries = _load_bundle_deliveries(data)
     last_seen: dict[str, date] = {}
     for row in matches.select("match_date", "team_1_player_ids", "team_2_player_ids").to_dicts():
         for side in ("team_1_player_ids", "team_2_player_ids"):
@@ -878,6 +1009,8 @@ def build_pooled_bundle(
         ("ipl-bundle-dir", Path(ipl_bundle_dir) if ipl_bundle_dir else None),
         ("odi-data-dir", Path(odi_data_dir) if odi_data_dir else None),
         ("odi-artifact-dir", Path(odi_artifact_dir) if odi_artifact_dir else None),
+        ("test-data-dir", Path(test_data_dir) if test_data_dir else None),
+        ("test-artifact-dir", Path(test_artifact_dir) if test_artifact_dir else None),
     ):
         if other is None:
             continue
@@ -936,6 +1069,14 @@ def build_pooled_bundle(
     history_rows = write_history(output / "data", matches, deliveries, players, venues)
     model_version = "m8-pooled-t20-dual-v1" if dual else "m8-pooled-t20-v1"
     metadata = _build_pooled_metadata(matches, deliveries, players, venues, model_version)
+    t20_rows = {
+        "matches": matches.height,
+        "deliveries": deliveries.height,
+        "players": players.height,
+        "venues": venues.height,
+    }
+    del matches, deliveries, players, venues
+    _release_memory()
     bundle_version = 4
     odi_dual = False
     odi_rows: dict[str, Any] = {}
@@ -1002,7 +1143,7 @@ def build_pooled_bundle(
         metadata["venues"] = sorted(venues_by_id.values(), key=lambda r: r["name"])
         metadata["snapshot_as_of"] = "end of 2025 (men's T20 + ODI/List A)"
         metadata["formats"] = ["T20", "ODI"]
-        bundle_version = BUNDLE_FORMAT_VERSION
+        bundle_version = 5
         model_version = "m12-t20-odi-dual-v1" if (dual or odi_dual) else "m12-t20-odi-v1"
         metadata["model_version"] = model_version
         odi_rows = {
@@ -1012,6 +1153,108 @@ def build_pooled_bundle(
             "odi_venues": o_venues.height,
             **{f"odi_{k}": v for k, v in odi_snapshot_rows.items()},
             **{f"odi_{k}": v for k, v in odi_history_rows.items()},
+        }
+        del o_matches, o_deliveries, o_players, o_venues
+        _release_memory()
+    test_dual = False
+    test_weather_enabled = False
+    test_rows: dict[str, Any] = {}
+    if test_data_dir is not None and test_artifact_dir is not None:
+        if bundle_version != 5:
+            raise BundleError(
+                "Bundle v6 (Test route) builds on the v5 T20+ODI bundle; "
+                "pass the ODI data/artifact dirs as well."
+            )
+        from cricket_predictor.competitions import TEST_COMPETITIONS
+        from cricket_predictor.simulator.test_match import (
+            fit_follow_on_rate,
+            fit_time_budget,
+        )
+
+        test_artifacts = Path(test_artifact_dir)
+        test_metrics_path = test_artifacts / "metrics.json"
+        if not test_metrics_path.is_file():
+            raise BundleError(
+                f"{test_metrics_path} not found; run `cricket-predictor train-test` first"
+            )
+        test_metrics = json.loads(test_metrics_path.read_text())
+        shipping_test = test_metrics.get("shipping", {})
+        test_dual = bool(shipping_test.get("dual_bundle"))
+        test_weather_enabled = bool(shipping_test.get("weather_enabled"))
+        shipping_variant = shipping_test.get("variant", "pooled")
+        t_matches, t_deliveries, t_players, t_venues = _load_bundle_tables(Path(test_data_dir))
+        _copy_variant_model(
+            test_artifacts, test_metrics, shipping_variant, output / "models" / "test_pooled"
+        )
+        test_snapshot_rows = _write_pooled_snapshots(
+            output, t_matches, t_deliveries, t_players["player_id"].to_list(), route="test_pooled"
+        )
+        if test_dual:
+            _copy_variant_model(
+                test_artifacts, test_metrics, "test_only", output / "models" / "test_only"
+            )
+            _write_pooled_snapshots(
+                output,
+                t_matches,
+                t_deliveries,
+                t_players["player_id"].to_list(),
+                route="test_only",
+            )
+        _write_event_table(output / "state" / "event_table_test.npz", t_deliveries)
+        budgets = fit_time_budget(t_matches, t_deliveries)
+        np.savez_compressed(
+            output / "state" / "test_time_budget.npz",
+            **{f"lost_balls_{days}day": budgets[days].lost_balls_samples[days] for days in budgets},
+        )
+        follow_on = fit_follow_on_rate(t_matches, t_deliveries)
+        rates = {
+            key: (entry["rate"] if entry["rate"] is not None else follow_on["overall_rate"])
+            for key, entry in follow_on["buckets"].items()
+        }
+        (output / "state" / "test_follow_on.json").write_text(
+            json.dumps({"rates": rates, "fit": follow_on}, indent=2, sort_keys=True)
+        )
+        test_metadata = _build_pooled_metadata(
+            t_matches,
+            t_deliveries,
+            t_players,
+            t_venues,
+            model_version,
+            registry=TEST_COMPETITIONS,
+            snapshot_label="end of 2025 (men's Test/first-class)",
+        )
+        metadata["competitions"] = metadata["competitions"] + test_metadata["competitions"]
+        players_by_id = {row["player_id"]: row for row in metadata["players"]}
+        for row in test_metadata["players"]:
+            existing = players_by_id.get(row["player_id"])
+            if existing is None:
+                players_by_id[row["player_id"]] = row
+            else:
+                existing["balls_faced"] += row["balls_faced"]
+                existing["balls_bowled"] += row["balls_bowled"]
+                existing["last_seen"] = max(existing["last_seen"], row["last_seen"])
+        metadata["players"] = sorted(
+            players_by_id.values(),
+            key=lambda r: (r["last_seen"], r["balls_faced"]),
+            reverse=True,
+        )
+        venues_by_id = {row["venue_id"]: row for row in metadata["venues"]}
+        for row in test_metadata["venues"]:
+            venues_by_id.setdefault(row["venue_id"], row)
+        metadata["venues"] = sorted(venues_by_id.values(), key=lambda r: r["name"])
+        metadata["snapshot_as_of"] = "end of 2025 (men's T20 + ODI/List A + Test/first-class)"
+        metadata["formats"] = ["T20", "ODI", "TEST"]
+        bundle_version = BUNDLE_FORMAT_VERSION
+        model_version = (
+            "m13-t20-odi-test-dual-v1" if (dual or odi_dual or test_dual) else "m13-t20-odi-test-v1"
+        )
+        metadata["model_version"] = model_version
+        test_rows = {
+            "test_matches": t_matches.height,
+            "test_deliveries": t_deliveries.height,
+            "test_players": t_players.height,
+            "test_venues": t_venues.height,
+            **{f"test_{k}": v for k, v in test_snapshot_rows.items()},
         }
     (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
 
@@ -1028,18 +1271,18 @@ def build_pooled_bundle(
         "pooled_variant": variant,
         "dual_bundle": dual,
         "odi_dual_bundle": odi_dual,
+        "test_dual_bundle": test_dual,
+        "test_weather_enabled": test_weather_enabled,
         "competitions": [c["competition_id"] for c in metadata["competitions"]],
         "built_at": datetime.now(UTC).isoformat(),
         "snapshot_as_of": "2026-01-01 (all data through calendar 2025)",
         "sealed_season_excluded": 2026,
         "rows": {
-            "matches": matches.height,
-            "deliveries": deliveries.height,
-            "players": players.height,
-            "venues": venues.height,
+            **t20_rows,
             **snapshot_rows,
             **history_rows,
             **odi_rows,
+            **test_rows,
         },
         "files": files,
         "total_bytes": sum(entry["bytes"] for entry in files.values()),
@@ -1051,6 +1294,8 @@ def build_pooled_bundle(
         "pooled_variant": variant,
         "dual_bundle": dual,
         "odi_dual_bundle": odi_dual,
+        "test_dual_bundle": test_dual,
+        "test_weather_enabled": test_weather_enabled,
         "rows": manifest["rows"],
         "total_bytes": manifest["total_bytes"],
         "files": sorted(files),
@@ -1065,8 +1310,10 @@ def build_bundle(
     ipl_bundle_dir: str | Path | None = None,
     odi_data_dir: str | Path | None = None,
     odi_artifact_dir: str | Path | None = None,
+    test_data_dir: str | Path | None = None,
+    test_artifact_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build a serving bundle; pooled artifacts produce v4, +ODI v5."""
+    """Build a serving bundle; pooled artifacts produce v4, +ODI v5, +Test v6."""
 
     metrics_path = Path(artifact_dir) / "metrics.json"
     if metrics_path.is_file():
@@ -1079,5 +1326,7 @@ def build_bundle(
                 ipl_bundle_dir=ipl_bundle_dir,
                 odi_data_dir=odi_data_dir,
                 odi_artifact_dir=odi_artifact_dir,
+                test_data_dir=test_data_dir,
+                test_artifact_dir=test_artifact_dir,
             )
     return _build_legacy_bundle(data_dir, artifact_dir, output_dir)
