@@ -19,10 +19,18 @@
 # main cannot break the deployer before anyone has looked at it. The
 # serving bundle volume is never touched.
 #
+# Switched off on purpose: when App controls on sanathupadhya.com (server-edge's app-switch)
+# has this app switched off, it's listed in /var/lib/app-switch/off.json, and this deployer
+# does nothing at all, not even a pull. Without this, its stopped container would look like "no
+# running release" and the next cycle would start it again within 5 minutes. Switching it on
+# again in App controls removes it from that file, and the next cycle deploys any newer
+# release as usual.
+#
 # Environment overrides (used by tests; production uses the defaults):
 #   CRICKET_APP_DIR   checkout/compose directory (default /opt/cricket)
 #   CRICKET_IMAGE     image to deploy (default GHCR :latest)
 #   CRICKET_HEALTH_URL health endpoint (default http://127.0.0.1:3400/api/healthz)
+#   CRICKET_SWITCH_OFF_FILE App controls' list of switched-off apps (default /var/lib/app-switch/off.json)
 
 set -uo pipefail
 
@@ -46,6 +54,12 @@ exec 9>"$APP_DIR/.deploy.lock"
 if ! flock -n 9; then
   log "another deploy is already running; skipping this cycle"
   exit 0
+fi
+
+# Switched off on purpose with App controls (see the top of this file): leave it off.
+SWITCH_OFF_FILE="${CRICKET_SWITCH_OFF_FILE:-/var/lib/app-switch/off.json}"
+if [ -f "$SWITCH_OFF_FILE" ] && grep -q '"cricket"' "$SWITCH_OFF_FILE"; then
+  exit 0  # quiet: this runs every 5 minutes while the app is off
 fi
 
 check_health() {
