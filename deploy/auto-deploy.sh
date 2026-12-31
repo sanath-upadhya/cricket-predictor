@@ -54,15 +54,22 @@ STATE_FILE="$APP_DIR/.deploy-state"
 UP_TIMEOUT=360
 
 log() {
-  printf '%s cricket-deploy: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+  # log LEVEL EVENT MESSAGE -- one JSON line in the same shape as the
+  # app's logs, so alerts match on "event" (listed in LOGGING.md).
+  local message="$3"
+  message="${message//\\/\\\\}"
+  message="${message//\"/\\\"}"
+  message="${message//[[:cntrl:]]/ }"
+  printf '{"ts": "%s", "level": "%s", "service": "cricket-deploy", "event": "%s", "msg": "%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$message"
 }
 
-cd "$APP_DIR" || { log "ERROR: cannot cd to $APP_DIR"; exit 1; }
+cd "$APP_DIR" || { log ERROR deploy.failed "cannot cd to $APP_DIR"; exit 1; }
 
 # One deploy at a time; a slow pull/restart must not stack up timer runs.
 exec 9>"$APP_DIR/.deploy.lock"
 if ! flock -n 9; then
-  log "another deploy is already running; skipping this cycle"
+  log INFO deploy.already_running "another deploy is already running; skipping this cycle"
   exit 0
 fi
 
@@ -104,7 +111,7 @@ deploy_bundle() {
 }
 
 if ! docker pull --quiet "$IMAGE" >/dev/null; then
-  log "ERROR: docker pull $IMAGE failed (registry unreachable or package not public?)"
+  log ERROR deploy.pull_failed "docker pull $IMAGE failed (registry unreachable or package not public?)"
   exit 1
 fi
 pulled_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
@@ -124,7 +131,7 @@ fi
 if [ -f "$STATE_FILE" ]; then
   failed_id="$(head -n 1 "$STATE_FILE")"
   if [ "$pulled_id" = "$failed_id" ]; then
-    log "skipping $IMAGE ($pulled_id): this image failed a previous deploy; push a fixed release to retry"
+    log WARNING deploy.skipped_failed "skipping $IMAGE ($pulled_id): this image failed a previous deploy; push a fixed release to retry"
     # The running (old) image may still take a bundle update; the bundle
     # deployer's in-image compatibility check guards the format.
     deploy_bundle "$running_id"
@@ -132,7 +139,7 @@ if [ -f "$STATE_FILE" ]; then
   fi
 fi
 
-log "new release image $pulled_id (running: ${running_id:-none}); deploying"
+log INFO deploy.started "new release image $pulled_id (running: ${running_id:-none}); deploying"
 
 # Tag the running image for rollback. This can fail when the running
 # container's image is no longer in the local store (observed on the first
@@ -146,30 +153,30 @@ if [ -n "$running_id" ]; then
   if docker tag "$running_id" "$ROLLBACK_IMAGE" 2>/dev/null; then
     rollback_available=1
   else
-    log "WARNING: could not tag running image $running_id as $ROLLBACK_IMAGE (image no longer in local store?); rollback will NOT be available for this deploy"
+    log WARNING deploy.rollback_unavailable "could not tag running image $running_id as $ROLLBACK_IMAGE (image no longer in local store?); rollback will NOT be available for this deploy"
   fi
 fi
 
 if compose_up "$IMAGE" && check_health; then
   rm -f "$STATE_FILE"
-  log "deploy OK: now running $IMAGE ($pulled_id), health check passed"
+  log INFO deploy.completed "deploy OK: now running $IMAGE ($pulled_id), health check passed"
   deploy_bundle "$pulled_id"
   exit $?
 fi
 
-log "ERROR: deploy of $pulled_id failed health check; recording it as failed"
+log ERROR deploy.failed "deploy of $pulled_id failed health check; recording it as failed"
 printf '%s\nfailed %s\n' "$pulled_id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_FILE"
 
 if [ "$rollback_available" -eq 1 ]; then
-  log "rolling back to previous image $running_id ($ROLLBACK_IMAGE)"
+  log WARNING deploy.rolling_back "rolling back to previous image $running_id ($ROLLBACK_IMAGE)"
   if compose_up "$ROLLBACK_IMAGE" && check_health; then
-    log "rollback OK: previous version restored and healthy"
+    log WARNING deploy.rolled_back "rollback OK: previous version restored and healthy"
   else
-    log "ERROR: rollback also failed health check; manual intervention needed (see DEPLOYMENT.md)"
+    log ERROR deploy.rollback_failed "rollback also failed health check; manual intervention needed (see DEPLOYMENT.md)"
   fi
 elif [ -n "$running_id" ]; then
-  log "ERROR: no rollback image available (tagging the previous image failed earlier); manual intervention needed (see DEPLOYMENT.md)"
+  log ERROR deploy.rollback_failed "no rollback image available (tagging the previous image failed earlier); manual intervention needed (see DEPLOYMENT.md)"
 else
-  log "no previous container to roll back to; manual intervention needed"
+  log ERROR deploy.rollback_failed "no previous container to roll back to; manual intervention needed"
 fi
 exit 1

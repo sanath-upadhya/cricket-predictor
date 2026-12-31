@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -29,6 +33,7 @@ import numpy as np
 from cricket_predictor.api.bundle import check_bundle
 from cricket_predictor.api.report_data import MODEL_REPORT, MODEL_VERSION
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.logs import log_event
 from cricket_predictor.simulator.dp import chase_win_probability_exact, warm_branch_cache
 from cricket_predictor.simulator.engine import (
     EventTable,
@@ -44,6 +49,8 @@ from cricket_predictor.simulator.engine import (
 from cricket_predictor.simulator.particle_filter import FactorPredictor, adjust_probabilities
 from cricket_predictor.simulator.predictors import NeuralEnsemblePredictor
 from cricket_predictor.simulator.snapshots import SnapshotBundle
+
+logger = logging.getLogger("cricket_predictor.api.service")
 
 SNAPSHOT_AS_OF = date(2026, 1, 1)  # snapshots include all of 2025, nothing later
 DEFAULT_SIMS = 2000
@@ -256,6 +263,7 @@ class PredictorService:
         history_store: Any | None = None,
     ) -> None:
         """Load from ``bundle_dir``; injected parts are for tests."""
+        load_started = time.perf_counter()
         self.bundle_dir = Path(bundle_dir)
         self.manifest = check_bundle(self.bundle_dir) if predictor is None else {}
         if threads is None:
@@ -379,6 +387,22 @@ class PredictorService:
             rates_path = self.bundle_dir / "state" / "test_follow_on.json"
             if rates_path.is_file():
                 self.test_follow_on_rates = json.loads(rates_path.read_text()).get("rates")
+            missing = [
+                name
+                for name, value in (
+                    ("test_time_budget", self.test_time_budgets),
+                    ("test_follow_on", self.test_follow_on_rates),
+                )
+                if not value
+            ]
+            if missing:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "bundle.component_missing",
+                    "bundle lacks Test calibration; Test simulations use defaults",
+                    missing=missing,
+                )
         if metadata is None:
             metadata = json.loads((self.bundle_dir / "data" / "metadata.json").read_text())
         self.snapshot_provider = snapshot_provider
@@ -439,6 +463,37 @@ class PredictorService:
         self._dp_max_discarded = float(os.environ.get("CRICKET_DP_MAX_DISCARDED", "0.01"))
         if self._dp_enabled:
             warm_branch_cache(self.event_table)
+        log_event(
+            logger,
+            logging.INFO,
+            "bundle.loaded",
+            "serving bundle loaded",
+            model_version=self.model_version,
+            bundle_format_version=self.manifest.get("bundle_format_version"),
+            routes=sorted(self._routes),
+            whatif_formats=self.metadata["whatif_formats"],
+            duration_ms=round((time.perf_counter() - load_started) * 1000, 1),
+        )
+
+    @contextmanager
+    def _sim_slot(self, operation: str, competition: str, n_sims: int) -> Iterator[None]:
+        """Hold the single simulation slot; log the queue and run times."""
+        queued = time.perf_counter()
+        with self._sim_lock:
+            started = time.perf_counter()
+            yield
+            finished = time.perf_counter()
+        log_event(
+            logger,
+            logging.INFO,
+            "sim.completed",
+            "simulation finished",
+            operation=operation,
+            competition=competition,
+            n_sims=n_sims,
+            queue_ms=round((started - queued) * 1000, 1),
+            duration_ms=round((finished - started) * 1000, 1),
+        )
 
     @property
     def supported_competitions(self) -> set[str]:
@@ -694,6 +749,15 @@ class PredictorService:
             probabilities = np.asarray(
                 ball_predictor.predict(state, np.array([0])), dtype=np.float64
             )[0]
+        if not np.isfinite(probabilities).all() or probabilities.sum() <= 0:
+            log_event(
+                logger,
+                logging.ERROR,
+                "model.invalid_output",
+                "model returned unusable probabilities",
+                operation="next_ball",
+                competition=competition,
+            )
         probabilities = probabilities / probabilities.sum()
         static_probabilities = probabilities
         latent_factors = request.get("_latent_factors")
@@ -801,20 +865,22 @@ class PredictorService:
         order = store.by_id.get(request["match_id"])
         if order is None:
             raise ValueError(f"Unknown match_id {request['match_id']!r}")
-        route = self._route(store.matches[order]["competition"])
-        with self._sim_lock:
+        competition = store.matches[order]["competition"]
+        route = self._route(competition)
+        n_sims = int(request.get("n_sims", DEFAULT_SIMS))
+        with self._sim_slot("whatif", competition, n_sims):
             cached = self._whatif_cache.get(key)
             if cached is not None:
                 return cached
             result = run_whatif(
                 store,
                 route["sim"],
-                self._event_table_for(store.matches[order]["competition"]),
+                self._event_table_for(competition),
                 match_id=request["match_id"],
                 innings_number=int(request.get("innings", 1)),
                 branch_index=int(request.get("branch_index", 0)),
                 edit=dict(request.get("edit") or {}),
-                n_sims=int(request.get("n_sims", DEFAULT_SIMS)),
+                n_sims=n_sims,
                 seed=int(request.get("seed", 20261228)),
                 dp_max_balls_left=self._dp_max_balls_left,
                 exact_dp_enabled=self._dp_enabled,
@@ -908,7 +974,7 @@ class PredictorService:
                 rng = np.random.default_rng(seed)
                 factors = factors[rng.integers(0, len(factors), size=n_sims)]
             sim_predictor = FactorPredictor(route["sim"], factors, route.get("format", "T20"))
-        with self._sim_lock:
+        with self._sim_slot("innings", competition, n_sims):
             event_table = self._event_table_for(competition)
             result = simulate(
                 [context],
@@ -956,8 +1022,17 @@ class PredictorService:
                             epsilon=self._dp_epsilon,
                             max_states=self._dp_max_states,
                         )
-                    except Exception:  # DP must never break simulation
+                    except Exception as exc:  # DP must never break simulation
                         candidate = None
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "sim.exact_dp_failed",
+                            "exact chase probability failed; using the simulated one",
+                            exc_info=exc,
+                            competition=competition,
+                            balls_left=balls_left,
+                        )
                     if candidate is not None and candidate.discarded_mass <= self._dp_max_discarded:
                         dp_result = candidate
                         self._dp_cache.put(dp_key, dp_result)
@@ -1219,7 +1294,7 @@ class PredictorService:
                 factors = factors[rng.integers(0, len(factors), size=n_sims)]
             sim_predictor = FactorPredictor(route["sim"], factors, "TEST")
         days = int(setup.scheduled_days or 5)
-        with self._sim_lock:
+        with self._sim_slot("test_match", request.get("competition") or "test", n_sims):
             result = simulate_test_match(
                 setup,
                 sim_predictor,

@@ -80,6 +80,12 @@ Initial model benchmark from the audit:
   ECE 0.0024 — beats logistic regression; see
   [reports/milestone-4-neural.md](reports/milestone-4-neural.md)
 
+## Logs
+
+The web app, the command-line jobs and the server deploy scripts write one
+JSON line per event. [LOGGING.md](LOGGING.md) lists every event and a
+suggested alert for it.
+
 ## Setup
 
 Python 3.11 or newer is required; Python 3.13 is the target version.

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import time
 from pathlib import Path
@@ -60,12 +61,15 @@ from cricket_predictor.evaluation.metrics import (
     encode_outcomes,
     summarise,
 )
+from cricket_predictor.logs import log_event
 from cricket_predictor.models.train import (
     MODEL_FEATURE_COLUMNS,
     OneHotFeatureEncoder,
     conditional_mean_runs,
     split_train_validation,
 )
+
+logger = logging.getLogger("cricket_predictor.models")
 
 INNER_TRAIN_MAX_SEASON = 2023
 INNER_VALIDATION_SEASON = 2024
@@ -654,14 +658,29 @@ def _train_one(
             else:
                 epochs_without_improvement += 1
         history.append(entry)
+        if not all(math.isfinite(entry[k]) for k in entry if k.endswith("_log_loss")):
+            log_event(
+                logger,
+                logging.ERROR,
+                "train.loss_not_finite",
+                "training loss is NaN or infinite; the model is not learning",
+                label=label,
+                seed=seed,
+                epoch=epoch,
+            )
         message = (
             f"{label} seed={seed} epoch {epoch}/{max_epochs} train {entry['train_log_loss']:.4f}"
         )
         if "validation_log_loss" in entry:
             message += f" inner-val {entry['validation_log_loss']:.4f}"
-        print(message, flush=True)
+        log_event(logger, logging.INFO, "job.progress", message)
         if validation_data is not None and epochs_without_improvement >= patience:
-            print(f"{label} seed={seed} early stop at epoch {epoch}", flush=True)
+            log_event(
+                logger,
+                logging.INFO,
+                "job.progress",
+                f"{label} seed={seed} early stop at epoch {epoch}",
+            )
             break
 
     if best_state is not None:
@@ -834,11 +853,13 @@ def train_neural(
                 }
             )
         selected_epochs = int(np.median([run["best_epoch"] for run in inner_runs]))
-        print(
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
             f"{variant}: inner best epochs "
             f"{[run['best_epoch'] for run in inner_runs]}, "
             f"selected {selected_epochs} for final training",
-            flush=True,
         )
 
         final_runs = []

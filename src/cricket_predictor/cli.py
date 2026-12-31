@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import time
 from pathlib import Path
 
 import polars as pl
@@ -33,6 +35,7 @@ from cricket_predictor.ingest.cricsheet import (
     write_tables,
     write_test_tables,
 )
+from cricket_predictor.logs import configure_logging, log_event
 from cricket_predictor.models.neural import train_neural_from_parquet
 from cricket_predictor.models.pooled import train_odi, train_pooled, train_test
 from cricket_predictor.models.train import train_baselines_from_parquet
@@ -40,6 +43,8 @@ from cricket_predictor.simulator.replay import (
     evaluate_simulator_from_parquet,
     simulate_match_from_parquet,
 )
+
+logger = logging.getLogger("cricket_predictor.cli")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -290,6 +295,36 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    configure_logging("cricket-cli")
+    started = time.monotonic()
+    log_event(logger, logging.INFO, "job.started", f"{args.command} started", command=args.command)
+    try:
+        code = _run(args)
+    except Exception as exc:
+        # Python prints the traceback itself once this is re-raised.
+        log_event(
+            logger,
+            logging.ERROR,
+            "job.failed",
+            f"{args.command} failed",
+            command=args.command,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            duration_seconds=round(time.monotonic() - started, 1),
+        )
+        raise
+    log_event(
+        logger,
+        logging.INFO,
+        "job.completed",
+        f"{args.command} completed",
+        command=args.command,
+        duration_seconds=round(time.monotonic() - started, 1),
+    )
+    return code
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "download-ipl":
         print(json.dumps(download_ipl_archive(args.raw_dir), indent=2, sort_keys=True))
         return 0

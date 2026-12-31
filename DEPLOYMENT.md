@@ -248,9 +248,16 @@ Order matters — do these in sequence:
 
 ```bash
 cd /opt/cricket
-docker compose logs -f cricket        # request log lines with timings
+docker compose logs -f cricket        # JSON lines, one event each
 docker stats --no-stream              # memory/CPU next to the other apps
+
+# only warnings and errors
+docker compose logs --no-log-prefix cricket | grep -E '"level": "(WARNING|ERROR)"'
+journalctl -u cricket-deploy.service -o cat | grep -E '"level": "(WARNING|ERROR)"'
 ```
+
+Every event, what it means and a suggested alert rule are in
+[LOGGING.md](LOGGING.md).
 
 Expect roughly 300–450 MB resident for the cricket container. Rate-limit
 refusals show in Caddy's log: `cd /opt/server-edge && docker compose logs

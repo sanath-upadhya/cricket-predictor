@@ -53,6 +53,7 @@ from cricket_predictor.competitions import (
     format_of,
 )
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.logs import log_event
 from cricket_predictor.simulator.particle_filter import (
     ParticleFilter,
     particle_count,
@@ -563,18 +564,42 @@ class LiveFeedService:
         try:
             value = fetch()
         except FeedError as exc:
-            logger.warning("live feed fetch failed: %s", exc)
             with self._lock:
                 self._failures += 1
+                failures = self._failures
                 # Exponential backoff, capped: be polite to a source
                 # that is blocking or down.
-                self._next_attempt = self._clock() + min(30 * 2**self._failures, 600)
+                backoff = min(30 * 2**failures, 600)
+                self._next_attempt = self._clock() + backoff
                 entry = self._cache.get(key)
+            log_event(
+                logger,
+                # A match id comes from the visitor's URL and may simply
+                # not exist; the match list has no such excuse.
+                logging.ERROR if key == "matches" else logging.WARNING,
+                "live.fetch_failed",
+                "every live source failed; backing off",
+                key=key,
+                error=str(exc),
+                consecutive_failures=failures,
+                backoff_seconds=backoff,
+                serving_stale=entry is not None,
+            )
             if entry:
                 return self._present(entry, self._clock(), delayed=True)
             return self._unavailable(str(exc))
         now = self._clock()
         with self._lock:
+            if self._failures:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "live.recovered",
+                    "live feed is answering again",
+                    key=key,
+                    source=self._last_source,
+                    after_failures=self._failures,
+                )
             self._failures = 0
             self._next_attempt = 0.0
             entry = self._cache.get(key)
@@ -584,7 +609,14 @@ class LiveFeedService:
                 and isinstance(value, dict)
                 and _state_regressed(entry["value"], value)
             ):
-                logger.warning("live feed state regressed for %s; freezing last good", key)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "live.state_regressed",
+                    "live score went backwards; serving the last good state",
+                    key=key,
+                    source=self._last_source,
+                )
                 return self._present(entry, now, delayed=True)
             entry = {"value": value, "fetched_at": now}
             self._cache[key] = entry
@@ -632,15 +664,38 @@ class LiveFeedService:
                 return result
             except FeedError as exc:
                 errors.append(f"{adapter.name}: {exc}")
+                self._source_failed(adapter, exc)
         raise FeedError("; ".join(errors) or "no live sources configured")
 
-    def list_matches(self) -> dict[str, Any]:
-        return self._get(
-            "matches",
-            lambda: _dedupe_matches(
-                self._fetch_with_fallback(self.adapters, lambda a: a.list_matches())
-            ),
+    @staticmethod
+    def _source_failed(adapter: LiveFeedAdapter, exc: FeedError) -> None:
+        # Logged per source: a fallback that works would otherwise hide
+        # that the preferred source is down.
+        log_event(
+            logger,
+            logging.WARNING,
+            "live.source_failed",
+            "a live source failed",
+            source=adapter.name,
+            error=str(exc),
         )
+
+    def _fetch_list(self) -> list[dict[str, Any]]:
+        matches = _dedupe_matches(
+            self._fetch_with_fallback(self.adapters, lambda a: a.list_matches())
+        )
+        if not matches:
+            log_event(
+                logger,
+                logging.WARNING,
+                "live.no_matches",
+                "live source answered with no matches; its page format may have changed",
+                source=self._last_source,
+            )
+        return matches
+
+    def list_matches(self) -> dict[str, Any]:
+        return self._get("matches", self._fetch_list)
 
     def get_match(self, match_id: str) -> dict[str, Any]:
         prefix = {"cb:": "cricbuzz", "sk:": "sportskeeda", "cx:": "crex"}
@@ -667,7 +722,8 @@ class LiveFeedService:
                         if alt.get("striker") and alt.get("current_bowler"):
                             self._last_source = adapter.name
                             return alt
-            except FeedError:
+            except FeedError as exc:
+                self._source_failed(adapter, exc)
                 continue
         return detail
 
@@ -863,6 +919,13 @@ def _update_filter(entry: _FilterEntry, current: dict[str, Any]) -> None:
         or current["legal_balls"] < previous["legal_balls"]
     ):
         # Feed regression/correction: reset rather than learn from it.
+        log_event(
+            logger,
+            logging.INFO,
+            "live.filter_reset",
+            "live score was corrected; match-conditions filter restarted",
+            match_format=entry.match_format,
+        )
         entry.filter.reset()
         return
     outcome = _infer_transition(previous, current)
@@ -870,6 +933,28 @@ def _update_filter(entry: _FilterEntry, current: dict[str, Any]) -> None:
         import numpy as np
 
         entry.filter.update(np.asarray(entry.last_static, dtype=float), outcome)
+
+
+_UNMATCHED_LOGGED: set[tuple[str, ...]] = set()
+
+
+def _log_unmatched_names(match: dict[str, Any], unmatched: dict[str, str]) -> None:
+    """Warn once per match and set of names the bundle does not know."""
+    seen = (str(match.get("id", "")), *unmatched.values())
+    if not unmatched or seen in _UNMATCHED_LOGGED:
+        return
+    if len(_UNMATCHED_LOGGED) >= 1024:
+        _UNMATCHED_LOGGED.clear()
+    _UNMATCHED_LOGGED.add(seen)
+    log_event(
+        logger,
+        logging.WARNING,
+        "live.names_unmatched",
+        "live names are not in the bundle; league averages are used for them",
+        match_id=match.get("id"),
+        competition=match.get("competition_id"),
+        unmatched=unmatched,
+    )
 
 
 def live_predictions(
@@ -938,6 +1023,19 @@ def live_predictions(
     bowler_id, bowler_known = mapped(match["current_bowler"], "live-unknown-bowler")
     if striker_id == non_striker_id:
         non_striker_id, non_striker_known = "live-unknown-non-striker", False
+    _log_unmatched_names(
+        match,
+        {
+            role: str((match.get(role) or {}).get("name", ""))
+            for role, known in (
+                ("striker", striker_known),
+                ("non_striker", non_striker_known),
+                ("current_bowler", bowler_known),
+            )
+            if not known
+        }
+        | ({} if venue_id else {"venue": str(match.get("venue", ""))}),
+    )
 
     order: list[str] = []
     order_known = 0
@@ -1157,6 +1255,15 @@ def make_live_service(adapter: LiveFeedAdapter | None = None) -> LiveFeedService
             adapters.append(SportskeedaCrawlerAdapter())
         elif source == "crex":
             adapters.append(CrexCrawlerAdapter())
+        elif source:
+            log_event(
+                logger,
+                logging.WARNING,
+                "config.invalid",
+                "CRICKET_LIVE_SOURCES names an unknown source; ignoring it",
+                setting="CRICKET_LIVE_SOURCES",
+                value=source,
+            )
     return LiveFeedService(adapters or [EspnCrawlerAdapter()], ttl_seconds=max(ttl, 15.0))
 
 

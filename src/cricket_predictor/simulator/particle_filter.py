@@ -28,6 +28,7 @@ particle cloud cannot collapse to a single point.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -35,6 +36,9 @@ from typing import Any
 import numpy as np
 
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES
+from cricket_predictor.logs import log_event
+
+logger = logging.getLogger("cricket_predictor.simulator")
 
 # Outcome order: 0, 1, 2, 3, 4, 5, 6, wicket, wide, no_ball.
 FACTOR_NAMES = ("scoring", "wicket")
@@ -118,6 +122,13 @@ def particle_count() -> int:
     try:
         value = int(os.environ.get("CRICKET_PARTICLE_FILTER_PARTICLES", DEFAULT_PARTICLES))
     except ValueError:
+        log_event(
+            logger,
+            logging.WARNING,
+            "config.invalid",
+            "CRICKET_PARTICLE_FILTER_PARTICLES is not a number; using the default",
+            setting="CRICKET_PARTICLE_FILTER_PARTICLES",
+        )
         return DEFAULT_PARTICLES
     return int(min(max(value, 64), 8192))
 

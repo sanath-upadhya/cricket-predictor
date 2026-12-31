@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import time
 import urllib.error
@@ -47,6 +48,10 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+
+from cricket_predictor.logs import log_event
+
+logger = logging.getLogger("cricket_predictor.enrichment")
 
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 NASA_POWER_HOURLY_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
@@ -231,6 +236,19 @@ def _http_get_json(
 ) -> dict:
     """GET JSON with bounded retry/backoff; long 429s stop the fetch."""
     open_url = opener or urllib.request.urlopen
+
+    def retrying(attempt: int, error: Exception, wait_seconds: float) -> None:
+        log_event(
+            logger,
+            logging.WARNING,
+            "weather.retry",
+            "weather request failed; retrying",
+            source=source,
+            attempt=attempt + 1,
+            wait_seconds=wait_seconds,
+            error=str(error),
+        )
+
     for attempt in range(max_retries + 1):
         request = urllib.request.Request(
             url, headers={"User-Agent": "cricket-predictor/0.1 (research; weather ablation)"}
@@ -244,14 +262,17 @@ def _http_get_json(
                 retry_seconds = float(retry_after) if retry_after else None
                 if retry_seconds is None or retry_seconds > 60:
                     raise WeatherRateLimitError(source, retry_seconds) from error
+                retrying(attempt, error, retry_seconds)
                 sleep(retry_seconds)
                 continue
             if error.code >= 500 and attempt < max_retries:
+                retrying(attempt, error, 2.0**attempt)
                 sleep(2.0**attempt)
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError) as error:
             if attempt < max_retries:
+                retrying(attempt, error, 2.0**attempt)
                 sleep(2.0**attempt)
                 continue
             raise

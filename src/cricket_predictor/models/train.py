@@ -21,6 +21,7 @@ stopping on validation, which would contaminate it.
 from __future__ import annotations
 
 import json
+import logging
 import pickle
 import time
 from pathlib import Path
@@ -37,6 +38,9 @@ from cricket_predictor.evaluation.metrics import (
 )
 from cricket_predictor.features import FEATURE_COLUMNS
 from cricket_predictor.features.build import TEST_EXTRA_COLUMNS
+from cricket_predictor.logs import log_event
+
+logger = logging.getLogger("cricket_predictor.models")
 
 TRAIN_MAX_SEASON = 2024
 VALIDATION_SEASON = 2025
@@ -421,7 +425,7 @@ def train_all(train: pl.DataFrame, validation: pl.DataFrame) -> dict:
         models[name] = model
         predictions[name] = proba
         runtimes[name] = time.monotonic() - started
-        print(f"{name}: trained in {runtimes[name]:.1f}s", flush=True)
+        log_event(logger, logging.INFO, "job.progress", f"{name}: trained in {runtimes[name]:.1f}s")
 
     started = time.monotonic()
     m0 = GlobalDistribution().fit(y_train)
@@ -444,7 +448,12 @@ def train_all(train: pl.DataFrame, validation: pl.DataFrame) -> dict:
         proba = model.predict_proba(validation)
         elapsed = time.monotonic() - started
         metrics = summarise(y_val, proba, runs_val, mean_runs)
-        print(f"LightGBM ablation '{label}': trained in {elapsed:.1f}s", flush=True)
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
+            f"LightGBM ablation '{label}': trained in {elapsed:.1f}s",
+        )
         ablation_results.append(
             {
                 "ablation": label,

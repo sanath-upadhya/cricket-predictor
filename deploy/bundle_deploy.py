@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -66,9 +67,22 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 Fetcher = Callable[[str], bytes]
 
 
-def log(message: str) -> None:
-    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    print(f"{stamp} cricket-bundle-deploy: {message}", flush=True)
+def log(level: str, event: str, message: str, **fields: Any) -> None:
+    """One JSON line per event, in the same shape as the app's logs.
+
+    Stdlib only (this runs outside the container), so it repeats the few
+    keys of cricket_predictor.logs instead of importing them. Events are
+    listed in LOGGING.md.
+    """
+    line = {
+        "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "level": level,
+        "service": "cricket-bundle-deploy",
+        "event": event,
+        "msg": message,
+        **fields,
+    }
+    print(json.dumps(line, default=str), flush=True)
 
 
 class BundleDeployError(Exception):
@@ -237,13 +251,21 @@ class BundleDeployer:
                 timeout=360,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            log(f"ERROR: docker compose recreate failed to run: {exc}")
+            log(
+                "ERROR",
+                "bundle_deploy.recreate_failed",
+                "docker compose recreate failed to run",
+                error=str(exc),
+            )
             return False
         if result.returncode != 0:
-            log(f"ERROR: docker compose recreate exited {result.returncode}")
-            tail = (result.stderr or result.stdout or "").strip().splitlines()[-5:]
-            for line in tail:
-                log(f"  compose: {line}")
+            log(
+                "ERROR",
+                "bundle_deploy.recreate_failed",
+                f"docker compose recreate exited {result.returncode}",
+                exit_code=result.returncode,
+                output=(result.stderr or result.stdout or "").strip().splitlines()[-5:],
+            )
             return False
         return True
 
@@ -271,13 +293,21 @@ class BundleDeployer:
                 timeout=180,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            log(f"ERROR: bundle compatibility check failed to run: {exc}")
+            log(
+                "ERROR",
+                "bundle_deploy.incompatible",
+                "bundle compatibility check failed to run",
+                error=str(exc),
+            )
             return False
         if result.returncode != 0:
-            tail = (result.stderr or result.stdout or "").strip().splitlines()[-3:]
-            log("bundle compatibility check failed in target image:")
-            for line in tail:
-                log(f"  check_bundle: {line}")
+            log(
+                "ERROR",
+                "bundle_deploy.incompatible",
+                "bundle compatibility check failed in target image",
+                exit_code=result.returncode,
+                output=(result.stderr or result.stdout or "").strip().splitlines()[-3:],
+            )
             return False
         return True
 
@@ -298,17 +328,34 @@ class BundleDeployer:
         if self.bundle_dir.exists():
             self.bundle_dir.rename(self.bad_dir)
         if not self.prev_dir.exists():
-            log("ERROR: no previous bundle to roll back to; manual intervention needed")
+            log(
+                "ERROR",
+                "bundle_deploy.rollback_failed",
+                "no previous bundle to roll back to; manual intervention needed",
+            )
             return False
         self.prev_dir.rename(self.bundle_dir)
         chmod_readable(self.bundle_dir)
         if not self.compose_recreate():
-            log("ERROR: rollback recreate failed; manual intervention needed")
+            log(
+                "ERROR",
+                "bundle_deploy.rollback_failed",
+                "rollback recreate failed; manual intervention needed",
+            )
             return False
         if previous_model and not self.verify_serving(previous_model, []):
-            log("ERROR: rollback did not verify the previous model serving")
+            log(
+                "ERROR",
+                "bundle_deploy.rollback_failed",
+                "rollback did not verify the previous model serving",
+            )
             return False
-        log(f"rollback OK: previous bundle ({previous_model}) serving again")
+        log(
+            "WARNING",
+            "bundle_deploy.rolled_back",
+            f"rollback OK: previous bundle ({previous_model}) serving again",
+            model_version=previous_model,
+        )
         return True
 
     def record_failed(self, descriptor: dict[str, Any], reason: str) -> None:
@@ -330,7 +377,7 @@ class BundleDeployer:
         except BundleDeployError as exc:
             # GitHub unreachable or descriptor broken: never block the image
             # deploy or churn the container; retry next cycle.
-            log(f"skipping bundle check: {exc}")
+            log("WARNING", "bundle_deploy.check_skipped", "skipping bundle check", error=str(exc))
             return 0
 
         marker = read_json_file(self.marker_file) or {}
@@ -341,16 +388,22 @@ class BundleDeployer:
             ):
                 return 0  # desired bundle already verified serving; stay quiet
             log(
+                "WARNING",
+                "bundle_deploy.not_serving",
                 "deployed-bundle marker matches the descriptor but the "
-                "expected model is not serving; redeploying the bundle"
+                "expected model is not serving; redeploying the bundle",
             )
 
         failed = read_json_file(self.failed_file) or {}
         if failed.get("sha256") == descriptor["sha256"] and failed.get("image_id") == self.image_id:
             log(
+                "WARNING",
+                "bundle_deploy.skipped_failed",
                 f"skipping bundle {descriptor['bundle_id']}: it failed a "
                 "previous deploy on this image; publish a fixed bundle or "
-                "release a new image to retry"
+                "release a new image to retry",
+                bundle_id=descriptor["bundle_id"],
+                reason=failed.get("reason"),
             )
             return 0
 
@@ -362,9 +415,12 @@ class BundleDeployer:
                 previous_model = None
 
         log(
+            "INFO",
+            "bundle_deploy.started",
             f"new bundle {descriptor['bundle_id']} "
             f"(model {descriptor['model_version']}, format "
-            f"v{descriptor['bundle_format_version']}); downloading"
+            f"v{descriptor['bundle_format_version']}); downloading",
+            bundle_id=descriptor["bundle_id"],
         )
         self.artifacts.mkdir(parents=True, exist_ok=True)
         download = self.artifacts / ".bundle-download.zip.part"
@@ -375,14 +431,24 @@ class BundleDeployer:
             except Exception as exc:
                 # Asset not uploaded yet / GitHub down: retry next cycle
                 # without recording a failure against the bundle itself.
-                log(f"skipping bundle deploy: asset download failed: {exc}")
+                log(
+                    "WARNING",
+                    "bundle_deploy.download_failed",
+                    "skipping bundle deploy: asset download failed",
+                    bundle_id=descriptor["bundle_id"],
+                    error=str(exc),
+                )
                 return 0
             digest = hashlib.sha256(payload).hexdigest()
             if digest != descriptor["sha256"]:
                 self.record_failed(descriptor, "sha256 mismatch")
                 log(
-                    f"ERROR: bundle sha256 mismatch (got {digest}, descriptor "
-                    f"says {descriptor['sha256']}); not swapping anything"
+                    "ERROR",
+                    "bundle_deploy.failed",
+                    f"bundle sha256 mismatch (got {digest}, descriptor "
+                    f"says {descriptor['sha256']}); not swapping anything",
+                    bundle_id=descriptor["bundle_id"],
+                    reason="sha256 mismatch",
                 )
                 return 1
             download.write_bytes(payload)
@@ -395,22 +461,34 @@ class BundleDeployer:
             ):
                 self.record_failed(descriptor, "manifest does not match descriptor")
                 log(
-                    "ERROR: bundle manifest "
+                    "ERROR",
+                    "bundle_deploy.failed",
+                    "bundle manifest "
                     f"({manifest.get('model_version')}, format "
                     f"v{manifest.get('bundle_format_version')}) does not match "
-                    "the descriptor; not swapping anything"
+                    "the descriptor; not swapping anything",
+                    bundle_id=descriptor["bundle_id"],
+                    reason="manifest does not match descriptor",
                 )
                 return 1
             chmod_readable(bundle_root)
             if not self.image_can_read(bundle_root):
                 self.record_failed(descriptor, "target image cannot read bundle")
                 log(
-                    "ERROR: target image cannot read this bundle; keeping the "
-                    "current bundle (deploy a newer image first)"
+                    "ERROR",
+                    "bundle_deploy.failed",
+                    "target image cannot read this bundle; keeping the "
+                    "current bundle (deploy a newer image first)",
+                    bundle_id=descriptor["bundle_id"],
+                    reason="target image cannot read bundle",
                 )
                 return 1
             if self.dry_run:
-                log(f"dry run OK: bundle {descriptor['bundle_id']} verified, not swapped")
+                log(
+                    "INFO",
+                    "bundle_deploy.dry_run",
+                    f"dry run OK: bundle {descriptor['bundle_id']} verified, not swapped",
+                )
                 return 0
 
             self.swap_in(bundle_root)
@@ -432,19 +510,35 @@ class BundleDeployer:
                 )
                 self.failed_file.unlink(missing_ok=True)
                 log(
+                    "INFO",
+                    "bundle_deploy.completed",
                     f"bundle deploy OK: {descriptor['bundle_id']} verified "
                     f"serving (model {descriptor['model_version']}); previous "
-                    "bundle kept at artifacts/serving-bundle.prev"
+                    "bundle kept at artifacts/serving-bundle.prev",
+                    bundle_id=descriptor["bundle_id"],
+                    model_version=descriptor["model_version"],
                 )
                 return 0
 
-            log(f"ERROR: bundle {descriptor['bundle_id']} did not verify as serving; rolling back")
+            log(
+                "ERROR",
+                "bundle_deploy.failed",
+                f"bundle {descriptor['bundle_id']} did not verify as serving; rolling back",
+                bundle_id=descriptor["bundle_id"],
+                reason="post-swap verification failed",
+            )
             self.record_failed(descriptor, "post-swap verification failed")
             self.rollback(previous_model)
             return 1
         except BundleDeployError as exc:
             self.record_failed(descriptor, str(exc))
-            log(f"ERROR: bundle deploy failed before swap: {exc}")
+            log(
+                "ERROR",
+                "bundle_deploy.failed",
+                "bundle deploy failed before swap",
+                bundle_id=descriptor["bundle_id"],
+                reason=str(exc),
+            )
             return 1
         finally:
             download.unlink(missing_ok=True)
@@ -480,7 +574,18 @@ def main(argv: list[str] | None = None) -> int:
         descriptor_url=args.descriptor_url,
         dry_run=args.dry_run,
     )
-    return deployer.run()
+    try:
+        return deployer.run()
+    except Exception as exc:  # disk full, corrupt zip, permissions...
+        log(
+            "ERROR",
+            "bundle_deploy.crashed",
+            "bundle deployer stopped on an unexpected error",
+            error_type=type(exc).__name__,
+            error=str(exc),
+            traceback=traceback.format_exc(),
+        )
+        return 1
 
 
 if __name__ == "__main__":
