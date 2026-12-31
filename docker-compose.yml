@@ -25,6 +25,7 @@
 #                      caddy/sites/cricket.caddy in server-edge)
 #   CRICKET_BUNDLE_DIR serving bundle on the host
 #                      (default ./artifacts/serving-bundle)
+#   CRICKET_LOG_LEVEL  DEBUG, INFO, WARNING or ERROR (default INFO)
 
 name: cricket
 
@@ -40,6 +41,8 @@ services:
       - ${CRICKET_BUNDLE_DIR:-./artifacts/serving-bundle}:/bundle:ro
     environment:
       CRICKET_TORCH_THREADS: "2"
+      # Logs are JSON lines on stderr; events are listed in LOGGING.md.
+      CRICKET_LOG_LEVEL: ${CRICKET_LOG_LEVEL:-INFO}
     logging:
       driver: json-file
       options:

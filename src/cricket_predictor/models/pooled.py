@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,7 @@ from cricket_predictor.evaluation.metrics import (
     summarise,
 )
 from cricket_predictor.features.build import TEST_EXTRA_COLUMNS
+from cricket_predictor.logs import log_event
 from cricket_predictor.models.neural import (
     DEFAULT_SEEDS,
     ENTITY_COLUMNS,
@@ -132,6 +134,8 @@ from cricket_predictor.models.train import (
     OneHotFeatureEncoder,
     conditional_mean_runs,
 )
+
+logger = logging.getLogger("cricket_predictor.models")
 
 VARIANTS: tuple[str, ...] = ("all", "restricted")
 ODI_VARIANTS: tuple[str, ...] = ("pooled", "odi_only")
@@ -456,9 +460,11 @@ def train_pooled(
     )
     years = frame["match_date"].dt.year().to_numpy()
     validation_mask = years == 2025
-    print(
+    log_event(
+        logger,
+        logging.INFO,
+        "job.progress",
         f"eligible rows {frame.height:,}; validation 2025 {int(validation_mask.sum()):,}",
-        flush=True,
     )
     sequences = build_sequences(frame)
     # float16 sequence storage at pooled scale (see _prepare_all);
@@ -537,7 +543,9 @@ def train_pooled(
             run_path = variant_dir / f"inner_seed{seed}.json"
             if run_path.is_file():
                 inner_runs.append(json.loads(run_path.read_text()))
-                print(f"{variant} inner seed={seed} resumed", flush=True)
+                log_event(
+                    logger, logging.INFO, "job.progress", f"{variant} inner seed={seed} resumed"
+                )
                 continue
             run = _train_one(
                 seed,
@@ -569,10 +577,12 @@ def train_pooled(
         gc.collect()
         _malloc_trim()
         selected_epochs = int(np.median([r["best_epoch"] for r in inner_runs]))
-        print(
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
             f"{variant}: inner best epochs {[r['best_epoch'] for r in inner_runs]}, "
             f"selected {selected_epochs}",
-            flush=True,
         )
 
         # Final phase: retrain on all pre-2025 variant rows.
@@ -608,7 +618,9 @@ def train_pooled(
                 validation_logits.append(np.load(logits_path))
                 if inner_logits_path.is_file():
                     inner_year_logits.append(np.load(inner_logits_path))
-                print(f"{variant} final seed={seed} resumed", flush=True)
+                log_event(
+                    logger, logging.INFO, "job.progress", f"{variant} final seed={seed} resumed"
+                )
                 continue
             run = _train_one(
                 seed,
@@ -682,7 +694,12 @@ def train_pooled(
                     pl.Series(f"pooled_pooled_p_{outcome}", inner_scaled[:, i])
                 )
             inner_frame.write_parquet(output / "inner_year_predictions.parquet")
-            print(f"persisted 2024 predictions {inner_frame.height:,} rows", flush=True)
+            log_event(
+                logger,
+                logging.INFO,
+                "job.progress",
+                f"persisted 2024 predictions {inner_frame.height:,} rows",
+            )
         variant_metrics = summarise(y_val, scaled_ensemble, runs_val, mean_runs)
         results["variants"][variant] = {
             "train_rows": int(masks["full_train"].sum()),
@@ -698,21 +715,23 @@ def train_pooled(
             "calibration_by_class": variant_metrics["calibration_by_class"],
             "runtime_seconds": time.monotonic() - variant_started,
         }
-        print(
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
             f"{variant}: pooled 2025 log loss {variant_metrics['log_loss']:.4f}",
-            flush=True,
         )
 
     if baselines:
         predictions["phase"] = _phase_baseline(frame, years < 2025, validation_mask)
-        print("phase baseline done", flush=True)
+        log_event(logger, logging.INFO, "job.progress", "phase baseline done")
         predictions["logistic"] = _logistic_baseline(
             frame,
             years < 2025,
             validation_mask,
             columns=[*LOGISTIC_FEATURE_COLUMNS, *extra_columns],
         )
-        print("logistic baseline done", flush=True)
+        log_event(logger, logging.INFO, "job.progress", "logistic baseline done")
         results["baselines"] = {
             name: {
                 k: v
@@ -951,10 +970,12 @@ def train_pooled(
             for variant in variants
         }
         if reference is None:
-            print(
-                "WARNING: IPL reference predictions missing/incomplete; "
+            log_event(
+                logger,
+                logging.WARNING,
+                "train.reference_missing",
+                "IPL reference predictions missing/incomplete; "
                 "IPL gate unmeasured, shipping defaults to dual bundle",
-                flush=True,
             )
 
         # Shipping decision per predeclared rule: a single pooled model ships

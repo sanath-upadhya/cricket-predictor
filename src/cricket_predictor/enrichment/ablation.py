@@ -24,6 +24,7 @@ Predeclared protocol (fixed before any Milestone 6 result was seen):
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 
@@ -49,6 +50,7 @@ from cricket_predictor.evaluation.metrics import (
     encode_outcomes,
     summarise,
 )
+from cricket_predictor.logs import log_event
 from cricket_predictor.models.neural import PRIMARY_VARIANT, train_neural
 from cricket_predictor.models.train import (
     MODEL_FEATURE_COLUMNS,
@@ -56,6 +58,8 @@ from cricket_predictor.models.train import (
     conditional_mean_runs,
     split_train_validation,
 )
+
+logger = logging.getLogger("cricket_predictor.enrichment")
 
 MILESTONE4_LOG_LOSS = 1.5955
 MILESTONE4_ECE = 0.0024
@@ -176,7 +180,7 @@ def run_enrichment_ablation(
         )
 
     for name, (frame, extra_columns) in frames.items():
-        print(f"=== Milestone 6 neural ablation: {name} ===", flush=True)
+        log_event(logger, logging.INFO, "job.progress", f"Milestone 6 neural ablation: {name}")
         outcome = train_neural(
             frame,
             seeds=seeds,
@@ -208,7 +212,9 @@ def run_enrichment_ablation(
         }
         entry["gate"] = gate_verdict(primary["metrics"], bootstrap, reference_metrics)
         if logistic_reference is not None:
-            print(f"=== Milestone 6 logistic sensitivity: {name} ===", flush=True)
+            log_event(
+                logger, logging.INFO, "job.progress", f"Milestone 6 logistic sensitivity: {name}"
+            )
             entry["logistic"] = _logistic_variant(
                 frame, extra_columns, logistic_reference, "M2 logistic (Milestone 3)"
             )
@@ -221,7 +227,12 @@ def run_enrichment_ablation(
         and variants["weather"]["gate"]["enabled"]
         and variants["tracking"]["gate"]["enabled"]
     ):
-        print("=== Milestone 6 neural ablation: weather+tracking combined ===", flush=True)
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
+            "Milestone 6 neural ablation: weather+tracking combined",
+        )
         frame = build_tracking_features(frames["weather"][0], tracking)
         extra = WEATHER_FEATURE_COLUMNS + TRACKING_FEATURE_COLUMNS
         outcome = train_neural(

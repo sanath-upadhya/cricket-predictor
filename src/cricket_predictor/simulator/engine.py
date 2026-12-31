@@ -31,6 +31,7 @@ event table (15 in pre-2025 data) and the batting order is fixed.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -40,7 +41,10 @@ import polars as pl
 from cricket_predictor.competitions import ALL_PHASES, format_of
 from cricket_predictor.competitions import phase_for_over as _phase_for_over
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, encode_outcomes
+from cricket_predictor.logs import log_event
 from cricket_predictor.simulator.snapshots import SnapshotBundle
+
+logger = logging.getLogger("cricket_predictor.simulator")
 
 SEQUENCE_LENGTH = 12
 PAD_OUTCOME_INDEX = len(OUTCOME_CLASSES)
@@ -67,6 +71,18 @@ EVENT_FIELDS: tuple[str, ...] = (
     "non_striker_dismissed",
     "crossed",
 )
+
+
+def report_invalid_output(problem: str) -> None:
+    """Log a model fault: callers only see a ValueError, like bad input."""
+    log_event(
+        logger,
+        logging.ERROR,
+        "model.invalid_output",
+        "model returned unusable probabilities",
+        operation="simulate",
+        problem=problem,
+    )
 
 
 def phase_for_over(over_index: int, match_format: str = "T20") -> str:
@@ -1107,6 +1123,7 @@ def simulate(
     if stop_after_over:
         stop_legal = ((state.legal_balls // 6) + 1) * 6
     stop_reason = np.full(state.n, "innings_end", dtype=object)
+    output_reported = False
     for _ in range(max_attempts):
         active_idx = np.flatnonzero(state.active)
         if len(active_idx) == 0:
@@ -1114,9 +1131,15 @@ def simulate(
         state.ensure_bowler(active_idx)
         probabilities = np.asarray(predictor.predict(state, active_idx), dtype=np.float64)
         if probabilities.shape != (len(active_idx), len(OUTCOME_CLASSES)):
+            report_invalid_output(f"wrong shape {probabilities.shape}")
             raise ValueError(f"Predictor returned shape {probabilities.shape}")
         totals = probabilities.sum(axis=1, keepdims=True)
+        if not output_reported and not np.isfinite(totals).all():
+            # NaN passes the check below and would be sampled as dot balls.
+            output_reported = True
+            report_invalid_output("non-finite probabilities")
         if np.any(totals <= 0) or np.any(probabilities < 0):
+            report_invalid_output("negative or all-zero probabilities")
             raise ValueError("Predictor returned invalid probabilities")
         probabilities = probabilities / totals
         draws = rng.random(len(active_idx))

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ import polars as pl
 from cricket_predictor.competitions import FORMAT_MAX_BOWLER_OVERS, FORMAT_OVERS, format_of
 from cricket_predictor.evaluation.metrics import encode_outcomes
 from cricket_predictor.features.build import FEATURE_COLUMNS
+from cricket_predictor.logs import log_event
 from cricket_predictor.models.neural import build_sequences
 from cricket_predictor.simulator.engine import (
     EventTable,
@@ -53,6 +55,8 @@ from cricket_predictor.simulator.predictors import (
     PhaseBaselinePredictor,
 )
 from cricket_predictor.simulator.snapshots import SnapshotBuilder
+
+logger = logging.getLogger("cricket_predictor.simulator")
 
 VALIDATION_SEASON = 2025
 
@@ -682,14 +686,21 @@ def evaluate_simulator_from_parquet(
     neural_predictor = NeuralEnsemblePredictor.from_artifacts(
         Path(data_dir) / "features.parquet", neural_artifact_dir, threads=threads
     )
-    print(
+    log_event(
+        logger,
+        logging.INFO,
+        "job.progress",
         f"Replay: {len(replay)} eligible 2025 innings, {sims_per_innings} sims each",
-        flush=True,
     )
     neural_replay = evaluate_replay(
         replay, neural_predictor, event_table, sims_per_innings=sims_per_innings, seed=seed
     )
-    print(f"Neural replay done in {neural_replay['runtime_seconds']:.0f}s", flush=True)
+    log_event(
+        logger,
+        logging.INFO,
+        "job.progress",
+        f"Neural replay done in {neural_replay['runtime_seconds']:.0f}s",
+    )
     phase_replay = evaluate_replay(
         replay,
         phase_predictor,
@@ -697,7 +708,12 @@ def evaluate_simulator_from_parquet(
         sims_per_innings=sims_per_innings,
         seed=seed + 1000,
     )
-    print(f"Phase replay done in {phase_replay['runtime_seconds']:.0f}s", flush=True)
+    log_event(
+        logger,
+        logging.INFO,
+        "job.progress",
+        f"Phase replay done in {phase_replay['runtime_seconds']:.0f}s",
+    )
 
     timings: dict[str, float] = {}
     timing_context = replay[0].context
@@ -708,7 +724,12 @@ def evaluate_simulator_from_parquet(
         timing_started = time.monotonic()
         simulate([timing_context], predictor, event_table, n_sims=timing_sims, seed=seed)
         timings[name] = time.monotonic() - timing_started
-        print(f"Timing {name}: {timing_sims} sims in {timings[name]:.1f}s", flush=True)
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
+            f"Timing {name}: {timing_sims} sims in {timings[name]:.1f}s",
+        )
 
     outcome: dict[str, Any] = {
         "sims_per_innings": sims_per_innings,

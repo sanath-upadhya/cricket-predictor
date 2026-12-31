@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import urllib.request
 import zipfile
@@ -62,6 +63,9 @@ from cricket_predictor.competitions import (
     rules_version_for,
 )
 from cricket_predictor.ingest.schemas import TABLE_SCHEMAS
+from cricket_predictor.logs import log_event
+
+logger = logging.getLogger("cricket_predictor.ingest")
 
 CRICSHEET_IPL_JSON_URL = "https://cricsheet.org/downloads/ipl_json.zip"
 IPL_ARCHIVE_NAME = "ipl_json.zip"
@@ -128,7 +132,17 @@ def download_ipl_archive(
         if not zipfile.is_zipfile(partial_path):
             raise DataValidationError(f"Downloaded file from {url} is not a zip archive")
         partial_path.replace(archive_path)
-    except Exception:
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "ingest.download_failed",
+            "archive download failed",
+            url=url,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            bytes_received=size,
+        )
         partial_path.unlink(missing_ok=True)
         raise
 
@@ -172,7 +186,17 @@ def _download_archive(url: str, archive_path: Path, timeout_seconds: int = 120) 
         if not zipfile.is_zipfile(partial_path):
             raise DataValidationError(f"Downloaded file from {url} is not a zip archive")
         partial_path.replace(archive_path)
-    except Exception:
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "ingest.download_failed",
+            "archive download failed",
+            url=url,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            bytes_received=size,
+        )
         partial_path.unlink(missing_ok=True)
         raise
     return {"sha256": digest.hexdigest(), "bytes": size}
@@ -244,7 +268,12 @@ def _download_archives(
                 **result,
             }
         )
-        print(f"downloaded {competition.competition_id}: {result['bytes']} bytes", flush=True)
+        log_event(
+            logger,
+            logging.INFO,
+            "job.progress",
+            f"downloaded {competition.competition_id}: {result['bytes']} bytes",
+        )
     manifest_data: dict[str, Any] = {
         "source": "Cricsheet",
         "licence": "Open Data Commons Attribution License",
