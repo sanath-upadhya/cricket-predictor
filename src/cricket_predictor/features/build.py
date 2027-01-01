@@ -52,6 +52,17 @@ Exposure semantics:
   bowler dot is a legal ball with no runs scored. A bowler wicket excludes
   run outs, retired hurt/out and obstructing the field.
 
+Milestone 14 families (appended after TEST_EXTRA_COLUMNS, one schema
+for all formats): ``rem_*`` remaining-resource strength (yet-to-bat XI
+quality + expected bowling allocation; XI truncated to first 11 listed
+so substitute identity cannot leak, with deterministic match-team XI
+masking at p=0.10 replaced by the last-seen XI so the estimated-XI
+serving path is trained, flagged by ``rem_*_xi_known``), ``exp_*``
+experience/workload (prior-match only, windows anchored on the previous
+match's end date), ``venue_*`` altitude physics and ``attr_*``/``age_*``
+player attributes (static reference tables, see features.reference;
+unknown is explicit). Super-over rows get neutral rem defaults.
+
 Labels live in ``label_*`` columns and are never features. Use
 ``FEATURE_COLUMNS`` for model inputs; ``KEY_COLUMNS`` join back to the
 canonical tables.
@@ -59,7 +70,9 @@ canonical tables.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from collections import defaultdict, deque
 from datetime import date, timedelta
 from pathlib import Path
@@ -76,6 +89,12 @@ from cricket_predictor.competitions import (
     phase_for_over,
     scheduled_days_of,
     team_key,
+)
+from cricket_predictor.features.reference import (
+    attribute_features,
+    load_player_attributes,
+    load_venue_physics,
+    venue_physics_features,
 )
 
 KEY_COLUMNS: list[str] = [
@@ -262,6 +281,89 @@ TEST_EXTRA_COLUMNS: list[str] = [
 ]
 
 FEATURE_COLUMNS = FEATURE_COLUMNS + TEST_EXTRA_COLUMNS
+
+# --- Milestone 14 families -------------------------------------------------
+# Remaining-resource strength (design: artifacts/milestone-14/
+# audit-remaining-resources/DESIGN.md). Batting 9 + bowling 9 + flags 2.
+REM_COLUMNS: list[str] = [
+    "rem_bat_count",
+    "rem_bat_next_runs_per_ball",
+    "rem_bat_next_dismissal_rate",
+    "rem_bat_mean_runs_per_ball",
+    "rem_bat_mean_dismissal_rate",
+    "rem_bat_boundary_rate",
+    "rem_bat_expected_runs",
+    "rem_bat_form100_delta",
+    "rem_bat_form100_coverage",
+    "rem_bowl_conceded_per_ball",
+    "rem_bowl_wicket_rate",
+    "rem_bowl_dot_rate",
+    "rem_bowl_boundary_rate",
+    "rem_bowl_wide_rate",
+    "rem_bowl_form100_delta",
+    "rem_bowl_form100_coverage",
+    "rem_bowl_effective_bowlers",
+    "rem_bowl_part_timer_share",
+    "rem_bat_xi_known",
+    "rem_bowl_xi_known",
+]
+
+# Experience/workload (audit section 5.2 exact gaps). Windows are
+# [match_date - W, match_date) over prior matches, anchored on each
+# prior match's end date. The pre-existing *_matches_prev_30_days and
+# *_days_since_prev_match columns stay for shipped-model parity; the
+# exp_ family is the ablatable increment (28d alongside legacy 30d is
+# deliberate so the reference arm is unchanged).
+_WORKLOAD_WINDOWS = (7, 14, 28, 90)
+EXP_COLUMNS: list[str] = []
+for _role, _balls in (("batter", "balls_faced"), ("bowler", "legal_balls")):
+    EXP_COLUMNS += [
+        f"exp_{_role}_days_since_debut",
+        f"exp_{_role}_career_years_log",
+        f"exp_{_role}_innings_prior",
+        f"exp_{_role}_is_debut",
+        f"exp_{_role}_rest_days_prev_match_end",
+        f"exp_{_role}_rest_days_log",
+    ]
+    for _window in _WORKLOAD_WINDOWS:
+        EXP_COLUMNS += [
+            f"exp_{_role}_{_balls}_prev_{_window}d",
+            f"exp_{_role}_matches_prev_{_window}d",
+        ]
+    EXP_COLUMNS += [
+        f"exp_{_role}_acwr",
+        f"exp_{_role}_career_matches_log",
+        f"exp_{_role}_career_{_balls}_log",
+    ]
+
+VENUE_PHYSICS_COLUMNS: list[str] = [
+    "venue_altitude_m",
+    "venue_altitude_sqrt",
+    "venue_altitude_known",
+    "venue_coord_precision",
+]
+
+ATTR_COLUMNS: list[str] = [
+    "attr_batter_batting_hand",
+    "attr_non_striker_batting_hand",
+    "attr_bowler_bowling_arm",
+    "attr_bowler_bowling_type",
+    "attr_bowler_bowling_subtype",
+    "attr_matchup_same_hand",
+    "attr_matchup_hand_x_type",
+    "attr_pair_left_right",
+]
+
+AGE_COLUMNS: list[str] = [
+    f"age_{_role}_{_suffix}"
+    for _role in ("batter", "non_striker", "bowler")
+    for _suffix in ("years", "years_sq", "known")
+]
+
+M14_COLUMNS: list[str] = (
+    REM_COLUMNS + EXP_COLUMNS + VENUE_PHYSICS_COLUMNS + ATTR_COLUMNS + AGE_COLUMNS
+)
+FEATURE_COLUMNS = FEATURE_COLUMNS + M14_COLUMNS
 
 
 def follow_on_threshold(scheduled_days: int) -> int:
@@ -538,6 +640,243 @@ def _delivery_facts(delivery: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# --- Milestone 14 remaining-resource aggregator ---------------------------
+# Pure function over snapshot dicts; the simulator assembler mirrors it
+# vectorised (simulator/predictors.py) and replay parity pins the two.
+REM_DECAY = 0.85
+REM_XI_MASK_P = 0.10
+_REM_USAGE_PRIOR = {"T20": 14.0, "ODI": 36.0, "TEST": 75.0}
+_REM_TEST_HORIZON = 180
+# Effective-bowlers fallback when no allocation exists (D=0/empty pool):
+# roughly the typical attack size per format.
+_REM_EFFECTIVE_FALLBACK = {"T20": 5.0, "ODI": 5.5, "TEST": 4.5}
+
+
+def xi_masked(match_id: str, team: str, side: str, p_mask: float = REM_XI_MASK_P) -> bool:
+    """Deterministic XI-masking augmentation draw for one match-team-side.
+
+    ``side`` is "bat" or "bowl" (masked independently). Hash-based so a
+    rebuild reproduces the same masked rows; p=0 disables masking.
+    """
+    if p_mask <= 0:
+        return False
+    digest = hashlib.sha256(f"rem-xi-mask|{match_id}|{team}|{side}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64 < p_mask
+
+
+def _waterfill(weights: list[float], caps: list[float], total: float) -> list[float]:
+    """Proportional allocation subject to caps (order-invariant)."""
+    allocation = [0.0] * len(weights)
+    remaining = min(total, sum(caps))
+    active = [i for i in range(len(weights)) if caps[i] > 0 and weights[i] > 0]
+    while remaining > 1e-12 and active:
+        weight_sum = sum(weights[i] for i in active)
+        if weight_sum <= 0:
+            break
+        capped = [
+            i for i in active if remaining * weights[i] / weight_sum >= caps[i] - allocation[i]
+        ]
+        if not capped:
+            for i in active:
+                allocation[i] += remaining * weights[i] / weight_sum
+            remaining = 0.0
+            break
+        for i in capped:
+            add = caps[i] - allocation[i]
+            allocation[i] = caps[i]
+            remaining -= add
+        active = [i for i in active if i not in capped]
+    return allocation
+
+
+# Quality tuples extracted once per match from snapshot dicts, so the
+# per-delivery aggregator is plain float arithmetic:
+#   batter: (runs_per_ball, dismissal_rate, boundary_rate,
+#            form100_delta_term, form100_covered, expected_runs_capped)
+#   bowler: (conceded, wicket, dot, boundary, wide,
+#            form100_delta_term, form100_covered, usage)
+BatterQuality = tuple[float, float, float, float, float, float]
+BowlerQuality = tuple[float, float, float, float, float, float, float, float]
+
+
+def batter_quality(snapshot: dict[str, Any], expected_runs_cap: float) -> BatterQuality:
+    rpb = float(snapshot["batter_career_runs_per_ball"])
+    dismissal = float(snapshot["batter_career_dismissal_rate"])
+    covered = (snapshot.get("batter_form_100_balls") or 0) >= 30 and snapshot.get(
+        "batter_form_100_runs_per_ball"
+    ) is not None
+    return (
+        rpb,
+        dismissal,
+        float(snapshot["batter_career_four_rate"]) + float(snapshot["batter_career_six_rate"]),
+        float(snapshot["batter_form_100_runs_per_ball"]) - rpb if covered else 0.0,
+        1.0 if covered else 0.0,
+        min(rpb / max(dismissal, 1e-9), expected_runs_cap),
+    )
+
+
+def bowler_quality(snapshot: dict[str, Any], match_format: str) -> BowlerQuality:
+    conceded = float(snapshot["bowler_career_runs_conceded_per_legal_ball"])
+    covered = (snapshot.get("bowler_form_100_attempts") or 0) >= 30 and snapshot.get(
+        "bowler_form_100_runs_conceded_per_attempt"
+    ) is not None
+    u0 = _REM_USAGE_PRIOR[match_format]
+    inn_per_match = 2.0 if match_format == "TEST" else 1.0
+    usage = (float(snapshot.get("bowler_career_legal_balls") or 0) + 4.0 * u0) / (
+        float(snapshot.get("bowler_career_matches") or 0) * inn_per_match + 4.0
+    )
+    return (
+        conceded,
+        float(snapshot["bowler_career_wicket_rate_per_legal_ball"]),
+        float(snapshot["bowler_career_dot_rate"]),
+        float(snapshot["bowler_career_four_rate"]) + float(snapshot["bowler_career_six_rate"]),
+        float(snapshot["bowler_career_wide_rate"]),
+        float(snapshot["bowler_form_100_runs_conceded_per_attempt"]) - conceded if covered else 0.0,
+        1.0 if covered else 0.0,
+        usage,
+    )
+
+
+def remaining_resource_features(
+    *,
+    remaining_batters: list[BatterQuality],
+    bowling_pool: list[BowlerQuality],
+    bowled: list[float],
+    prior_batter: BatterQuality,
+    prior_bowler: BowlerQuality,
+    match_format: str,
+    balls_remaining: int,
+    legal_balls_before_in_over: int,
+    current_bowler_index: int | None,
+    bat_xi_known: bool,
+    bowl_xi_known: bool,
+    super_over: bool = False,
+    forced_only_index: int | None = None,
+) -> dict[str, Any]:
+    """rem_* columns for one delivery from quality tuples.
+
+    ``remaining_batters`` is the selected yet-to-bat list R (XI order,
+    truncated to the slots that can still appear); ``bowling_pool`` is
+    the bowling XI (first 11) with ``bowled`` legal balls per member
+    (this innings, or this match for Test). A substitute current
+    bowler outside the XI is appended by the caller and marked
+    ``forced_only_index`` (forced mid-over balls, no expected share).
+    The simulator assembler mirrors these formulas vectorised.
+    """
+    if super_over:
+        remaining_batters = []
+        balls_remaining = 0
+        bat_xi_known = bowl_xi_known = False
+
+    if remaining_batters:
+        weight_sum = 0.0
+        mean_rpb = mean_dis = boundary = form_delta = form_coverage = 0.0
+        expected_runs = 0.0
+        weight = 1.0
+        for rpb, dismissal, bound, delta, covered, exp_runs in remaining_batters:
+            weight_sum += weight
+            mean_rpb += weight * rpb
+            mean_dis += weight * dismissal
+            boundary += weight * bound
+            form_delta += weight * delta
+            form_coverage += weight * covered
+            expected_runs += exp_runs
+            weight *= REM_DECAY
+        batting = {
+            "rem_bat_count": len(remaining_batters),
+            "rem_bat_next_runs_per_ball": remaining_batters[0][0],
+            "rem_bat_next_dismissal_rate": remaining_batters[0][1],
+            "rem_bat_mean_runs_per_ball": mean_rpb / weight_sum,
+            "rem_bat_mean_dismissal_rate": mean_dis / weight_sum,
+            "rem_bat_boundary_rate": boundary / weight_sum,
+            "rem_bat_expected_runs": expected_runs,
+            "rem_bat_form100_delta": form_delta / weight_sum,
+            "rem_bat_form100_coverage": form_coverage / weight_sum,
+        }
+    else:
+        batting = {
+            "rem_bat_count": 0,
+            "rem_bat_next_runs_per_ball": prior_batter[0],
+            "rem_bat_next_dismissal_rate": prior_batter[1],
+            "rem_bat_mean_runs_per_ball": prior_batter[0],
+            "rem_bat_mean_dismissal_rate": prior_batter[1],
+            "rem_bat_boundary_rate": prior_batter[2],
+            "rem_bat_expected_runs": 0.0,
+            "rem_bat_form100_delta": 0.0,
+            "rem_bat_form100_coverage": 0.0,
+        }
+
+    is_test = match_format == "TEST"
+    horizon = min(balls_remaining, _REM_TEST_HORIZON) if is_test else balls_remaining
+    pool = [] if super_over else bowling_pool
+    shares: list[float] = []
+    if pool and horizon > 0:
+        weights_b = [
+            0.0
+            if i == forced_only_index
+            else quality[7] * (math.exp(-bowled[i] / 300.0) if is_test else 1.0)
+            for i, quality in enumerate(pool)
+        ]
+        max_balls = FORMAT_MAX_BOWLER_OVERS[match_format] * 6
+        caps = [
+            float("inf") if is_test else max(max_balls - bowled[i], 0.0) for i in range(len(pool))
+        ]
+        forced = 0
+        if legal_balls_before_in_over % 6 and current_bowler_index is not None:
+            forced = min(6 - legal_balls_before_in_over % 6, horizon)
+        allocation = [0.0] * len(pool)
+        if forced:
+            allocation[current_bowler_index] = float(forced)
+            caps[current_bowler_index] = max(caps[current_bowler_index] - forced, 0.0)
+        rest = _waterfill(weights_b, caps, float(horizon - forced))
+        shares = [(a + r) / horizon for a, r in zip(allocation, rest, strict=True)]
+
+    if pool and horizon > 0 and sum(shares) > 0:
+        conceded = wicket = dot = boundary_b = wide = 0.0
+        form_delta_b = form_coverage_b = 0.0
+        for share, quality in zip(shares, pool, strict=True):
+            conceded += share * quality[0]
+            wicket += share * quality[1]
+            dot += share * quality[2]
+            boundary_b += share * quality[3]
+            wide += share * quality[4]
+            form_delta_b += share * quality[5]
+            form_coverage_b += share * quality[6]
+        usages = [quality[7] for quality in pool]
+        max_usage = max(usages)
+        bowling = {
+            "rem_bowl_conceded_per_ball": conceded,
+            "rem_bowl_wicket_rate": wicket,
+            "rem_bowl_dot_rate": dot,
+            "rem_bowl_boundary_rate": boundary_b,
+            "rem_bowl_wide_rate": wide,
+            "rem_bowl_form100_delta": form_delta_b,
+            "rem_bowl_form100_coverage": form_coverage_b,
+            "rem_bowl_effective_bowlers": 1.0 / sum(s * s for s in shares),
+            "rem_bowl_part_timer_share": sum(
+                s for s, u in zip(shares, usages, strict=True) if u < 0.2 * max_usage
+            ),
+        }
+    else:
+        bowling = {
+            "rem_bowl_conceded_per_ball": prior_bowler[0],
+            "rem_bowl_wicket_rate": prior_bowler[1],
+            "rem_bowl_dot_rate": prior_bowler[2],
+            "rem_bowl_boundary_rate": prior_bowler[3],
+            "rem_bowl_wide_rate": prior_bowler[4],
+            "rem_bowl_form100_delta": 0.0,
+            "rem_bowl_form100_coverage": 0.0,
+            "rem_bowl_effective_bowlers": _REM_EFFECTIVE_FALLBACK[match_format],
+            "rem_bowl_part_timer_share": 0.0,
+        }
+    return {
+        **batting,
+        **bowling,
+        "rem_bat_xi_known": 1 if bat_xi_known else 0,
+        "rem_bowl_xi_known": 1 if bowl_xi_known else 0,
+    }
+
+
 class _PriorState:
     """Aggregates over matches with a date strictly before the current one."""
 
@@ -568,6 +907,18 @@ class _PriorState:
         self.player_matches: dict[str, int] = defaultdict(int)
         self.player_last_match: dict[str, date] = {}
         self.player_recent_matches: dict[str, deque[date]] = defaultdict(deque)
+        # Milestone 14 experience/workload state (prior matches only).
+        self.player_first_match: dict[str, date] = {}
+        self.player_last_match_end: dict[str, date] = {}
+        self.batter_innings_prior: dict[str, int] = defaultdict(int)
+        self.bowler_innings_prior: dict[str, int] = defaultdict(int)
+        # Per player: (match end date, balls faced, legal balls bowled)
+        # per prior match appeared in. Windows anchor on end date so a
+        # multi-day match's workload lands when it finished.
+        self.player_workload: dict[str, list[tuple[date, int, int]]] = defaultdict(list)
+        # Last-seen XI per (competition, team), first 11 listed; the
+        # estimated-XI fallback for rem_* features.
+        self.last_xi: dict[tuple[str, str], tuple[str, ...]] = {}
 
     # -- prior means (prior dates only) ------------------------------------
     def prior(self, name: str) -> float:
@@ -624,6 +975,50 @@ class _PriorState:
             f"{prefix}_matches_prev_30_days": recent_count,
         }
 
+    def _experience(
+        self, player_id: str, match_date: date, role: str, career_balls: float
+    ) -> dict[str, Any]:
+        """exp_{role}_* columns from prior-match state only."""
+        first = self.player_first_match.get(player_id)
+        is_debut = first is None
+        days_since_debut = 0 if is_debut else max((match_date - first).days, 0)
+        last_end = self.player_last_match_end.get(player_id)
+        rest = None if last_end is None else max((match_date - last_end).days, 0)
+        history = self.player_workload.get(player_id) or []
+        balls_index = 1 if role == "batter" else 2
+        features: dict[str, Any] = {
+            f"exp_{role}_days_since_debut": days_since_debut,
+            f"exp_{role}_career_years_log": math.log1p(days_since_debut / 365.25),
+            f"exp_{role}_innings_prior": (
+                self.batter_innings_prior.get(player_id, 0)
+                if role == "batter"
+                else self.bowler_innings_prior.get(player_id, 0)
+            ),
+            f"exp_{role}_is_debut": 1 if is_debut else 0,
+            f"exp_{role}_rest_days_prev_match_end": rest,
+            f"exp_{role}_rest_days_log": (None if rest is None else math.log1p(min(rest, 365))),
+        }
+        window_balls: dict[int, int] = {}
+        for window in _WORKLOAD_WINDOWS:
+            cutoff = match_date - timedelta(days=window)
+            balls = 0
+            matches = 0
+            for end_date, faced, bowled in history:
+                if cutoff <= end_date < match_date:
+                    balls += faced if balls_index == 1 else bowled
+                    matches += 1
+            window_balls[window] = balls
+            balls_name = "balls_faced" if role == "batter" else "legal_balls"
+            features[f"exp_{role}_{balls_name}_prev_{window}d"] = balls
+            features[f"exp_{role}_matches_prev_{window}d"] = matches
+        features[f"exp_{role}_acwr"] = min(window_balls[7] / max(window_balls[28] / 4.0, 1.0), 4.0)
+        features[f"exp_{role}_career_matches_log"] = math.log1p(
+            self.player_matches.get(player_id, 0)
+        )
+        balls_name = "balls_faced" if role == "batter" else "legal_balls"
+        features[f"exp_{role}_career_{balls_name}_log"] = math.log1p(career_balls)
+        return features
+
     def batter_snapshot(self, player_id: str, match_date: date) -> dict[str, Any]:
         agg = self.batter.get(player_id) or _new_batter_agg()
         balls = agg["balls"]
@@ -657,6 +1052,7 @@ class _PriorState:
             snapshot[f"batter_form_{window}_dismissal_rate"] = sums[1] / count if count else None
             snapshot[f"batter_form_{window}_dot_rate"] = sums[2] / count if count else None
             snapshot[f"batter_form_{window}_boundary_rate"] = sums[3] / count if count else None
+        snapshot.update(self._experience(player_id, match_date, "batter", balls))
         return snapshot
 
     def bowler_snapshot(self, player_id: str, match_date: date) -> dict[str, Any]:
@@ -722,6 +1118,7 @@ class _PriorState:
             snapshot[f"bowler_form_{window}_dot_rate"] = sums[2] / count if count else None
             snapshot[f"bowler_form_{window}_boundary_rate"] = sums[3] / count if count else None
             snapshot[f"bowler_form_{window}_wide_rate"] = sums[4] / count if count else None
+        snapshot.update(self._experience(player_id, match_date, "bowler", legal))
         return snapshot
 
     def matchup_snapshot(self, batter_id: str, bowler_id: str) -> dict[str, Any]:
@@ -741,6 +1138,35 @@ class _PriorState:
                 _MATCHUP_SHRINKAGE_BALLS,
             ),
         }
+
+    def effective_xi(
+        self,
+        match: dict[str, Any],
+        team: str,
+        side: str,
+        *,
+        mask: bool = True,
+    ) -> tuple[tuple[str, ...], bool]:
+        """(XI first-11, known flag) for one match-team-side.
+
+        Exact XI from the match row unless masking augmentation hides
+        it (or it is absent), in which case the last-seen XI for the
+        team/competition from prior dates is the estimate. An empty
+        tuple means no estimate exists; callers fill synthetic unknown
+        players (prior-mean snapshots).
+        """
+        competition_id = match.get("competition_id") or "ipl"
+        exact: tuple[str, ...] = ()
+        for team_field, ids_field in (
+            ("team_1", "team_1_player_ids"),
+            ("team_2", "team_2_player_ids"),
+        ):
+            if match.get(team_field) == team:
+                exact = tuple((match.get(ids_field) or [])[:11])
+        masked = mask and xi_masked(str(match.get("match_id")), team, side)
+        if exact and not masked:
+            return exact, True
+        return self.last_xi.get((competition_id, team), ()), False
 
     def venue_snapshot(self, venue_id: str | None, competition_id: str = "ipl") -> dict[str, Any]:
         key = (competition_id, venue_id or "")
@@ -814,7 +1240,15 @@ class _PriorState:
         match_date = match["match_date"]
         competition_id = match.get("competition_id") or "ipl"
         venue_key = (competition_id, match["venue_id"])
+        # Match end date (multi-day rest/workload anchor); the canonical
+        # ``dates`` list may be absent in synthetic/legacy tables.
+        match_dates = [d for d in (match.get("dates") or []) if d is not None]
+        match_end = max(match_dates) if match_dates else match_date
         players: set[str] = set()
+        faced_by_player: dict[str, int] = defaultdict(int)
+        bowled_by_player: dict[str, int] = defaultdict(int)
+        batter_innings: set[tuple[int, str]] = set()
+        bowler_innings: set[tuple[int, str]] = set()
         first_innings_runs = 0
         first_innings_legal = 0
         teams: set[str] = set()
@@ -826,6 +1260,13 @@ class _PriorState:
             teams.update([delivery["innings_team"], delivery["bowling_team"]])
             if delivery["is_super_over"]:
                 continue
+            if facts["ball_faced"]:
+                faced_by_player[delivery["striker_id"]] += 1
+            if delivery["is_legal_delivery"]:
+                bowled_by_player[delivery["bowler_id"]] += 1
+            batter_innings.add((delivery["innings_index"], delivery["striker_id"]))
+            batter_innings.add((delivery["innings_index"], delivery["non_striker_id"]))
+            bowler_innings.add((delivery["innings_index"], delivery["bowler_id"]))
             if delivery["innings_index"] == 1:
                 first_innings_runs += delivery["runs_total"]
                 first_innings_legal += int(bool(delivery["is_legal_delivery"]))
@@ -842,11 +1283,28 @@ class _PriorState:
         for player_id in players:
             self.player_matches[player_id] += 1
             self.player_last_match[player_id] = match_date
+            self.player_first_match.setdefault(player_id, match_date)
+            self.player_last_match_end[player_id] = match_end
+            self.player_workload[player_id].append(
+                (match_end, faced_by_player.get(player_id, 0), bowled_by_player.get(player_id, 0))
+            )
             recent = self.player_recent_matches[player_id]
             recent.append(match_date)
             cutoff = match_date - timedelta(days=30)
             while recent and recent[0] < cutoff:
                 recent.popleft()
+        for _innings, player_id in batter_innings:
+            self.batter_innings_prior[player_id] += 1
+        for _innings, player_id in bowler_innings:
+            self.bowler_innings_prior[player_id] += 1
+        for team_field, ids_field in (
+            ("team_1", "team_1_player_ids"),
+            ("team_2", "team_2_player_ids"),
+        ):
+            team = match.get(team_field)
+            xi = tuple((match.get(ids_field) or [])[:11])
+            if team and xi:
+                self.last_xi[(competition_id, team)] = xi
         for team in teams:
             self.team_matches[(competition_id, team)] += 1
         self.venue_matches[venue_key] += 1
@@ -918,6 +1376,11 @@ class _MatchState:
         self.partnership: dict[int, dict[str, int]] = defaultdict(lambda: {"runs": 0, "balls": 0})
         self.bowler_match: dict[str, dict[str, Any]] = {}
         self.spell: dict[tuple[int, str], dict[str, Any]] = {}
+        # Milestone 14 rem_*: batters appeared per innings (crease pair
+        # included from the delivery they first appear on) and legal
+        # balls per (innings, bowler).
+        self.appeared: dict[int, set[str]] = defaultdict(set)
+        self.bowler_innings_legal: dict[tuple[int, str], int] = defaultdict(int)
 
     def _position(self, innings: int, player_id: str) -> int:
         positions = self.positions[innings]
@@ -957,6 +1420,7 @@ class _MatchState:
 
     def snapshot(self, delivery: dict[str, Any]) -> dict[str, Any]:
         innings = delivery["innings_index"]
+        self.appeared[innings].update([delivery["striker_id"], delivery["non_striker_id"]])
         striker = self._batter(innings, delivery["striker_id"])
         non_striker = self._batter(innings, delivery["non_striker_id"])
         bowler = self._bowler(delivery["bowler_id"])
@@ -1047,6 +1511,9 @@ class _MatchState:
         bowler = self._bowler(delivery["bowler_id"])
         bowler["attempts"] += 1
         bowler["legal"] += int(bool(delivery["is_legal_delivery"]))
+        self.bowler_innings_legal[(innings, delivery["bowler_id"])] += int(
+            bool(delivery["is_legal_delivery"])
+        )
         bowler["conceded"] += facts["conceded"]
         bowler["wickets"] += int(facts["bowler_wicket"])
         bowler["dots"] += int(facts["bowler_dot"])
@@ -1327,6 +1794,13 @@ _SCHEMA_OVERRIDES = {
     "toss_decision": pl.String,
     "batting_team": pl.String,
     "bowling_team": pl.String,
+    "venue_coord_precision": pl.String,
+    "attr_batter_batting_hand": pl.String,
+    "attr_non_striker_batting_hand": pl.String,
+    "attr_bowler_bowling_arm": pl.String,
+    "attr_bowler_bowling_type": pl.String,
+    "attr_bowler_bowling_subtype": pl.String,
+    "attr_matchup_hand_x_type": pl.String,
 }
 
 
@@ -1362,7 +1836,19 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
             f"build_features is per-format; got mixed formats {sorted(formats)}"
         )
     match_format = formats.pop() if formats else "T20"
-    match_columns = sorted(_REQUIRED_MATCH_COLUMNS | {"competition_id", "format"})
+    # XI/team/dates columns drive rem_*/exp_* when present (canonical
+    # tables); absent columns degrade to estimated-XI / start-date
+    # behaviour rather than failing legacy/synthetic tables.
+    optional_match_columns = {
+        "team_1",
+        "team_2",
+        "team_1_player_ids",
+        "team_2_player_ids",
+        "dates",
+    } & set(matches.columns)
+    match_columns = sorted(
+        _REQUIRED_MATCH_COLUMNS | {"competition_id", "format"} | optional_match_columns
+    )
     match_rows = matches.select(match_columns).sort(["match_date", "match_id"]).to_dicts()
     ordered = deliveries.select(sorted(_REQUIRED_DELIVERY_COLUMNS)).sort(
         ["match_id", "innings_index", "delivery_index_in_innings"]
@@ -1399,6 +1885,19 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
         matchup_cache: dict[tuple[str, str], dict[str, Any]] = {}
         venue_cache: dict[tuple[str, str], dict[str, Any]] = {}
         team_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        attr_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        venue_physics_cache: dict[str, dict[str, Any]] = {}
+        prior_batter_snap = prior.batter_snapshot("__prior__", match_date)
+        prior_bowler_snap = prior.bowler_snapshot("__prior__", match_date)
+        _cap = (
+            2.5
+            * prior_batter_snap["batter_career_runs_per_ball"]
+            / max(prior_batter_snap["batter_career_dismissal_rate"], 1e-9)
+        )
+        prior_batter = batter_quality(prior_batter_snap, _cap)
+        prior_bowler = bowler_quality(prior_bowler_snap, match_format)
+        batter_quality_cache: dict[str, BatterQuality] = {}
+        bowler_quality_cache: dict[str, BowlerQuality] = {}
         batch_deliveries: dict[str, list[dict[str, Any]]] = {}
         batch_facts: dict[str, list[dict[str, Any]]] = {}
         for match in batch:
@@ -1413,6 +1912,19 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
             # only deliveries already seen.
             innings_totals: list[dict[str, Any]] = []
             current_innings: dict[str, Any] | None = None
+            # Effective (possibly masked) XIs per team/side for rem_*.
+            xi_cache: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {}
+
+            def effective(
+                team: str,
+                side: str,
+                _cache: dict = xi_cache,
+                _match: dict = match,
+            ) -> tuple[tuple[str, ...], bool]:
+                if (team, side) not in _cache:
+                    _cache[(team, side)] = prior.effective_xi(_match, team, side)
+                return _cache[(team, side)]
+
             for delivery in match_deliveries:
                 if current_innings is None or (
                     delivery["innings_index"] != current_innings["innings_index"]
@@ -1472,6 +1984,102 @@ def _feature_chunks(matches: pl.DataFrame, deliveries: pl.DataFrame):
                 row.update(matchup_cache[matchup_key])
                 row.update(venue_cache[venue_key])
                 row.update(team_cache[team_key_])
+                # Milestone 14: venue physics + attributes/age (static
+                # reference tables) and remaining-resource strength.
+                venue_id = match["venue_id"] or ""
+                if venue_id not in venue_physics_cache:
+                    venue_physics_cache[venue_id] = venue_physics_features(
+                        venue_id, load_venue_physics()
+                    )
+                row.update(venue_physics_cache[venue_id])
+                attr_key = (striker_id, delivery["non_striker_id"], bowler_id)
+                if attr_key not in attr_cache:
+                    attr_cache[attr_key] = attribute_features(
+                        striker_id,
+                        delivery["non_striker_id"],
+                        bowler_id,
+                        match_date,
+                        load_player_attributes(),
+                    )
+                row.update(attr_cache[attr_key])
+                batting_xi, bat_known = effective(delivery["innings_team"], "bat")
+                bowling_xi, bowl_known = effective(delivery["bowling_team"], "bowl")
+                appeared = state.appeared[delivery["innings_index"]]
+                slots = max(int(row["wickets_remaining"]) - 1, 0)
+                if batting_xi:
+                    remaining = []
+                    for pid in batting_xi:
+                        if pid in appeared:
+                            continue
+                        if len(remaining) >= slots:
+                            break
+                        quality = batter_quality_cache.get(pid)
+                        if quality is None:
+                            if pid not in batter_cache:
+                                batter_cache[pid] = prior.batter_snapshot(pid, match_date)
+                            quality = batter_quality(batter_cache[pid], _cap)
+                            batter_quality_cache[pid] = quality
+                        remaining.append(quality)
+                else:
+                    # No XI estimate at all: synthetic unknown fillers.
+                    remaining = [prior_batter] * slots
+                pool_quality: list[BowlerQuality] = []
+                pool_bowled: list[float] = []
+                current_index: int | None = None
+                forced_only_index: int | None = None
+                for pid in bowling_xi:
+                    quality_b = bowler_quality_cache.get(pid)
+                    if quality_b is None:
+                        if pid not in bowler_cache:
+                            bowler_cache[pid] = prior.bowler_snapshot(pid, match_date)
+                        quality_b = bowler_quality(bowler_cache[pid], match_format)
+                        bowler_quality_cache[pid] = quality_b
+                    if pid == bowler_id:
+                        current_index = len(pool_quality)
+                    pool_quality.append(quality_b)
+                    pool_bowled.append(
+                        state.bowler_match.get(pid, {}).get("legal", 0)
+                        if match_format == "TEST"
+                        else state.bowler_innings_legal.get((delivery["innings_index"], pid), 0)
+                    )
+                if current_index is None and bowling_xi:
+                    # Substitute bowler outside the first-11 XI: forced
+                    # mid-over balls only, no expected allocation share.
+                    quality_b = bowler_quality_cache.get(bowler_id)
+                    if quality_b is None:
+                        quality_b = bowler_quality(bowler_cache[bowler_id], match_format)
+                        bowler_quality_cache[bowler_id] = quality_b
+                    current_index = forced_only_index = len(pool_quality)
+                    pool_quality.append(quality_b)
+                    pool_bowled.append(
+                        row["bowler_legal_balls_match"]
+                        if match_format == "TEST"
+                        else state.bowler_innings_legal.get(
+                            (delivery["innings_index"], bowler_id), 0
+                        )
+                    )
+                if not bowling_xi:
+                    # Synthetic unknown attack (prior-mean quality).
+                    pool_quality = [prior_bowler] * 11
+                    pool_bowled = [0.0] * 11
+                    current_index = 0
+                row.update(
+                    remaining_resource_features(
+                        remaining_batters=remaining,
+                        bowling_pool=pool_quality,
+                        bowled=pool_bowled,
+                        prior_batter=prior_batter,
+                        prior_bowler=prior_bowler,
+                        match_format=match_format,
+                        balls_remaining=int(row["legal_balls_remaining"]),
+                        legal_balls_before_in_over=int(delivery["legal_balls_before_in_over"]),
+                        current_bowler_index=current_index,
+                        bat_xi_known=bat_known,
+                        bowl_xi_known=bowl_known,
+                        super_over=bool(delivery["is_super_over"]),
+                        forced_only_index=forced_only_index,
+                    )
+                )
                 row.update(_labels(delivery, facts))
                 output.append(row)
                 state.apply(delivery, facts)
@@ -1515,27 +2123,60 @@ def build_features(matches: pl.DataFrame, deliveries: pl.DataFrame) -> pl.DataFr
     return frame
 
 
+def _m14_coverage(lazy: pl.LazyFrame) -> dict[str, float]:
+    """Delivery-weighted known-rates for the M14 families (built rows)."""
+    row = (
+        lazy.select(
+            pl.col("rem_bat_xi_known").mean().alias("rem_bat_xi_known_rate"),
+            pl.col("rem_bowl_xi_known").mean().alias("rem_bowl_xi_known_rate"),
+            pl.col("venue_altitude_known").mean().alias("venue_altitude_known_rate"),
+            pl.col("age_batter_known").mean().alias("age_batter_known_rate"),
+            pl.col("age_bowler_known").mean().alias("age_bowler_known_rate"),
+            (pl.col("attr_bowler_bowling_type") != "unknown")
+            .mean()
+            .alias("attr_bowler_type_known_rate"),
+            (pl.col("attr_batter_batting_hand") != "unknown")
+            .mean()
+            .alias("attr_batter_hand_known_rate"),
+        )
+        .collect()
+        .row(0, named=True)
+    )
+    return {key: float(value) for key, value in row.items()}
+
+
 def build_features_from_parquet(
     input_dir: str | Path = "data/processed",
     output_dir: str | Path = "data/processed",
+    before_date: date | None = None,
 ) -> dict[str, Any]:
     """Read canonical Parquet tables and write features plus a build report.
 
     Streams feature chunks to part files and sinks them into one Parquet so
     the pooled build never holds every feature row in memory at once.
+    ``before_date`` filters matches/deliveries in the scan (predicate
+    pushdown): with ``before_date=date(2026, 1, 1)`` the sealed 2026
+    season is never loaded into the feature build at all. The default
+    (None) preserves the legacy full build; every training/serving load
+    filters 2026 out regardless.
     """
     import shutil
 
     input_path, output_path = Path(input_dir), Path(output_dir)
-    matches = pl.read_parquet(input_path / "matches.parquet")
+    matches_scan = pl.scan_parquet(input_path / "matches.parquet")
+    if before_date is not None:
+        matches_scan = matches_scan.filter(pl.col("match_date") < before_date)
+    matches = matches_scan.collect()
     # Only the columns the feature builder reads (multi-day scale:
     # 5.6M deliveries; full-width read OOMs the VM).
     # Dictionary-encode strings and narrow ints: at multi-day scale
     # (5.6M deliveries) the plain frame plus sort copy OOMs the VM.
     # Categorical match_id still groups contiguously when sorted.
+    deliveries_scan = pl.scan_parquet(input_path / "deliveries.parquet")
+    if before_date is not None and "match_date" in deliveries_scan.collect_schema().names():
+        deliveries_scan = deliveries_scan.filter(pl.col("match_date") < before_date)
     deliveries = (
-        pl.scan_parquet(input_path / "deliveries.parquet")
-        .select(sorted(_REQUIRED_DELIVERY_COLUMNS))
+        deliveries_scan.select(sorted(_REQUIRED_DELIVERY_COLUMNS))
         .with_columns(
             pl.col(pl.String).cast(pl.Categorical),
             pl.col(pl.Int64).cast(pl.Int32),
@@ -1564,6 +2205,7 @@ def build_features_from_parquet(
             pl.col("match_date").min().alias("date_min"),
             pl.col("match_date").max().alias("date_max"),
         ).collect()
+        m14_coverage = _m14_coverage(lazy) if rows else {}
         competitions = (
             lazy.group_by("competition_id")
             .agg(pl.len().alias("deliveries"), pl.col("match_id").n_unique().alias("matches"))
@@ -1587,6 +2229,8 @@ def build_features_from_parquet(
             for row in competitions.iter_rows(named=True)
         },
         "feature_null_counts": {column: count for column, count in null_counts.items() if count},
+        "before_date": str(before_date) if before_date else None,
+        "m14_coverage": m14_coverage,
         "output": str(output_path / "features.parquet"),
     }
     (output_path / "features_build_report.json").write_text(

@@ -408,9 +408,32 @@ class InningsContext:
     match_legal_balls_before_innings: int = 0
     bowling_plan: tuple[str | None, ...] | None = None
     bowler_priority: tuple[str, ...] | None = None
+    # Milestone 14 remaining-resource context. The feature XIs are
+    # separable from the simulation order/pool: service/live simulate
+    # with a 5-6 bowler pool, but rem_bowl_* allocation is trained
+    # over the full XI. ``batting_xi`` defaults to the batting order,
+    # ``bowling_xi`` to the bowling pool. Known flags distinguish an
+    # exact XI from an estimated one (last-seen/squad XI), matching
+    # the builder's masking augmentation. ``appeared_batter_ids``
+    # overrides the appeared set derived from next_batter_pos (live
+    # entry where the order is synthesised); ``bowler_legal_balls_xi``
+    # carries entry legal-ball figures for XI bowlers outside the
+    # simulation pool (innings figures, match figures for Test).
+    batting_xi: tuple[str, ...] | None = None
+    bowling_xi: tuple[str, ...] | None = None
+    batting_xi_known: bool = True
+    bowling_xi_known: bool = True
+    appeared_batter_ids: tuple[str, ...] | None = None
+    bowler_legal_balls_xi: tuple[tuple[str, int], ...] = ()
     snapshot: SnapshotBundle | None = None
     match_id: str | None = None
     match_date: str | None = None
+    # Milestone 14 ODI morning weather: the 18 match-level values
+    # (enrichment.weather ODI_MATCH_WEATHER_COLUMNS), or None when
+    # unavailable (wx_available=0 + train-median imputation). Only the
+    # ODI route consumes it; interactions are derived in the assembler
+    # from innings_number, exactly as in training.
+    weather: dict[str, float] | None = None
 
     def __post_init__(self) -> None:
         if self.match_format is None:
@@ -425,6 +448,10 @@ class InningsContext:
             from cricket_predictor.competitions import scheduled_days_of
 
             object.__setattr__(self, "scheduled_days", scheduled_days_of(self.competition) or 5)
+        if self.batting_xi is None:
+            object.__setattr__(self, "batting_xi", tuple(self.batting_order[:11]))
+        if self.bowling_xi is None:
+            object.__setattr__(self, "bowling_xi", tuple(self.bowling_pool[:11]))
         if len(self.batting_order) < 2 or len(set(self.batting_order)) != len(self.batting_order):
             raise ValueError("batting_order must contain at least two unique player IDs")
         if not self.bowling_pool or len(set(self.bowling_pool)) != len(self.bowling_pool):

@@ -37,6 +37,8 @@ class _FakeSnapshots:
         batting_team,
         bowling_team,
         competition_id="ipl",
+        batting_xi=None,
+        bowling_xi=None,
     ):
         return SnapshotBundle(
             batter={p: {} for p in batting_order},
@@ -241,7 +243,7 @@ def test_simulate_caps_and_validation(client: TestClient) -> None:
 
 def test_model_report(client: TestClient) -> None:
     report = client.get("/api/model-report").json()
-    assert report["served_model_metrics"]["log_loss"] == pytest.approx(1.5657)
+    assert report["served_model_metrics"]["log_loss"] == pytest.approx(1.5654)
     assert "2026" in report["sealed_test"]
     assert any("Cricsheet" in s["name"] for s in report["data_sources"])
 

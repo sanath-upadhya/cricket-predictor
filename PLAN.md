@@ -573,6 +573,32 @@ Raw Cricsheet data and restricted Cricinfo-derived data are not committed. The r
   score, women's T20 then ODI, Test what-if; sealed-2026 final test
   at design freeze.
 
+### Milestone 14 — Model improvements (gated families, ODI weather, ensembles)
+
+- Predeclared protocol (2026-12-30, before 2025 evaluation): each new
+  input family (remaining resources, experience/workload, venue
+  altitude, player attributes/age) ablated per format vs shipped
+  reference on identical 2025 rows; ships only if log-loss diff CI
+  entirely below zero and ECE worsens by at most 0.002. 5-seed
+  ensembles ship only if 5-vs-3 CI below zero. 2026 sealed.
+- Results: only ODI remaining resources passed (-0.000364,
+  CI [-0.000577, -0.000151]). T20 remaining resources, altitude and
+  attributes/age failed both measured formats; experience hurt both.
+  ODI morning weather passed (-0.000959 at 5 seeds) and is enabled
+  ODI-only. T20/ODI 5-seed ensembles passed. Shipped 2025 log loss:
+  T20 1.565368, ODI 1.300991, Test 1.005758 (unchanged Milestone 13).
+- Coverage/licensing: batter hand unknown for all (no clean bulk
+  source), bowler type ~8-10% of deliveries, age 89-99% (Wikidata
+  CC0); altitude 429/431 venues (Open-Meteo Elevation / Copernicus
+  DEM GLO-90, CC BY); boundary dimensions deferred.
+- Test arms (families + ensemble) environment-blocked (OOM/thrash),
+  unmeasured and disclosed; Test ships unchanged. Draw recalibration
+  NO-SHIP (log loss improved but P(draw) at start 0.055 vs band
+  [0.10, 0.28]); tables inert in bundle v7, disabled.
+- Particle filter refit (2024) + re-gate (2025) passed all formats.
+  Bundle format v7 (`m14-t20-odi-test-v1`), loader accepts v2-v7.
+- See `reports/milestone-14-model-improvements.md`.
+
 ## 12. Decisions already made in this plan
 
 - IPL first, then pooled men's T20 (Milestone 8); women's/ODI/Test separate models later

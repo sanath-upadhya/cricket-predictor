@@ -14,8 +14,10 @@ from cricket_predictor.api.bundle import build_bundle
 from cricket_predictor.enrichment.ablation import train_enrichment_ablation_from_parquet
 from cricket_predictor.enrichment.tracking import audit_tracking, load_tracking
 from cricket_predictor.enrichment.weather import (
+    attach_odi_weather_features,
     attach_test_weather_features,
     build_match_weather,
+    build_odi_match_weather,
     build_test_day_weather,
     fetch_weather,
     load_venue_reference,
@@ -45,6 +47,72 @@ from cricket_predictor.simulator.replay import (
 )
 
 logger = logging.getLogger("cricket_predictor.cli")
+
+
+def _add_training_options(parser: argparse.ArgumentParser, variants_help: str) -> None:
+    """Milestone 14 training options shared by pooled/ODI/Test trainers."""
+    parser.add_argument(
+        "--seeds",
+        default=None,
+        help="Comma-separated ensemble seeds (default: 42,43,44; "
+        "Milestone 14 expansion: 42,43,44,45,46)",
+    )
+    parser.add_argument("--variants", default=None, help=variants_help)
+    parser.add_argument(
+        "--feature-groups",
+        default=None,
+        help="Comma-separated ablation feature groups; 'shipped' is the exact "
+        "shipped column preset for the format, e.g. shipped,remaining_bat,"
+        "remaining_bowl or shipped,experience (default: full feature set)",
+    )
+    parser.add_argument(
+        "--selected-epochs",
+        type=int,
+        default=None,
+        help="Freeze final-phase epoch count (seed expansion: shipped value, "
+        "so resumed seeds stay protocol-consistent)",
+    )
+    parser.add_argument(
+        "--reference-predictions",
+        default=None,
+        help="Saved shipped 2025 validation_predictions.parquet to gate "
+        "against (no comparator variant training required)",
+    )
+    parser.add_argument(
+        "--reference-prefix",
+        default=None,
+        help="Reference probability column prefix, e.g. pooled_all (T20) or "
+        "pooled_pooled (ODI/Test)",
+    )
+    parser.add_argument(
+        "--no-baselines",
+        action="store_true",
+        help="Skip phase/logistic baselines (Milestone 14 ablation runs)",
+    )
+
+
+def _training_kwargs(args: argparse.Namespace) -> dict:
+    return {
+        "seeds": (
+            tuple(int(seed) for seed in args.seeds.split(",") if seed.strip())
+            if args.seeds
+            else (42, 43, 44)
+        ),
+        "variants": (
+            tuple(v.strip() for v in args.variants.split(",") if v.strip())
+            if args.variants
+            else None
+        ),
+        "feature_groups": (
+            tuple(g.strip() for g in args.feature_groups.split(",") if g.strip())
+            if args.feature_groups
+            else None
+        ),
+        "selected_epochs_override": args.selected_epochs,
+        "reference_predictions": args.reference_predictions,
+        "reference_prefix": args.reference_prefix,
+        "baselines": not args.no_baselines,
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -102,6 +170,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     features.add_argument("--input-dir", default="data/processed")
     features.add_argument("--output-dir", default="data/processed")
+    features.add_argument(
+        "--before-date",
+        default=None,
+        help="Exclude matches on/after this ISO date in the scan "
+        "(e.g. 2026-01-01 keeps the sealed season unloaded)",
+    )
 
     train = subparsers.add_parser(
         "train-baselines",
@@ -149,14 +223,22 @@ def _parser() -> argparse.ArgumentParser:
         default="artifacts/milestone-4/validation_predictions.parquet",
         help="Milestone 4 IPL 2025 predictions for the non-inferiority gate",
     )
+    _add_training_options(pooled, "Comma-separated subset of all,restricted")
 
     odi = subparsers.add_parser(
         "train-odi",
         help="Train men's ODI/List A models (pooled vs ODI-only, predeclared gate)",
     )
     odi.add_argument("--input", default="data/processed-odi/features.parquet")
+    odi.add_argument(
+        "--weather-input",
+        default=None,
+        help="Features parquet with ODI weather columns (build-odi-weather-"
+        "features output); when given, the pooled_weather variant is trained",
+    )
     odi.add_argument("--output-dir", default="artifacts/milestone-12")
     odi.add_argument("--threads", type=int, default=4)
+    _add_training_options(odi, "Comma-separated subset of pooled,odi_only,pooled_weather")
 
     test_model = subparsers.add_parser(
         "train-test",
@@ -172,11 +254,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     test_model.add_argument("--output-dir", default="artifacts/milestone-13")
     test_model.add_argument("--threads", type=int, default=4)
-    test_model.add_argument(
-        "--variants",
-        default=None,
-        help="Comma-separated subset of pooled,test_only,pooled_weather",
-    )
+    _add_training_options(test_model, "Comma-separated subset of pooled,test_only,pooled_weather")
 
     evaluate = subparsers.add_parser(
         "evaluate-simulator",
@@ -240,6 +318,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     build_test_weather.add_argument("--venue-reference", default="data/reference/venues_test.csv")
 
+    build_odi_weather = subparsers.add_parser(
+        "build-odi-weather-features",
+        help="Build per-match ODI weather features (11:00 anchor) and attach "
+        "to features (Milestone 14)",
+    )
+    build_odi_weather.add_argument("--data-dir", default="data/processed-odi")
+    build_odi_weather.add_argument(
+        "--hourly", default="data/raw/weather-odi/hourly_open-meteo.parquet"
+    )
+    build_odi_weather.add_argument("--venue-reference", default="data/reference/venues_odi.csv")
+
     audit = subparsers.add_parser(
         "audit-tracking",
         help="Audit cricinfo_tracking.csv coverage against IPL deliveries",
@@ -261,7 +350,7 @@ def _parser() -> argparse.ArgumentParser:
 
     bundle = subparsers.add_parser(
         "build-bundle",
-        help="Build the multi-format serving bundle (format v6: pooled T20 + men's "
+        help="Build the multi-format serving bundle (format v7: pooled T20 + men's "
         "ODI/List A + men's Test/first-class, with what-if history for "
         "limited overs) from Milestone 8 + 12 + 13 artifacts; --no-test "
         "builds v5, --no-odi builds the T20-only v4 bundle; pass "
@@ -281,6 +370,17 @@ def _parser() -> argparse.ArgumentParser:
         "--ipl-bundle-dir",
         default=None,
         help="Previous IPL-only bundle (required for dual-bundle design)",
+    )
+    bundle.add_argument(
+        "--odi-venues-reference",
+        default="data/reference/venues_odi.csv",
+        help="ODI venue coordinates shipped as data/venues_odi.json (v7)",
+    )
+    bundle.add_argument(
+        "--odi-match-weather",
+        default=None,
+        help="Per-match ODI weather parquet for what-if history "
+        "(default: <odi-data-dir>/match_weather_odi.parquet if present)",
     )
 
     serve = subparsers.add_parser(
@@ -382,7 +482,13 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "build-features":
-        report = build_features_from_parquet(args.input_dir, args.output_dir)
+        from datetime import date as _date
+
+        report = build_features_from_parquet(
+            args.input_dir,
+            args.output_dir,
+            before_date=_date.fromisoformat(args.before_date) if args.before_date else None,
+        )
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "train-baselines":
@@ -425,11 +531,15 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps(headline, indent=2, sort_keys=True))
         return 0
     if args.command == "train-pooled":
+        kwargs = _training_kwargs(args)
+        variants = kwargs.pop("variants") or ("all", "restricted")
         summary = train_pooled(
             args.input,
             args.output_dir,
+            variants=variants,
             threads=args.threads,
             ipl_reference_predictions=args.ipl_reference,
+            **kwargs,
         )
         print(
             json.dumps(
@@ -438,7 +548,9 @@ def _run(args: argparse.Namespace) -> int:
                         v: summary["variants"][v]["metrics"]["log_loss"]
                         for v in summary["variants"]
                     },
-                    "ipl_gate": summary["ipl_gate"],
+                    "ipl_gate": summary.get("ipl_gate"),
+                    "reference_gate": summary.get("reference_gate"),
+                    "seed_subset_gate": summary.get("seed_subset_gate"),
                     "shipping": summary["shipping"],
                     "runtime_seconds": summary["runtime_seconds"],
                 },
@@ -448,7 +560,13 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 0
     if args.command == "train-odi":
-        summary = train_odi(args.input, args.output_dir, threads=args.threads)
+        summary = train_odi(
+            args.input,
+            args.output_dir,
+            threads=args.threads,
+            weather_features_path=args.weather_input,
+            **_training_kwargs(args),
+        )
         print(
             json.dumps(
                 {
@@ -456,7 +574,9 @@ def _run(args: argparse.Namespace) -> int:
                         v: summary["variants"][v]["metrics"]["log_loss"]
                         for v in summary["variants"]
                     },
-                    "odi_gate": summary["odi_gate"],
+                    "odi_gate": summary.get("odi_gate"),
+                    "reference_gate": summary.get("reference_gate"),
+                    "seed_subset_gate": summary.get("seed_subset_gate"),
                     "shipping": summary["shipping"],
                     "runtime_seconds": summary["runtime_seconds"],
                 },
@@ -471,11 +591,7 @@ def _run(args: argparse.Namespace) -> int:
             args.output_dir,
             threads=args.threads,
             weather_features_path=args.weather_input,
-            variants=(
-                tuple(v.strip() for v in args.variants.split(",") if v.strip())
-                if args.variants
-                else None
-            ),
+            **_training_kwargs(args),
         )
         print(
             json.dumps(
@@ -486,6 +602,8 @@ def _run(args: argparse.Namespace) -> int:
                     },
                     "test_gate": summary.get("test_gate"),
                     "weather_gate": summary.get("weather_gate"),
+                    "reference_gate": summary.get("reference_gate"),
+                    "seed_subset_gate": summary.get("seed_subset_gate"),
                     "shipping": summary.get("shipping"),
                     "runtime_seconds": summary["runtime_seconds"],
                 },
@@ -579,6 +697,32 @@ def _run(args: argparse.Namespace) -> int:
         }
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0
+    if args.command == "build-odi-weather-features":
+        data_dir = Path(args.data_dir)
+        matches = pl.read_parquet(data_dir / "matches.parquet")
+        venues = load_venue_reference(args.venue_reference)
+        hourly = pl.read_parquet(args.hourly)
+        match_weather = build_odi_match_weather(matches, hourly, venues)
+        match_weather.write_parquet(data_dir / "match_weather_odi.parquet")
+        attached = attach_odi_weather_features(
+            pl.scan_parquet(data_dir / "features.parquet"), match_weather
+        )
+        attached.sink_parquet(data_dir / "features_weather.parquet", compression="zstd")
+        coverage = (
+            pl.scan_parquet(data_dir / "features_weather.parquet")
+            .filter(pl.col("match_date").dt.year() <= 2025)
+            .select(pl.col("wx_available").mean().alias("row_coverage"), pl.len().alias("rows"))
+            .collect()
+        )
+        summary = {
+            **weather_coverage(match_weather),
+            "feature_row_coverage_pre2026": float(coverage["row_coverage"][0]),
+            "rows_pre2026": int(coverage["rows"][0]),
+            "output": str(data_dir / "features_weather.parquet"),
+            "match_weather_output": str(data_dir / "match_weather_odi.parquet"),
+        }
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
     if args.command == "audit-tracking":
         features = (
             pl.scan_parquet(Path(args.data_dir) / "features.parquet")
@@ -631,6 +775,8 @@ def _run(args: argparse.Namespace) -> int:
             odi_artifact_dir=None if args.no_odi else args.odi_artifact_dir,
             test_data_dir=None if (args.no_odi or args.no_test) else args.test_data_dir,
             test_artifact_dir=None if (args.no_odi or args.no_test) else args.test_artifact_dir,
+            odi_venues_reference=args.odi_venues_reference,
+            odi_match_weather_path=args.odi_match_weather,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0

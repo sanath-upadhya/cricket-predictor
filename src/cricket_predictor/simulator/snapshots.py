@@ -37,14 +37,26 @@ BATTER_SNAPSHOT_COLUMNS: list[str] = [
     c
     for c in FEATURE_COLUMNS
     if c.startswith(
-        ("batter_career_", "batter_days_since_", "batter_matches_prev_", "batter_form_")
+        (
+            "batter_career_",
+            "batter_days_since_",
+            "batter_matches_prev_",
+            "batter_form_",
+            "exp_batter_",
+        )
     )
 ]
 BOWLER_SNAPSHOT_COLUMNS: list[str] = [
     c
     for c in FEATURE_COLUMNS
     if c.startswith(
-        ("bowler_career_", "bowler_days_since_", "bowler_matches_prev_", "bowler_form_")
+        (
+            "bowler_career_",
+            "bowler_days_since_",
+            "bowler_matches_prev_",
+            "bowler_form_",
+            "exp_bowler_",
+        )
     )
 ]
 MATCHUP_SNAPSHOT_COLUMNS: list[str] = [c for c in FEATURE_COLUMNS if c.startswith("matchup_")]
@@ -81,6 +93,14 @@ class SnapshotBundle:
     bowler: dict[str, dict[str, Any]] = field(default_factory=dict)
     matchup: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     venue_team: dict[str, Any] = field(default_factory=dict)
+    # Milestone 14: unknown-player prior snapshots (rem_* fallbacks),
+    # static player attributes and venue physics for this context.
+    # Empty on old bundles/fixtures: assembler falls back to format
+    # priors and unknown categories.
+    prior_batter: dict[str, Any] = field(default_factory=dict)
+    prior_bowler: dict[str, Any] = field(default_factory=dict)
+    player_attributes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    venue_physics: dict[str, Any] = field(default_factory=dict)
 
 
 class PriorSnapshotProvider:
@@ -98,16 +118,42 @@ class PriorSnapshotProvider:
         batting_team: str,
         bowling_team: str,
         competition_id: str = "ipl",
+        batting_xi: list[str] | tuple[str, ...] | None = None,
+        bowling_xi: list[str] | tuple[str, ...] | None = None,
     ) -> SnapshotBundle:
-        """Capture snapshots for every batter/bowler/pair in a context."""
+        """Capture snapshots for every batter/bowler/pair in a context.
+
+        ``batting_xi``/``bowling_xi`` (Milestone 14 rem_*) widen the
+        snapshot union beyond the simulation order/pool; matchup pairs
+        stay order x pool.
+        """
+        from cricket_predictor.features.reference import (
+            load_player_attributes,
+            load_venue_physics,
+            venue_physics_features,
+        )
+
         prior = self._prior
         bundle = SnapshotBundle()
-        for player_id in batting_order:
+        for player_id in dict.fromkeys([*batting_order, *(batting_xi or ())]):
             snapshot = prior.batter_snapshot(player_id, self.match_date)
             bundle.batter[player_id] = {c: snapshot[c] for c in BATTER_SNAPSHOT_COLUMNS}
-        for player_id in bowling_pool:
+        for player_id in dict.fromkeys([*bowling_pool, *(bowling_xi or ())]):
             snapshot = prior.bowler_snapshot(player_id, self.match_date)
             bundle.bowler[player_id] = {c: snapshot[c] for c in BOWLER_SNAPSHOT_COLUMNS}
+        prior_batter = prior.batter_snapshot("__prior__", self.match_date)
+        prior_bowler = prior.bowler_snapshot("__prior__", self.match_date)
+        bundle.prior_batter = {c: prior_batter[c] for c in BATTER_SNAPSHOT_COLUMNS}
+        bundle.prior_bowler = {c: prior_bowler[c] for c in BOWLER_SNAPSHOT_COLUMNS}
+        attributes = load_player_attributes()
+        bundle.player_attributes = {
+            player_id: attributes[player_id]
+            for player_id in dict.fromkeys(
+                [*batting_order, *bowling_pool, *(batting_xi or ()), *(bowling_xi or ())]
+            )
+            if player_id in attributes
+        }
+        bundle.venue_physics = venue_physics_features(venue_id, load_venue_physics())
         for batter_id in batting_order:
             for bowler_id in bowling_pool:
                 snapshot = prior.matchup_snapshot(batter_id, bowler_id)

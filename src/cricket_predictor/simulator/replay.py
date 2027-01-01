@@ -271,6 +271,14 @@ def _attach_snapshots(
                 continue
             for innings in by_match[match["match_id"]]:
                 context = innings.context
+                # Milestone 14: same effective XI (incl. deterministic
+                # masking) the feature builder used for this match.
+                batting_xi, batting_known = provider._prior.effective_xi(  # noqa: SLF001
+                    match, context.batting_team, "bat"
+                )
+                bowling_xi, bowling_known = provider._prior.effective_xi(  # noqa: SLF001
+                    match, context.bowling_team, "bowl"
+                )
                 bundle = provider.bundle_for(
                     context.batting_order,
                     context.bowling_pool,
@@ -278,8 +286,15 @@ def _attach_snapshots(
                     context.batting_team,
                     context.bowling_team,
                     competition_id=context.competition,
+                    batting_xi=list(batting_xi),
+                    bowling_xi=list(bowling_xi),
                 )
                 object.__setattr__(context, "snapshot", bundle)
+                object.__setattr__(context, "batting_xi", tuple(batting_xi))
+                object.__setattr__(context, "bowling_xi", tuple(bowling_xi))
+                object.__setattr__(context, "batting_xi_known", batting_known)
+                object.__setattr__(context, "bowling_xi_known", bowling_known)
+                object.__setattr__(context, "match_date", match["match_date"].isoformat())
             remaining.discard(match["match_id"])
         if not remaining:
             break

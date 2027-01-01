@@ -54,6 +54,12 @@ TEST_MODEL_REPORT: dict | None = {
         "are not identifiable in the data.",
         "Live Test predictions need a feed with multi-innings state (Cricbuzz/"
         "ESPNcricinfo); Sportskeeda/Crex stay score-only for Tests.",
+        "Early-match P(draw) is a lower bound: draws are under-predicted at match "
+        "start. A Milestone 14 recalibration improved 2025 W/D/L log loss "
+        "(0.599 vs 0.628 smoothed) but failed its predeclared gate "
+        "(P(draw) at start 0.055 vs band [0.10, 0.28]) and stays disabled; "
+        "Milestone 14 Test feature/ensemble arms were not measured "
+        "(environment-blocked), so the Test model is unchanged from Milestone 13.",
     ],
 }
 
@@ -61,25 +67,73 @@ TEST_MODEL_REPORT: dict | None = {
 # artifacts/milestone-12 metrics/replay/particle-filter results;
 # see reports/milestone-12-mens-odi.md.
 ODI_MODEL_REPORT: dict | None = {
-    "model": "Pooled men's ODI/List A neural ensemble (3 seeds, embeddings + MLP + GRU over "
-    "previous 12 deliveries, competition embedding); single model for ODI "
-    "internationals and domestic List A after passing the pooling gate.",
+    "model": "Pooled men's ODI/List A neural ensemble, 5 seeds (embeddings + MLP + "
+    "GRU over previous 12 deliveries, competition embedding); single model for ODI "
+    "internationals and domestic List A after passing the pooling gate. "
+    "Milestone 14 adds remaining-resource strength features (the only new "
+    "feature family to pass its gate, ODI only) and 20 morning-weather "
+    "features (11:00 local anchor, Open-Meteo): live matches fetch forecast "
+    "weather for the venue, manual simulations use typical (median) "
+    "conditions, and what-if holds the actual match-day weather fixed. "
+    "Experience/workload, venue-altitude and player-attribute/age families "
+    "failed their gates and stay off.",
     "training_window": "Cricsheet men's ODI + List A, pre-2025 (1,974,087 deliveries); inner "
     "validation calendar 2024 for early stopping/temperature. 2026 sealed.",
     "validation_window": "Calendar 2025: 153,601 deliveries, 289 matches, 6 competitions.",
+    "weather_gate": "Pooled+weather vs pooled on 2025 (predeclared ablation): log loss "
+    "1.3013 vs 1.3023, diff -0.0010, match-bootstrap 95% CI [-0.0014, -0.0005], "
+    "ECE 0.0019 vs 0.0025; ODI internationals 1.3047 vs 1.3056, diff -0.0009, "
+    "CI [-0.0015, -0.0003]. Gate passed; weather enabled for ODI only "
+    "(T20 Milestone 6 and Test Milestone 13 weather gates failed).",
     "gate": "Pooled vs ODI-only on ODI internationals 2025: log loss 1.3056 vs 1.3052 "
     "(diff +0.0004, match-bootstrap 95% CI [-0.0001, +0.0010], entirely "
     "below the predeclared +0.002 non-inferiority margin); pooled also "
     "beat phase/logistic baselines in every major "
     "competition. Single pooled model ships (no dual bundle).",
-    "particle_filter": "Refit on 2024, gated on 2025: log loss 1.302280 -> 1.302013 "
-    "(diff -0.000267, 95% CI [-0.000393, -0.000139]), ECE 0.0025 -> 0.0020. Enabled by default for "
-    "ODI.",
+    "particle_filter": "Milestone 14 refit on 2024 against the shipped model, gated "
+    "on 2025: log loss 1.300991 -> 1.300872 (diff -0.000119, 95% CI "
+    "[-0.000180, -0.000065]), ECE 0.0019 -> 0.0018. Enabled by default for ODI.",
     "ladder": [
         {"model": "Phase-only baseline", "log_loss": 1.336, "ece": 0.0027},
         {"model": "Logistic regression", "log_loss": 1.3177, "ece": 0.0108},
         {"model": "ODI-only neural (gate comparator)", "log_loss": 1.3032, "ece": 0.0025},
-        {"model": "Pooled ODI/List A neural (shipped)", "log_loss": 1.3023, "ece": 0.0025},
+        {
+            "model": "Pooled ODI/List A neural, 3 seeds (Milestone 12)",
+            "log_loss": 1.3023,
+            "ece": 0.0025,
+        },
+        {
+            "model": "Pooled + morning weather, 5 seeds (Milestone 14)",
+            "log_loss": 1.3013,
+            "ece": 0.0019,
+        },
+        {
+            "model": "Pooled + remaining resources + weather, 5 seeds (shipped)",
+            "log_loss": 1.301,
+            "ece": 0.0019,
+        },
+    ],
+    "data_sources": [
+        {
+            "name": "Cricsheet men's ODI/List A ball-by-ball data",
+            "licence": "Open Data Commons Attribution License (ODC-BY)",
+            "use": "Training, feature and simulator data. Credit: Cricsheet (cricsheet.org).",
+        },
+        {
+            "name": "Open-Meteo weather (ERA5 archive + forecast)",
+            "licence": "CC BY 4.0",
+            "use": "ODI morning-weather features: historical reanalysis for "
+            "training/what-if, forecast for live matches. Weather data by "
+            "Open-Meteo.com (CC BY 4.0).",
+        },
+        {
+            "name": "Open-Meteo Elevation / Copernicus DEM GLO-90; Wikidata",
+            "licence": "CC BY 4.0 (elevation); CC0 (Wikidata)",
+            "use": "Milestone 14 audits only: venue altitude (429/431 venues) and "
+            "player date of birth / bowling style were evaluated as feature "
+            "families, failed their gates, and are not used by the served model. "
+            "Batter hand has no clean bulk source and is unknown for all players.",
+        },
     ],
     "simulator_replay": {
         "protocol": "72 eligible 2025 innings (12 per competition, seeded sample), "
@@ -172,9 +226,13 @@ MODEL_REPORT: dict = {
     "model": (
         "Pooled men's T20 neural ensemble: "
         "batter/bowler/venue/team/competition embeddings + tabular MLP over "
-        "129 point-in-time features + GRU over the previous 12 deliveries; 3 "
-        "seeds, temperature-scaled. One model across IPL, 16 other men's "
-        "leagues and men's T20 internationals (Milestone 8, 'all' variant)."
+        "point-in-time features + GRU over the previous 12 deliveries; 5 "
+        "seeds (Milestone 14; 5-vs-3 gate passed, 2025 log loss 1.565368 vs "
+        "1.565695), temperature-scaled. One model across IPL, 16 other men's "
+        "leagues and men's T20 internationals (Milestone 8, 'all' variant). "
+        "Milestone 14 feature families (remaining resources, experience, "
+        "venue altitude, attributes/age) all failed their T20 gates and "
+        "stay off."
     ),
     "training_window": (
         "Men's T20 before 2025 (1,920,512 deliveries; inner validation 2024 "
@@ -194,11 +252,20 @@ MODEL_REPORT: dict = {
         {"model": "Phase-only (per competition)", "log_loss": 1.6104, "ece": 0.0034},
         {"model": "Pooled logistic regression", "log_loss": 1.5801, "ece": 0.0096},
         {"model": "Pooled neural, restricted variant", "log_loss": 1.569, "ece": 0.0026},
-        {"model": "Pooled neural ensemble (served)", "log_loss": 1.5657, "ece": 0.0015},
+        {
+            "model": "Pooled neural ensemble, 3 seeds (Milestone 8)",
+            "log_loss": 1.5657,
+            "ece": 0.0015,
+        },
+        {
+            "model": "Pooled neural ensemble, 5 seeds (served, Milestone 14)",
+            "log_loss": 1.5654,
+            "ece": 0.0013,
+        },
     ],
     "served_model_metrics": {
-        "log_loss": 1.5657,
-        "binned_ece": 0.0015,
+        "log_loss": 1.5654,
+        "binned_ece": 0.0013,
         "brier_wicket": 0.0526,
         "brier_boundary": 0.1293,
         "expected_runs_rmse": 1.6061,
@@ -261,7 +328,8 @@ MODEL_REPORT: dict = {
             "log_loss": 1.5958,
             "delta_vs_served": 0.0003,
             "ci_95": [-0.0008, 0.0015],
-            "verdict": "Not enabled: no improvement on IPL; served model is Cricsheet-only.",
+            "verdict": "Not enabled for T20: no improvement on IPL. (ODI weather "
+            "passed its own gate in Milestone 14; see the ODI section.)",
         },
     ],
     "data_sources": [
@@ -271,11 +339,13 @@ MODEL_REPORT: dict = {
             "use": "All training, feature and simulator data. Credit: Cricsheet (cricsheet.org).",
         },
         {
-            "name": "Weather / tracking enrichments",
+            "name": "Weather / tracking enrichments (T20)",
             "licence": "Evaluated in Milestone 6 only",
             "use": (
-                "Neither improved held-out IPL log loss; both stay off, so the served "
-                "model is Cricsheet-only."
+                "Neither improved held-out IPL log loss, so both stay off for the "
+                "T20 model. ODI morning weather (Open-Meteo, CC BY 4.0) passed "
+                "its predeclared gate and is enabled for the ODI model only; "
+                "see the ODI data sources."
             ),
         },
     ],

@@ -23,8 +23,13 @@ and LightGBM), 4 (neural model), 5 (Monte Carlo simulator), 6
 (weather/tracking ablations), 7 (web app), 8 (pooled men's T20), 9 (exact DP chase win
 probability), 10 (particle filtering over latent match conditions
 for live mode), 11 (what-if counterfactual simulator with common
-random numbers), 12 (men's ODI/List A model) and 13 (men's
-Test/first-class model) are complete; see
+random numbers), 12 (men's ODI/List A model), 13 (men's
+Test/first-class model) and 14 (gated model improvements: ODI
+remaining resources + morning weather, 5-seed T20/ODI ensembles) are
+complete; see
+[reports/milestone-14-model-improvements.md](reports/milestone-14-model-improvements.md)
+for the per-family gate table (most families failed and stay off; Test
+arms unmeasured, draw recalibration no-ship) and bundle v7,
 [reports/milestone-13-mens-test.md](reports/milestone-13-mens-test.md) for
 the Test data audit, pooling/weather gates, simulator replay and bundle
 v6,
@@ -42,9 +47,9 @@ for the pooled data audit, protocol, per-competition 2025 validation and
 gate verdict. The app
 (FastAPI + React: Live, Matchup Lab, Match Simulator, What-If, Model Report)
 serves the pooled men's T20, ODI/List A and Test/first-class ensembles
-from a locally built bundle (bundle format v6 with what-if historical
+from a locally built bundle (bundle format v7 with what-if historical
 match indexes for the limited-overs formats; the loader still accepts
-v5/v4/v3 pooled and IPL-only v2 bundles, with the missing formats'
+v6/v5/v4/v3 pooled and IPL-only v2 bundles, with the missing formats'
 screens unavailable on those); see
 [reports/milestone-7-web-app.md](reports/milestone-7-web-app.md) and
 [DEPLOYMENT.md](DEPLOYMENT.md). Neither enrichment passed
@@ -445,6 +450,30 @@ win/draw/loss with empirical declaration/follow-on policies and a fitted
 lost-time distribution; live Test sims default to 250 (cap 1,000). See
 [reports/milestone-13-mens-test.md](reports/milestone-13-mens-test.md).
 
+## Model improvements (Milestone 14)
+
+Four new feature families (remaining-resource strength,
+experience/workload, venue altitude, player attributes/age) were
+measured as separate predeclared ablations per format on 2025
+validation (2026 sealed). Only remaining resources for ODI passed
+(diff -0.000364, CI [-0.000577, -0.000151]); experience hurt both
+measured formats, and altitude/attributes/age did not clear their
+CIs. Batter hand has no clean bulk source (unknown for all players),
+bowler type covers ~8-10% of deliveries, age 89-99% (Wikidata CC0);
+altitude covers 429/431 venues (Open-Meteo Elevation over Copernicus
+DEM GLO-90, CC BY); boundary dimensions are deferred (no clean bulk
+source). ODI morning weather (Open-Meteo CC BY) passed and is enabled
+for ODI only. T20 and ODI ensembles grew 3 -> 5 seeds (both gates
+passed): shipped 2025 log loss T20 1.565368, ODI 1.300991 (vs
+Milestone 12 1.302280). Particle-filter constants were refit/re-gated
+per format (all pass). The Test model is unchanged from Milestone 13:
+its Milestone 14 arms were environment-blocked (OOM/page-thrash on
+the dev VM) and are disclosed as unmeasured, and the draw
+recalibration failed its predeclared gate (Tests log loss 0.599 vs
+0.628 but P(draw) at start 0.055 vs band [0.10, 0.28]) so it stays
+disabled in bundle v7. See
+[reports/milestone-14-model-improvements.md](reports/milestone-14-model-improvements.md).
+
 ## Web app (Milestone 7)
 
 Build the serving bundle from existing artifacts (model checkpoints,
@@ -488,11 +517,20 @@ Core ball-by-ball data comes from [Cricsheet](https://cricsheet.org/) under
 the Open Data Commons Attribution License. Raw downloads and processed Parquet
 files are built locally and are not redistributed in this repository.
 
-Weather data: [Open-Meteo](https://open-meteo.com/) historical archive
-(ERA5/ERA5-Land, CC BY 4.0) as primary source, with
+Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0):
+historical archive (ERA5/ERA5-Land) for training/what-if ODI morning
+weather (Milestone 14; venue reference `data/reference/venues_odi.csv`),
+forecast API for live ODI matches, with
 [NASA POWER](https://power.larc.nasa.gov/) hourly MERRA-2 reanalysis
-(courtesy of the NASA Langley Research Center POWER Project) as
-fallback. Tracking audit source: Ari Adaikalam, *The Ultimate
+(courtesy of the NASA Langley Research Center POWER Project) as the
+historical fallback. T20/Test weather ablations failed their gates and
+stay off; manual ODI simulations use typical (median) conditions. Venue altitude (`data/reference/venues_physics.csv`): Open-Meteo
+Elevation API over the Copernicus DEM GLO-90 (CC BY 4.0); coordinates are
+city centroids, so altitude is approximate in terrain. Player attributes
+(`data/reference/player_attributes.csv`: date of birth, bowling style):
+Wikidata (CC0), joined to Cricsheet player IDs through the Cricsheet
+Register's Cricinfo identifiers (ODC-BY); batting hand has no clean bulk
+source and is recorded as unknown. Tracking audit source: Ari Adaikalam, *The Ultimate
 Ball-by-Ball Cricket Dataset* (Kaggle), whose Cricinfo-derived fields
 are used locally only and are not redistributed here.
 

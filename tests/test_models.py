@@ -20,6 +20,7 @@ from cricket_predictor.features import FEATURE_COLUMNS
 from cricket_predictor.models.train import (
     FEATURE_GROUPS,
     MODEL_FEATURE_COLUMNS,
+    SHIPPED_FEATURE_COLUMNS,
     GlobalDistribution,
     LightGBMModel,
     LogisticModel,
@@ -64,12 +65,20 @@ def test_split_is_chronological_and_seals_2026() -> None:
 def test_feature_groups_partition_all_features() -> None:
     grouped = [c for columns in FEATURE_GROUPS.values() for c in columns]
     assert sorted(grouped) == sorted(FEATURE_COLUMNS)
-    assert len(grouped) == len(set(grouped)) == 152
+    assert len(grouped) == len(set(grouped)) == 227  # 152 + 75 M14
     assert FEATURE_GROUPS["excluded"][0] == "is_super_over"
     assert len(FEATURE_GROUPS["excluded"]) == 17  # + 16 Test extras (M13)
-    full = columns_for_groups(("state", "career", "form", "matchup", "venue_team"))
-    assert full == MODEL_FEATURE_COLUMNS
-    assert len(full) == 135
+    shipped = columns_for_groups(("state", "career", "form", "matchup", "venue_team"))
+    assert shipped == SHIPPED_FEATURE_COLUMNS
+    assert len(shipped) == 135
+    assert len(MODEL_FEATURE_COLUMNS) == 210
+    # M14 families are separately selectable for ablation.
+    assert len(FEATURE_GROUPS["remaining_bat"]) == 10
+    assert len(FEATURE_GROUPS["remaining_bowl"]) == 10
+    assert len(FEATURE_GROUPS["experience"]) == 34
+    assert len(FEATURE_GROUPS["venue_physics"]) == 4
+    assert len(FEATURE_GROUPS["attributes"]) == 8
+    assert len(FEATURE_GROUPS["age"]) == 9
 
 
 def test_global_distribution_smoothing() -> None:

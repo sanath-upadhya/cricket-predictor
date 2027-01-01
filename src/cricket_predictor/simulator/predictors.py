@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +34,20 @@ import numpy as np
 import polars as pl
 
 from cricket_predictor.competitions import ALL_PHASES, phase_for_over
-from cricket_predictor.enrichment.weather import TEST_WEATHER_FEATURE_COLUMNS
+from cricket_predictor.enrichment.weather import (
+    ODI_MATCH_WEATHER_COLUMNS,
+    TEST_WEATHER_FEATURE_COLUMNS,
+)
 from cricket_predictor.evaluation.metrics import OUTCOME_CLASSES, align_probabilities
 from cricket_predictor.features.build import (
     FEATURE_COLUMNS,
+    REM_DECAY,
     TEST_EXTRA_COLUMNS,
     _default_test_extra,
+    batter_quality,
+    bowler_quality,
 )
+from cricket_predictor.features.reference import age_features, venue_physics_features
 from cricket_predictor.models.train import (
     MODEL_FEATURE_COLUMNS,
     OneHotFeatureEncoder,
@@ -141,6 +149,34 @@ def _derived_test_extra(
     }
 
 
+def _fallback_prior_snapshots(match_format: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Neutral prior snapshot dicts for bundles without prior rows."""
+    from cricket_predictor.features.build import _FALLBACK_PRIORS
+
+    prior = _FALLBACK_PRIORS[match_format]
+    batter = {
+        "batter_career_runs_per_ball": prior["batter_runs_per_ball"],
+        "batter_career_dismissal_rate": prior["batter_dismissal_rate"],
+        "batter_career_four_rate": prior["batter_four_rate"],
+        "batter_career_six_rate": prior["batter_six_rate"],
+        "batter_form_100_balls": 0,
+        "batter_form_100_runs_per_ball": None,
+    }
+    bowler = {
+        "bowler_career_runs_conceded_per_legal_ball": prior["bowler_runs_conceded_per_legal_ball"],
+        "bowler_career_wicket_rate_per_legal_ball": prior["bowler_wicket_rate"],
+        "bowler_career_dot_rate": prior["bowler_dot_rate"],
+        "bowler_career_four_rate": prior["bowler_four_rate"],
+        "bowler_career_six_rate": prior["bowler_six_rate"],
+        "bowler_career_wide_rate": prior["bowler_wide_rate"],
+        "bowler_form_100_attempts": 0,
+        "bowler_form_100_runs_conceded_per_attempt": None,
+        "bowler_career_legal_balls": 0,
+        "bowler_career_matches": 0,
+    }
+    return batter, bowler
+
+
 class FeatureAssembler:
     """Rebuild Milestone 2 feature rows for simulated states, in batch."""
 
@@ -165,6 +201,32 @@ class FeatureAssembler:
         self.venue_team_snap = np.full((n_contexts, len(VENUE_TEAM_SNAPSHOT_COLUMNS)), np.nan)
         self.striker_ids = np.empty((n_contexts, max_batters), dtype=object)
         self.bowler_ids = np.empty((n_contexts, max_bowlers), dtype=object)
+        # Milestone 14 matrices (rem_* quality tuples, attr/age/venue).
+        max_bat_xi = max(len(c.batting_xi or ()) for c in contexts)
+        max_bowl_xi = max(len(c.bowling_xi or ()) for c in contexts)
+        self.max_bat_xi = max(max_bat_xi, 1)
+        self.max_bowl_xi = max(max_bowl_xi, 1)
+        self.xi_batter_quality = np.zeros((n_contexts, self.max_bat_xi, 6))
+        self.xi_batter_valid = np.zeros((n_contexts, self.max_bat_xi), dtype=bool)
+        self.xi_batter_order_pos = np.full((n_contexts, self.max_bat_xi), -1, dtype=np.int64)
+        self.xi_batter_appeared = np.zeros((n_contexts, self.max_bat_xi), dtype=bool)
+        self.xi_batter_explicit = np.zeros(n_contexts, dtype=bool)
+        self.xi_bowler_quality = np.zeros((n_contexts, self.max_bowl_xi, 8))
+        self.xi_bowler_valid = np.zeros((n_contexts, self.max_bowl_xi), dtype=bool)
+        self.xi_bowler_pool_idx = np.full((n_contexts, self.max_bowl_xi), -1, dtype=np.int64)
+        self.xi_bowler_entry_legal = np.zeros((n_contexts, self.max_bowl_xi))
+        self.pool_bowler_quality = np.zeros((n_contexts, max_bowlers, 8))
+        self.prior_batter_quality = np.zeros((n_contexts, 6))
+        self.prior_bowler_quality = np.zeros((n_contexts, 8))
+        self.bat_xi_known = np.array([c.batting_xi_known for c in contexts], dtype=bool)
+        self.bowl_xi_known = np.array([c.bowling_xi_known for c in contexts], dtype=bool)
+        self.batter_hand = np.full((n_contexts, max_batters), "unknown", dtype=object)
+        self.bowler_arm = np.full((n_contexts, max_bowlers), "unknown", dtype=object)
+        self.bowler_type = np.full((n_contexts, max_bowlers), "unknown", dtype=object)
+        self.bowler_subtype = np.full((n_contexts, max_bowlers), "unknown", dtype=object)
+        self.batter_age = np.full((n_contexts, max_batters, 3), np.nan)
+        self.bowler_age = np.full((n_contexts, max_bowlers, 3), np.nan)
+        self.venue_physics: list[dict[str, Any]] = []
         for i, context in enumerate(contexts):
             if context.snapshot is None:
                 raise ValueError(
@@ -198,6 +260,78 @@ class FeatureAssembler:
             )[0]
             self.striker_ids[i, : len(context.batting_order)] = context.batting_order
             self.bowler_ids[i, : len(context.bowling_pool)] = context.bowling_pool
+            match_format = context.match_format or "T20"
+            fallback_batter, fallback_bowler = _fallback_prior_snapshots(match_format)
+            prior_batter_snap = bundle.prior_batter or fallback_batter
+            prior_bowler_snap = bundle.prior_bowler or fallback_bowler
+            cap = (
+                2.5
+                * float(prior_batter_snap["batter_career_runs_per_ball"])
+                / max(float(prior_batter_snap["batter_career_dismissal_rate"]), 1e-9)
+            )
+            self.prior_batter_quality[i] = batter_quality(prior_batter_snap, cap)
+            self.prior_bowler_quality[i] = bowler_quality(prior_bowler_snap, match_format)
+            order_pos = {pid: pos for pos, pid in enumerate(context.batting_order)}
+            appeared = set(context.appeared_batter_ids or ())
+            self.xi_batter_explicit[i] = context.appeared_batter_ids is not None
+            for j, pid in enumerate(context.batting_xi or ()):
+                snapshot = bundle.batter.get(pid) or prior_batter_snap
+                self.xi_batter_quality[i, j] = batter_quality(snapshot, cap)
+                self.xi_batter_valid[i, j] = True
+                self.xi_batter_order_pos[i, j] = order_pos.get(pid, -1)
+                self.xi_batter_appeared[i, j] = pid in appeared
+            pool_idx = {pid: pos for pos, pid in enumerate(context.bowling_pool)}
+            entry_legal = dict(context.bowler_legal_balls_xi)
+            bowling_xi = context.bowling_xi or ()
+            if bowling_xi:
+                for j, pid in enumerate(bowling_xi):
+                    snapshot = bundle.bowler.get(pid) or prior_bowler_snap
+                    self.xi_bowler_quality[i, j] = bowler_quality(snapshot, match_format)
+                    self.xi_bowler_valid[i, j] = True
+                    self.xi_bowler_pool_idx[i, j] = pool_idx.get(pid, -1)
+                    self.xi_bowler_entry_legal[i, j] = entry_legal.get(pid, 0)
+            else:
+                # No XI estimate: synthetic unknown attack (builder parity).
+                width = min(11, self.max_bowl_xi)
+                self.xi_bowler_quality[i, :width] = self.prior_bowler_quality[i]
+                self.xi_bowler_valid[i, :width] = True
+            for j, pid in enumerate(context.bowling_pool):
+                self.pool_bowler_quality[i, j] = bowler_quality(bundle.bowler[pid], match_format)
+            match_date = None
+            if context.match_date:
+                try:
+                    match_date = date.fromisoformat(str(context.match_date)[:10])
+                except ValueError:
+                    match_date = None
+            attributes = bundle.player_attributes
+            for j, pid in enumerate(context.batting_order):
+                entry = attributes.get(pid) or {}
+                self.batter_hand[i, j] = entry.get("batting_hand") or "unknown"
+                age = age_features("batter", pid, match_date, attributes)
+                self.batter_age[i, j] = [
+                    age["age_batter_years"] if age["age_batter_years"] is not None else np.nan,
+                    age["age_batter_years_sq"]
+                    if age["age_batter_years_sq"] is not None
+                    else np.nan,
+                    age["age_batter_known"],
+                ]
+            for j, pid in enumerate(context.bowling_pool):
+                entry = attributes.get(pid) or {}
+                self.bowler_arm[i, j] = entry.get("bowling_arm") or "unknown"
+                self.bowler_type[i, j] = entry.get("bowling_type") or "unknown"
+                self.bowler_subtype[i, j] = entry.get("bowling_subtype") or "unknown"
+                age = age_features("bowler", pid, match_date, attributes)
+                self.bowler_age[i, j] = [
+                    age["age_bowler_years"] if age["age_bowler_years"] is not None else np.nan,
+                    age["age_bowler_years_sq"]
+                    if age["age_bowler_years_sq"] is not None
+                    else np.nan,
+                    age["age_bowler_known"],
+                ]
+            if bundle.venue_physics:
+                self.venue_physics.append(bundle.venue_physics)
+            else:
+                self.venue_physics.append(venue_physics_features(context.venue_id))
         self.season = np.array([c.season_start_year for c in contexts], dtype=np.float64)
         self.innings_number = np.array([c.innings_number for c in contexts], dtype=np.float64)
         self.target = np.array(
@@ -217,6 +351,22 @@ class FeatureAssembler:
         )
         self.formats = [c.match_format or "T20" for c in contexts]
         self.won_toss = np.array([c.batting_team_won_toss for c in contexts], dtype=bool)
+        # Milestone 14 ODI weather matrix (contexts x 18, NaN-filled).
+        # Only ODI contexts carry weather; other formats stay NaN so
+        # their encoders (which never select these columns) are
+        # unaffected, and wx_available resolves by format in assemble.
+        self.odi_weather = np.full(
+            (n_contexts, len(ODI_MATCH_WEATHER_COLUMNS)), np.nan, dtype=np.float64
+        )
+        for i, context in enumerate(contexts):
+            if (context.match_format or "T20") != "ODI" or not context.weather:
+                continue
+            for j, column in enumerate(ODI_MATCH_WEATHER_COLUMNS):
+                value = context.weather.get(column)
+                if value is not None:
+                    self.odi_weather[i, j] = float(value)
+            if "wx_available" not in context.weather:
+                self.odi_weather[i, 0] = 1.0
 
     def assemble(self, state: SimulationState, active_idx: np.ndarray) -> dict[str, np.ndarray]:
         """Feature columns (plus entity IDs) for the active simulations."""
@@ -420,6 +570,30 @@ class FeatureAssembler:
                 features[column] = np.full(
                     len(rows), 0.0 if column == "wx_available" else np.nan, dtype=np.float64
                 )
+        # Milestone 14 ODI weather columns. wx_available is shared with
+        # the Test spec: ODI rows take the ODI value (1.0 only with
+        # supplied weather, else 0.0 + median imputation), Test rows
+        # keep the per-day value set above, T20 rows stay 0.0.
+        is_odi = np.array([fmt == "ODI" for fmt in formats])
+        odi_rows = self.odi_weather[ctx]
+        for j, column in enumerate(ODI_MATCH_WEATHER_COLUMNS):
+            if column == "wx_available":
+                features[column] = np.where(
+                    is_odi,
+                    np.where(np.isnan(odi_rows[:, j]), 0.0, odi_rows[:, j]),
+                    features[column],
+                )
+            else:
+                features[column] = np.where(is_odi, odi_rows[:, j], np.nan)
+        second_innings = (self.innings_number[ctx] >= 2).astype(np.float64)
+        humidity_morning = features["wx_humidity_morning_pct"]
+        dew_spread_morning = features["wx_dew_spread_morning_c"]
+        features["wx_humidity_x_innings2"] = np.where(
+            is_odi, humidity_morning * second_innings, np.nan
+        )
+        features["wx_dew_spread_x_innings2"] = np.where(
+            is_odi, dew_spread_morning * second_innings, np.nan
+        )
         batter_snapshot = self.batter_snap[ctx, striker]
         for j, column in enumerate(BATTER_SNAPSHOT_COLUMNS):
             features[column] = batter_snapshot[:, j]
@@ -432,10 +606,260 @@ class FeatureAssembler:
         venue_team_snapshot = self.venue_team_snap[ctx]
         for j, column in enumerate(VENUE_TEAM_SNAPSHOT_COLUMNS):
             features[column] = venue_team_snapshot[:, j]
+        features.update(
+            self._m14_features(
+                state,
+                rows,
+                ctx,
+                striker,
+                non_striker,
+                bowler,
+                legal,
+                wickets,
+                legal_remaining,
+                is_test,
+            )
+        )
         features["striker_id"] = self.striker_ids[ctx, striker]
         features["non_striker_id"] = self.striker_ids[ctx, non_striker]
         features["bowler_id"] = self.bowler_ids[ctx, bowler]
         features["venue_id"] = np.array([self.contexts[i].venue_id for i in ctx], dtype=object)
+        return features
+
+    def _m14_features(
+        self,
+        state: SimulationState,
+        rows: np.ndarray,
+        ctx: np.ndarray,
+        striker: np.ndarray,
+        non_striker: np.ndarray,
+        bowler: np.ndarray,
+        legal: np.ndarray,
+        wickets: np.ndarray,
+        legal_remaining: np.ndarray,
+        is_test: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """Milestone 14 columns, mirroring features.build formulas."""
+        n = len(rows)
+        features: dict[str, np.ndarray] = {}
+        # --- remaining batting ---
+        quality = self.xi_batter_quality[ctx]  # (n, X, 6)
+        valid = self.xi_batter_valid[ctx]
+        next_pos = state.next_batter_pos[rows].astype(np.int64)
+        order_pos = self.xi_batter_order_pos[ctx]
+        derived_appeared = (order_pos >= 0) & (order_pos < next_pos[:, None])
+        explicit = self.xi_batter_explicit[ctx]
+        appeared = np.where(explicit[:, None], self.xi_batter_appeared[ctx], derived_appeared)
+        unappeared = valid & ~appeared
+        rank = np.cumsum(unappeared, axis=1) - 1
+        slots = np.maximum(10 - wickets - 1, 0)
+        included = unappeared & (rank < slots[:, None])
+        weights = np.where(included, REM_DECAY ** np.maximum(rank, 0), 0.0)
+        weight_sum = weights.sum(axis=1)
+        prior_bat = self.prior_batter_quality[ctx]
+        has_tail = included.any(axis=1)
+        count = included.sum(axis=1).astype(np.float64)
+        # Empty XI (no estimate): synthetic unknown fillers, count=slots.
+        empty_xi = ~valid.any(axis=1)
+        count = np.where(empty_xi, slots, count)
+        next_quality = np.where(
+            has_tail[:, None],
+            quality[np.arange(n), np.argmax(included, axis=1)],
+            prior_bat,
+        )
+
+        def wmean(index: int) -> np.ndarray:
+            total = (weights * quality[:, :, index]).sum(axis=1)
+            return np.where(
+                weight_sum > 0, total / np.maximum(weight_sum, 1e-12), prior_bat[:, index]
+            )
+
+        features["rem_bat_count"] = count
+        features["rem_bat_next_runs_per_ball"] = next_quality[:, 0]
+        features["rem_bat_next_dismissal_rate"] = next_quality[:, 1]
+        features["rem_bat_mean_runs_per_ball"] = wmean(0)
+        features["rem_bat_mean_dismissal_rate"] = wmean(1)
+        features["rem_bat_boundary_rate"] = wmean(2)
+        features["rem_bat_expected_runs"] = np.where(
+            empty_xi,
+            slots * prior_bat[:, 5],
+            (included * quality[:, :, 5]).sum(axis=1),
+        )
+        features["rem_bat_form100_delta"] = np.where(
+            weight_sum > 0,
+            (weights * quality[:, :, 3]).sum(axis=1) / np.maximum(weight_sum, 1e-12),
+            0.0,
+        )
+        features["rem_bat_form100_coverage"] = np.where(
+            weight_sum > 0,
+            (weights * quality[:, :, 4]).sum(axis=1) / np.maximum(weight_sum, 1e-12),
+            0.0,
+        )
+        # --- remaining bowling (expected allocation) ---
+        bowl_quality = self.xi_bowler_quality[ctx]  # (n, X, 8)
+        bowl_valid = self.xi_bowler_valid[ctx]
+        pool_idx = self.xi_bowler_pool_idx[ctx]
+        bowler_fig = state.bowler_fig[rows].astype(np.float64)  # (n, pool, fields)
+        pool_legal = bowler_fig[:, :, 1]
+        gathered = np.take_along_axis(pool_legal, np.maximum(pool_idx, 0), axis=1)
+        bowled_xi = np.where(pool_idx >= 0, gathered, self.xi_bowler_entry_legal[ctx])
+        # Extra slot for a current bowler outside the XI (forced only).
+        current_in_xi = (pool_idx == bowler[:, None]).any(axis=1) & (bowler >= 0)
+        extra_quality = self.pool_bowler_quality[ctx, np.maximum(bowler, 0)]
+        extra_bowled = pool_legal[np.arange(n), np.maximum(bowler, 0)]
+        quality_all = np.concatenate([bowl_quality, extra_quality[:, None, :]], axis=1)
+        bowled_all = np.concatenate([bowled_xi, extra_bowled[:, None]], axis=1)
+        valid_all = np.concatenate([bowl_valid, (~current_in_xi & (bowler >= 0))[:, None]], axis=1)
+        horizon = np.where(is_test, np.minimum(legal_remaining, 180.0), legal_remaining)
+        usage = quality_all[:, :, 7]
+        weights_b = np.where(
+            valid_all,
+            usage * np.where(is_test[:, None], np.exp(-bowled_all / 300.0), 1.0),
+            0.0,
+        )
+        weights_b[:, -1] = 0.0  # extra slot never gets expected share
+        caps = np.where(
+            is_test[:, None],
+            np.inf,
+            np.maximum(self.max_bowler_balls[ctx][:, None] - bowled_all, 0.0),
+        )
+        caps = np.where(valid_all, caps, 0.0)
+        # Forced mid-over balls to the current bowler.
+        allocation = np.zeros_like(weights_b)
+        in_over = (legal % 6).astype(np.int64)
+        forced = np.where(
+            (in_over > 0) & (bowler >= 0),
+            np.minimum(6 - in_over, horizon),
+            0.0,
+        )
+        current_slot = np.where(
+            current_in_xi,
+            np.argmax(pool_idx == bowler[:, None], axis=1),
+            quality_all.shape[1] - 1,
+        )
+        allocation[np.arange(n), current_slot] = forced
+        caps[np.arange(n), current_slot] = np.maximum(
+            caps[np.arange(n), current_slot] - forced, 0.0
+        )
+        # Vectorised water-filling (mirrors build._waterfill). caps
+        # already net of forced balls; cap_left tracks the rest.
+        remaining = np.minimum(horizon - forced, caps.sum(axis=1))
+        remaining = np.maximum(remaining, 0.0)
+        cap_left = caps.copy()
+        active = valid_all & (caps > 0) & (weights_b > 0)
+        for _ in range(quality_all.shape[1] + 1):
+            weight_sum_b = np.where(active, weights_b, 0.0).sum(axis=1)
+            live = (remaining > 1e-12) & (weight_sum_b > 0)
+            if not live.any():
+                break
+            share = np.where(
+                active & live[:, None],
+                remaining[:, None] * weights_b / np.maximum(weight_sum_b, 1e-12)[:, None],
+                0.0,
+            )
+            capped = active & live[:, None] & (share >= cap_left)
+            if not capped.any():
+                allocation = allocation + share
+                remaining = np.where(live, 0.0, remaining)
+                break
+            add = np.where(capped, cap_left, 0.0)
+            allocation = allocation + add
+            cap_left = cap_left - add
+            remaining = remaining - add.sum(axis=1)
+            active = active & ~capped
+        shares = np.where(
+            horizon[:, None] > 0, allocation / np.maximum(horizon, 1e-12)[:, None], 0.0
+        )
+        prior_bowl = self.prior_bowler_quality[ctx]
+        has_alloc = (horizon > 0) & (shares.sum(axis=1) > 0)
+
+        def smean(index: int) -> np.ndarray:
+            total = (shares * quality_all[:, :, index]).sum(axis=1)
+            return np.where(has_alloc, total, prior_bowl[:, index])
+
+        features["rem_bowl_conceded_per_ball"] = smean(0)
+        features["rem_bowl_wicket_rate"] = smean(1)
+        features["rem_bowl_dot_rate"] = smean(2)
+        features["rem_bowl_boundary_rate"] = smean(3)
+        features["rem_bowl_wide_rate"] = smean(4)
+        features["rem_bowl_form100_delta"] = np.where(
+            has_alloc, (shares * quality_all[:, :, 5]).sum(axis=1), 0.0
+        )
+        features["rem_bowl_form100_coverage"] = np.where(
+            has_alloc, (shares * quality_all[:, :, 6]).sum(axis=1), 0.0
+        )
+        fallback_effective = np.where(
+            is_test, 4.5, np.where(np.array([self.formats[i] == "ODI" for i in ctx]), 5.5, 5.0)
+        )
+        features["rem_bowl_effective_bowlers"] = np.where(
+            has_alloc, 1.0 / np.maximum((shares**2).sum(axis=1), 1e-12), fallback_effective
+        )
+        max_usage = np.where(valid_all, usage, 0.0).max(axis=1)
+        features["rem_bowl_part_timer_share"] = np.where(
+            has_alloc,
+            (shares * (usage < 0.2 * max_usage[:, None])).sum(axis=1),
+            0.0,
+        )
+        features["rem_bat_xi_known"] = self.bat_xi_known[ctx].astype(np.float64)
+        features["rem_bowl_xi_known"] = self.bowl_xi_known[ctx].astype(np.float64)
+        # --- venue physics ---
+        venue_rows = [self.venue_physics[i] for i in ctx]
+        features["venue_altitude_m"] = np.array(
+            [
+                row["venue_altitude_m"] if row["venue_altitude_m"] is not None else np.nan
+                for row in venue_rows
+            ],
+            dtype=np.float64,
+        )
+        features["venue_altitude_sqrt"] = np.array(
+            [row["venue_altitude_sqrt"] for row in venue_rows], dtype=np.float64
+        )
+        features["venue_altitude_known"] = np.array(
+            [row["venue_altitude_known"] for row in venue_rows], dtype=np.float64
+        )
+        features["venue_coord_precision"] = np.array(
+            [row["venue_coord_precision"] for row in venue_rows], dtype=object
+        )
+        # --- attributes + age ---
+        batter_hand = self.batter_hand[ctx, striker]
+        non_striker_hand = self.batter_hand[ctx, non_striker]
+        bowler_arm = self.bowler_arm[ctx, np.maximum(bowler, 0)]
+        bowler_type = self.bowler_type[ctx, np.maximum(bowler, 0)]
+        bowler_subtype = self.bowler_subtype[ctx, np.maximum(bowler, 0)]
+        features["attr_batter_batting_hand"] = batter_hand
+        features["attr_non_striker_batting_hand"] = non_striker_hand
+        features["attr_bowler_bowling_arm"] = bowler_arm
+        features["attr_bowler_bowling_type"] = bowler_type
+        features["attr_bowler_bowling_subtype"] = bowler_subtype
+        same_hand = np.full(n, np.nan)
+        known_pair = np.isin(batter_hand, ["L", "R"]) & np.isin(bowler_arm, ["L", "R"])
+        same_hand[known_pair] = (batter_hand[known_pair] == bowler_arm[known_pair]).astype(float)
+        features["attr_matchup_same_hand"] = same_hand
+        pair = np.full(n, np.nan)
+        known_lr = np.isin(batter_hand, ["L", "R"]) & np.isin(non_striker_hand, ["L", "R"])
+        pair[known_lr] = (batter_hand[known_lr] != non_striker_hand[known_lr]).astype(float)
+        features["attr_pair_left_right"] = pair
+        hand_x_type = np.full(n, "unknown", dtype=object)
+        for j in range(n):
+            if batter_hand[j] in ("L", "R") and bowler_subtype[j] != "unknown":
+                collapsed = bowler_subtype[j]
+                if bowler_type[j] == "pace":
+                    collapsed = "pace"
+                elif collapsed in ("other", "fast", "medium_fast", "medium"):
+                    collapsed = "other_spin" if bowler_type[j] == "spin" else "pace"
+                hand_x_type[j] = f"{batter_hand[j]}_{collapsed}"
+        features["attr_matchup_hand_x_type"] = hand_x_type
+        batter_age = self.batter_age[ctx, striker]
+        non_striker_age = self.batter_age[ctx, non_striker]
+        bowler_age = self.bowler_age[ctx, np.maximum(bowler, 0)]
+        for prefix, values in (
+            ("batter", batter_age),
+            ("non_striker", non_striker_age),
+            ("bowler", bowler_age),
+        ):
+            features[f"age_{prefix}_years"] = values[:, 0]
+            features[f"age_{prefix}_years_sq"] = values[:, 1]
+            features[f"age_{prefix}_known"] = values[:, 2]
         return features
 
     def assemble_encoded(
@@ -474,6 +898,14 @@ class FeatureAssembler:
             width = len(encoder.categories_[column]) + 1
             if column == "phase":
                 codes = cache["phase_codes"][phase_index]
+            elif column.startswith("attr_") or column == "venue_coord_precision":
+                # Per-row categoricals (player attributes / venue).
+                categories = encoder.categories_[column]
+                index = {category: i for i, category in enumerate(categories)}
+                codes = np.array(
+                    [index.get(str(value), len(categories)) for value in features[column]],
+                    dtype=np.int64,
+                )
             else:
                 codes = cache["context_codes"][column][ctx]
             matrix[np.arange(n_rows), offset + codes] = 1.0

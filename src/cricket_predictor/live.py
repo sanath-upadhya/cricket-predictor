@@ -1062,6 +1062,18 @@ def live_predictions(
             pool_known += int(known)
     if bowler_id not in pool:
         pool.insert(0, bowler_id)
+    # Milestone 14 XI knowledge: a full feed roster (ESPN) or a
+    # completed scorecard (11 batted) means the XI is known; a partial
+    # batted/bowled-only list (Cricbuzz/HTML) is an estimate, flag 0.
+    batting_xi_known = len(match.get("batting_order", [])) >= 11
+    bowling_xi_feed = list(pool[:11]) if len(match.get("bowling_pool", [])) >= 11 else []
+    dismissed_ids = []
+    for player in match.get("batting_order", []):
+        if player.get("batted") or player.get("dismissed"):
+            pid = mapper.player_id(player)
+            if pid and pid not in (striker_id, non_striker_id):
+                dismissed_ids.append(pid)
+    match_date = str(match.get("start_time") or "")[:10] or None
     # The simulator needs >=5 bowlers; top up from the bundle squad.
     squad = service._squad_ids(bowling_team, competition_id)  # noqa: SLF001
     for player_id in squad:
@@ -1085,6 +1097,21 @@ def live_predictions(
                     "legal_balls": int(total.get("legal_balls", 0)),
                 }
             )
+    # Milestone 14 ODI weather: fetch once here (outside the service
+    # ball/sim locks; cached per venue/local date in the provider) so
+    # next-ball, simulation, DP and the particle filter share identical
+    # conditions. Any failure -> None -> wx_available=0 median path.
+    weather = None
+    if match_format == "ODI":
+        fetch_weather = getattr(service, "odi_live_weather", None)
+        if callable(fetch_weather):
+            try:
+                weather = fetch_weather(venue_id)
+            except Exception:  # noqa: BLE001 - weather never breaks live
+                weather = None
+    weather_fields = (
+        {"_weather": weather, "_weather_source": "open-meteo-forecast"} if weather else {}
+    )
     state = {
         "competition": competition_id,
         "batting_team": batting_team,
@@ -1132,6 +1159,7 @@ def live_predictions(
     next_ball = service.next_ball(
         {
             **state,
+            **weather_fields,
             **latent_next,
             "striker_id": striker_id,
             "non_striker_id": non_striker_id,
@@ -1142,6 +1170,10 @@ def live_predictions(
             "non_striker_balls": (match.get("non_striker") or {}).get("balls_faced", 0),
             "partnership_runs": match.get("partnership", {}).get("runs", 0),
             "partnership_balls": match.get("partnership", {}).get("balls", 0),
+            "batting_order": order[:11] if batting_xi_known else [],
+            "bowling_xi": bowling_xi_feed,
+            "dismissed_batter_ids": dismissed_ids,
+            "match_date": match_date,
             "bowler_legal_balls": match["current_bowler"]["bowling_legal_balls"],
             "bowler_runs_conceded": match["current_bowler"]["bowling_runs_conceded"],
             "bowler_wickets": match["current_bowler"]["bowling_wickets"],
@@ -1194,8 +1226,11 @@ def live_predictions(
     simulation = service.simulate_innings(
         {
             **state,
+            **weather_fields,
             "batting_order": order[:11],
             "bowling_pool": pool,
+            "bowling_xi": bowling_xi_feed,
+            "match_date": match_date,
             "other_batting_order": other_order[:11],
             "other_bowling_pool": other_pool,
             "striker_id": striker_id,
@@ -1215,12 +1250,28 @@ def live_predictions(
         "next_ball": next_ball,
         "simulation": simulation,
         "conditions": conditions,
+        "weather": (
+            {
+                "available": True,
+                "source": "open-meteo-forecast",
+                "attribution": "Weather data by Open-Meteo.com (CC BY 4.0)",
+            }
+            if weather
+            else {"available": False, "source": "median"}
+        )
+        if match_format == "ODI"
+        else None,
         "mapping": {
             "striker_known": striker_known,
             "non_striker_known": non_striker_known,
             "bowler_known": bowler_known,
             "venue_known": venue_id is not None,
+            "weather_known": weather is not None,
             "batting_order_known": f"{order_known}/{len(order)}",
+            "xi_known": {
+                "batting": batting_xi_known,
+                "bowling": bool(bowling_xi_feed),
+            },
             "bowling_pool_known": f"{pool_known}/{len(pool)}",
         },
     }

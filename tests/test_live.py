@@ -40,6 +40,8 @@ class _FakeSnapshots:
         batting_team,
         bowling_team,
         competition_id="ipl",
+        batting_xi=None,
+        bowling_xi=None,
     ):
         return SnapshotBundle(
             batter={p: {} for p in batting_order},

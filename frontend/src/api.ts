@@ -41,9 +41,17 @@ export interface Metadata {
   whatif_available?: boolean;
   whatif_formats?: string[];
   formats?: string[];
+  odi_weather_enabled?: boolean;
+}
+
+export interface WeatherBlock {
+  available: boolean;
+  source: string;
+  attribution?: string;
 }
 
 export interface NextBallResult {
+  weather?: WeatherBlock;
   conditions?: ConditionsSummary | null;
   model_version: string;
   distribution: { outcome: string; probability: number }[];
@@ -88,6 +96,7 @@ export interface TestMatchResult {
 }
 
 export interface SimulateResult {
+  weather?: WeatherBlock;
   model_version: string;
   format?: string;
   test_match?: TestMatchResult;
@@ -174,6 +183,8 @@ export interface ModelReport {
     validation_window: string;
     ladder: { model: string; log_loss: number; ece: number | null }[];
     gate: string;
+    weather_gate?: string;
+    data_sources?: { name: string; licence: string; use: string }[];
     simulator_replay: Record<string, number | number[] | string>;
     particle_filter: string;
     per_competition?: {
@@ -194,6 +205,8 @@ export interface ModelReport {
     validation_window: string;
     ladder: { model: string; log_loss: number; ece: number | null }[];
     gate: string;
+    weather_gate?: string;
+    data_sources?: { name: string; licence: string; use: string }[];
     simulator_replay: Record<string, number | number[] | string>;
     particle_filter: string;
     per_competition?: {
@@ -326,6 +339,7 @@ export interface LiveFeedPayload<T> {
     next_ball?: NextBallResult;
     simulation?: SimulateResult;
     conditions?: ConditionsSummary | null;
+    weather?: WeatherBlock | null;
     mapping?: Record<string, string | boolean>;
   };
 }
@@ -466,6 +480,7 @@ export interface WhatIfResult {
     label?: string;
     note: string;
   };
+  weather?: WeatherBlock | null;
   unedited: WhatIfBranchSummary;
   edited: WhatIfBranchSummary;
   delta: {

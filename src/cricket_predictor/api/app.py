@@ -34,7 +34,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from cricket_predictor.api.bundle import BundleError
 from cricket_predictor.api.report_data import MODEL_VERSION
@@ -66,6 +66,40 @@ class InningsTotal(BaseModel):
     legal_balls: int = Field(default=0, ge=0, le=3000)
 
 
+class OdiWeatherInput(BaseModel):
+    """Optional ODI morning weather (Milestone 14; future UI use).
+
+    Keys are the 18 match-level weather columns; absent/manual requests
+    omit it and the model median-imputes with disclosure in the
+    response ``weather`` block.
+    """
+
+    values: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("values")
+    @classmethod
+    def _known_columns(cls, values: dict[str, float]) -> dict[str, float]:
+        from cricket_predictor.enrichment.weather import ODI_MATCH_WEATHER_COLUMNS
+
+        unknown = sorted(set(values) - set(ODI_MATCH_WEATHER_COLUMNS))
+        if unknown:
+            raise ValueError(f"unknown ODI weather columns: {unknown}")
+        return values
+
+
+class BatterFigures(BaseModel):
+    player_id: str
+    runs: int = Field(default=0, ge=0, le=500)
+    balls: int = Field(default=0, ge=0, le=900)
+
+
+class BowlerFigures(BaseModel):
+    player_id: str
+    legal_balls: int = Field(default=0, ge=0, le=900)
+    runs_conceded: int = Field(default=0, ge=0, le=600)
+    wickets: int = Field(default=0, ge=0, le=20)
+
+
 class NextBallRequest(BaseModel):
     competition: str = "ipl"
     batting_team: str
@@ -92,6 +126,19 @@ class NextBallRequest(BaseModel):
     bowler_wickets: int = Field(default=0, ge=0, le=20)
     innings_totals: list[InningsTotal] = Field(default_factory=list, max_length=3)
     match_legal_balls_before_innings: int | None = Field(default=None, ge=0, le=4000)
+    # Milestone 14 remaining-resource inputs; absent = estimated XI
+    # (bundle squad, xi_known flag 0), matching masked training.
+    batting_order: list[str] = Field(default_factory=list, max_length=11)
+    bowling_xi: list[str] = Field(default_factory=list, max_length=11)
+    dismissed_batter_ids: list[str] = Field(default_factory=list, max_length=10)
+    bowler_figures: list[BowlerFigures] = Field(default_factory=list, max_length=11)
+    match_date: str | None = None
+    weather: dict[str, float] | None = None
+
+    @field_validator("weather")
+    @classmethod
+    def _validate_weather(cls, values: dict[str, float] | None) -> dict[str, float] | None:
+        return OdiWeatherInput(values=values).values if values is not None else None
 
     @model_validator(mode="after")
     def _check_state(self) -> NextBallRequest:
@@ -108,19 +155,6 @@ class NextBallRequest(BaseModel):
         if self.target_runs is not None and self.score >= self.target_runs:
             raise ValueError("score has already reached the target")
         return self
-
-
-class BatterFigures(BaseModel):
-    player_id: str
-    runs: int = Field(default=0, ge=0, le=500)
-    balls: int = Field(default=0, ge=0, le=900)
-
-
-class BowlerFigures(BaseModel):
-    player_id: str
-    legal_balls: int = Field(default=0, ge=0, le=900)
-    runs_conceded: int = Field(default=0, ge=0, le=600)
-    wickets: int = Field(default=0, ge=0, le=20)
 
 
 class SimulateRequest(BaseModel):
@@ -147,7 +181,18 @@ class SimulateRequest(BaseModel):
     match_legal_balls_before_innings: int | None = Field(default=None, ge=0, le=4000)
     other_batting_order: list[str] = Field(default_factory=list, max_length=11)
     other_bowling_pool: list[str] = Field(default_factory=list, max_length=11)
+    bowling_xi: list[str] = Field(default_factory=list, max_length=11)
+    other_bowling_xi: list[str] = Field(default_factory=list, max_length=11)
+    dismissed_batter_ids: list[str] = Field(default_factory=list, max_length=10)
+    match_date: str | None = None
+    weather: dict[str, float] | None = None
     n_sims: int = Field(default=2000, ge=MIN_SIMS, le=MAX_SIMS)
+
+    @field_validator("weather")
+    @classmethod
+    def _validate_weather(cls, values: dict[str, float] | None) -> dict[str, float] | None:
+        return OdiWeatherInput(values=values).values if values is not None else None
+
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
 
     @model_validator(mode="after")

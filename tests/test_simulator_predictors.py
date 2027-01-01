@@ -64,8 +64,17 @@ def test_snapshot_columns_partition_features() -> None:
         set(MATCHUP_SNAPSHOT_COLUMNS),
         set(VENUE_TEAM_SNAPSHOT_COLUMNS),
     ]
-    assert sum(len(group) for group in groups) == len(SNAPSHOT_COLUMNS) == 67
+    # 67 pre-M14 + 34 experience/workload columns (17 per role).
+    assert sum(len(group) for group in groups) == len(SNAPSHOT_COLUMNS) == 101
     assert set(SNAPSHOT_COLUMNS) <= set(FEATURE_COLUMNS)
+    # Remaining-resource/venue/attribute/age columns are assembled
+    # per state, never snapshot columns.
+    assert not any(
+        column.startswith(("rem_", "venue_altitude", "attr_", "age_"))
+        for column in SNAPSHOT_COLUMNS
+    )
+    assert sum(c.startswith("exp_batter_") for c in BATTER_SNAPSHOT_COLUMNS) == 17
+    assert sum(c.startswith("exp_bowler_") for c in BOWLER_SNAPSHOT_COLUMNS) == 17
 
 
 def test_assembler_hand_built_state() -> None:

@@ -37,6 +37,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -54,6 +56,7 @@ from cricket_predictor.logs import log_event
 logger = logging.getLogger("cricket_predictor.enrichment")
 
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 NASA_POWER_HOURLY_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
 SOURCES = ("open-meteo", "nasa-power")
 
@@ -233,6 +236,7 @@ def _http_get_json(
     opener: Callable[..., object] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     max_retries: int = 3,
+    timeout: float = 120,
 ) -> dict:
     """GET JSON with bounded retry/backoff; long 429s stop the fetch."""
     open_url = opener or urllib.request.urlopen
@@ -254,7 +258,7 @@ def _http_get_json(
             url, headers={"User-Agent": "cricket-predictor/0.1 (research; weather ablation)"}
         )
         try:
-            with open_url(request, timeout=120) as response:  # noqa: S310 - fixed API hosts
+            with open_url(request, timeout=timeout) as response:  # noqa: S310 - fixed API hosts
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
             if error.code == 429:
@@ -740,3 +744,352 @@ def attach_test_weather_features(
         (pl.col("wx_day_cloud_morning_pct") * new_ball).alias("wx_day_cloud_x_new_ball"),
         (pl.col("wx_day_dew_spread_morning_c") * new_ball).alias("wx_day_dew_spread_x_new_ball"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Milestone 14: men's ODI/List A weather features (production).
+#
+# Exact feature spec of the predeclared ODI weather ablation
+# (artifacts/odi-weather-ablation/PROTOCOL.md, gate passed 2026-12-29:
+# 2025 log loss 1.3023 -> 1.3013, match-bootstrap CI [-0.0014, -0.0005]).
+# Assumed 11:00 local start anchor; early (04:00-07:00) and morning
+# (07:00-11:00) means, humidity rise / dew-spread trend, precipitation
+# sums over the 6/24/72 hours before the anchor, morning wind-direction
+# sin/cos, plus second-innings interactions of morning humidity and dew
+# spread. No post-anchor hours are used, so in live serving these come
+# from morning observations / short-lead forecast (see the forecast
+# provider below). ``wx_available`` is shared with the Test weather spec;
+# every other column name is disjoint, and the serving assembler resolves
+# ``wx_available`` by match format.
+# ---------------------------------------------------------------------------
+
+ODI_ANCHOR_HOUR = 11
+
+ODI_MATCH_WEATHER_COLUMNS: tuple[str, ...] = (
+    "wx_available",
+    "wx_temp_early_c",
+    "wx_temp_morning_c",
+    "wx_temp_morning_max_c",
+    "wx_humidity_early_pct",
+    "wx_humidity_morning_pct",
+    "wx_humidity_rise_pct",
+    "wx_dew_point_morning_c",
+    "wx_dew_spread_morning_c",
+    "wx_dew_spread_trend_c",
+    "wx_precip_prev_6h_mm",
+    "wx_precip_prev_24h_mm",
+    "wx_precip_prev_72h_mm",
+    "wx_cloud_morning_pct",
+    "wx_pressure_morning_hpa",
+    "wx_wind_speed_morning_ms",
+    "wx_wind_dir_sin",
+    "wx_wind_dir_cos",
+)
+
+# Per-delivery columns: match weather plus second-innings interactions
+# (dew under lights is primarily a chase phenomenon).
+ODI_WEATHER_FEATURE_COLUMNS: tuple[str, ...] = ODI_MATCH_WEATHER_COLUMNS + (
+    "wx_humidity_x_innings2",
+    "wx_dew_spread_x_innings2",
+)
+
+
+def build_odi_match_weather(
+    matches: pl.DataFrame,
+    hourly: pl.DataFrame,
+    venues: pl.DataFrame,
+    max_match_date: date = date(2025, 12, 31),
+) -> pl.DataFrame:
+    """One ODI weather feature row per match (up to the 2025 cutoff).
+
+    All aggregates use local hours before the assumed 11:00 start anchor
+    (early 04:00-07:00, morning 07:00-11:00); precipitation sums cover
+    the 6/24/72 hours before the anchor. Matches with no hourly coverage
+    (or an unknown venue) get ``wx_available = 0`` and nulls; the model
+    encoder imputes train medians, exactly the training-time missing
+    path live serving falls back to.
+    """
+    venue_by_id = {row["venue_id"]: row for row in venues.iter_rows(named=True)}
+    hourly_by_venue: dict[str, tuple[np.ndarray, dict[str, np.ndarray]]] = {}
+    for (venue_id,), group in hourly.group_by(["venue_id"], maintain_order=True):
+        group = group.sort("timestamp_utc")
+        stamps = group["timestamp_utc"].to_numpy().astype("datetime64[us]")
+        columns = {
+            column: group[column].to_numpy().astype(np.float64) for column in HOURLY_COLUMNS[2:]
+        }
+        hourly_by_venue[venue_id] = (stamps, columns)
+
+    eligible = matches.filter(pl.col("match_date") <= max_match_date).sort(
+        ["match_date", "match_id"]
+    )
+    rows: list[dict] = []
+    for match in eligible.iter_rows(named=True):
+        row: dict = {"match_id": match["match_id"], "venue_id": match["venue_id"]}
+        for column in ODI_MATCH_WEATHER_COLUMNS:
+            row[column] = None
+        row["wx_available"] = 0.0
+        venue = venue_by_id.get(match["venue_id"])
+        entry = hourly_by_venue.get(match["venue_id"])
+        if venue is not None and entry is not None:
+            stamps, columns = entry
+            timezone = ZoneInfo(venue["timezone"])
+            anchor_local = datetime(
+                match["match_date"].year,
+                match["match_date"].month,
+                match["match_date"].day,
+                ODI_ANCHOR_HOUR,
+                0,
+                tzinfo=timezone,
+            )
+            anchor_np = np.datetime64(anchor_local.astimezone(UTC).replace(tzinfo=None), "us")
+            day_start_utc = np.datetime64(
+                anchor_local.replace(hour=0, minute=0).astimezone(UTC).replace(tzinfo=None),
+                "us",
+            )
+            day_mask = (stamps >= day_start_utc) & (stamps < anchor_np)
+            if day_mask.any():
+                local_hours = (
+                    (stamps[day_mask] - day_start_utc).astype("timedelta64[h]").astype(int)
+                )
+                temp = columns["temperature_c"][day_mask]
+                humidity = columns["relative_humidity_pct"][day_mask]
+                dew = columns["dew_point_c"][day_mask]
+                spread = temp - dew
+                wind_dir = np.deg2rad(columns["wind_direction_deg"][day_mask])
+                morning = (local_hours >= 7) & (local_hours < 11)
+                row.update(
+                    {
+                        "wx_available": 1.0,
+                        "wx_temp_early_c": _window_mean(local_hours, temp, 4, 7),
+                        "wx_temp_morning_c": _window_mean(local_hours, temp, 7, 11),
+                        # Max over the pre-anchor local day, as in the
+                        # ablation definition (name kept for parity).
+                        "wx_temp_morning_max_c": (
+                            float(np.nanmax(temp)) if not np.all(np.isnan(temp)) else None
+                        ),
+                        "wx_humidity_early_pct": _window_mean(local_hours, humidity, 4, 7),
+                        "wx_humidity_morning_pct": _window_mean(local_hours, humidity, 7, 11),
+                        "wx_dew_point_morning_c": _window_mean(local_hours, dew, 7, 11),
+                        "wx_dew_spread_morning_c": _window_mean(local_hours, spread, 7, 11),
+                        "wx_cloud_morning_pct": _window_mean(
+                            local_hours, columns["cloud_cover_pct"][day_mask], 7, 11
+                        ),
+                        "wx_pressure_morning_hpa": _window_mean(
+                            local_hours, columns["pressure_hpa"][day_mask], 7, 11
+                        ),
+                        "wx_wind_speed_morning_ms": _window_mean(
+                            local_hours, columns["wind_speed_ms"][day_mask], 7, 11
+                        ),
+                    }
+                )
+                if row["wx_humidity_morning_pct"] is not None and (
+                    row["wx_humidity_early_pct"] is not None
+                ):
+                    row["wx_humidity_rise_pct"] = (
+                        row["wx_humidity_morning_pct"] - row["wx_humidity_early_pct"]
+                    )
+                early_spread = _window_mean(local_hours, spread, 4, 7)
+                if row["wx_dew_spread_morning_c"] is not None and early_spread is not None:
+                    row["wx_dew_spread_trend_c"] = row["wx_dew_spread_morning_c"] - early_spread
+                if morning.any() and not np.all(np.isnan(wind_dir[morning])):
+                    row["wx_wind_dir_sin"] = float(np.nanmean(np.sin(wind_dir[morning])))
+                    row["wx_wind_dir_cos"] = float(np.nanmean(np.cos(wind_dir[morning])))
+                precip = columns["precipitation_mm"]
+                for label, hours_back in (("6h", 6), ("24h", 24), ("72h", 72)):
+                    start_np = anchor_np - np.timedelta64(hours_back, "h")
+                    mask = (stamps >= start_np) & (stamps < anchor_np)
+                    values = precip[mask]
+                    row[f"wx_precip_prev_{label}_mm"] = (
+                        float(np.nansum(values)) if mask.any() else None
+                    )
+        rows.append(row)
+
+    schema = {"match_id": pl.String, "venue_id": pl.String}
+    schema.update({column: pl.Float64 for column in ODI_MATCH_WEATHER_COLUMNS})
+    return pl.DataFrame(rows, schema=schema)
+
+
+def attach_odi_weather_features(
+    features: pl.DataFrame | pl.LazyFrame, match_weather: pl.DataFrame
+) -> pl.DataFrame | pl.LazyFrame:
+    """Join ODI match weather onto delivery rows + innings interactions.
+
+    Rows whose match has no weather row (e.g. sealed 2026 rows if a
+    caller passes them) get null weather features and ``wx_available``
+    0; training code filters those seasons out before this point.
+    """
+    right = match_weather.drop("venue_id") if "venue_id" in match_weather.columns else match_weather
+    if isinstance(features, pl.LazyFrame):
+        right = right.lazy()
+    joined = features.join(right, on="match_id", how="left").with_columns(
+        pl.col("wx_available").fill_null(0.0)
+    )
+    second = (pl.col("innings_number") >= 2).cast(pl.Float64)
+    return joined.with_columns(
+        (pl.col("wx_humidity_morning_pct") * second).alias("wx_humidity_x_innings2"),
+        (pl.col("wx_dew_spread_morning_c") * second).alias("wx_dew_spread_x_innings2"),
+    )
+
+
+def odi_weather_enabled() -> bool:
+    """Kill switch: ``CRICKET_ODI_WEATHER=0`` disables live forecast fetch."""
+    return os.environ.get("CRICKET_ODI_WEATHER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def odi_forecast_url(venue: dict) -> str:
+    """Open-Meteo forecast URL for one venue (CC BY 4.0, keyless).
+
+    ``past_days=5`` covers the 72h precipitation window even when the
+    match started yesterday local; ``forecast_days=2`` covers a match
+    whose local date is tomorrow UTC-side. Only hours at/before the
+    11:00 local anchor enter the features (builder construction), so
+    post-anchor forecast hours are fetched but discarded.
+    """
+    params = {
+        "latitude": venue["latitude"],
+        "longitude": venue["longitude"],
+        "hourly": _OPEN_METEO_HOURLY,
+        "wind_speed_unit": "ms",
+        "timezone": venue["timezone"],
+        "past_days": 5,
+        "forecast_days": 2,
+    }
+    return f"{OPEN_METEO_FORECAST_URL}?{urllib.parse.urlencode(params)}"
+
+
+def fetch_odi_forecast_weather(
+    venue: dict,
+    match_date: date,
+    *,
+    opener: Callable[..., object] | None = None,
+    timeout: float = 3.0,
+) -> dict[str, float] | None:
+    """Morning weather features for a live ODI, or None on any failure.
+
+    3s timeout, no retries in the request path: any error, rate limit,
+    malformed payload or missing coverage returns None and serving
+    falls back to ``wx_available=0`` + train-median imputation (the
+    exact training-time missing path). Never raises.
+    """
+    try:
+        payload = _http_get_json(
+            odi_forecast_url(venue),
+            "open-meteo-forecast",
+            opener=opener,
+            max_retries=0,
+            timeout=timeout,
+        )
+        hourly = parse_open_meteo(payload, venue)
+        matches = pl.DataFrame(
+            {
+                "match_id": ["live"],
+                "venue_id": [venue["venue_id"]],
+                "match_date": [match_date],
+            }
+        )
+        venues = pl.DataFrame(
+            {
+                "venue_id": [venue["venue_id"]],
+                "venue_name": [venue.get("venue_name") or venue.get("name") or ""],
+                "city": [venue.get("city") or ""],
+                "latitude": [float(venue["latitude"])],
+                "longitude": [float(venue["longitude"])],
+                "timezone": [venue["timezone"]],
+            }
+        )
+        # Live serving is not the sealed training set: the anchor date
+        # is the match's venue-local date, passed explicitly.
+        built = build_odi_match_weather(matches, hourly, venues, max_match_date=match_date)
+        if built.height != 1 or float(built["wx_available"][0]) <= 0:
+            return None
+        row = built.to_dicts()[0]
+        weather = {
+            column: float(row[column])
+            for column in ODI_MATCH_WEATHER_COLUMNS
+            if row[column] is not None and math.isfinite(float(row[column]))
+        }
+        if weather.get("wx_available", 0.0) <= 0:
+            return None
+        return weather
+    except Exception:  # noqa: BLE001 - weather must never break a prediction
+        return None
+
+
+class OdiWeatherProvider:
+    """Cached live ODI forecast weather per (venue, venue-local date).
+
+    Successes are cached until venue-local midnight + 6h so conditions
+    cannot drift mid-match as forecasts update (the particle-filter
+    posterior and prediction caches assume a fixed base model);
+    failures are negative-cached for 10 minutes. Capacity 64, per-key
+    locks so concurrent live polls fetch once. The fetch itself happens
+    outside any prediction lock (callers invoke ``get`` before taking
+    ball/sim locks). ``CRICKET_ODI_WEATHER=0`` disables fetching.
+    """
+
+    def __init__(
+        self,
+        venues: dict[str, dict],
+        *,
+        opener: Callable[..., object] | None = None,
+        timeout: float = 3.0,
+        capacity: int = 64,
+        negative_ttl_seconds: float = 600.0,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._venues = venues
+        self._opener = opener
+        self._timeout = timeout
+        self._capacity = capacity
+        self._negative_ttl = negative_ttl_seconds
+        self._now = now or (lambda: datetime.now(UTC))
+        self._cache: dict[tuple[str, date], tuple[dict[str, float] | None, datetime]] = {}
+        self._order: list[tuple[str, date]] = []
+        self._locks: dict[tuple[str, date], threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def get(self, venue_id: str | None) -> dict[str, float] | None:
+        """Weather dict for a venue today (venue-local), or None."""
+        if not venue_id or not odi_weather_enabled():
+            return None
+        venue = self._venues.get(venue_id)
+        if venue is None:
+            return None
+        try:
+            timezone = ZoneInfo(venue["timezone"])
+        except Exception:  # noqa: BLE001 - unknown venue data -> median path
+            return None
+        local_now = self._now().astimezone(timezone)
+        key = (venue_id, local_now.date())
+        with self._guard:
+            lock = self._locks.setdefault(key, threading.Lock())
+        with lock:
+            now_utc = self._now()
+            with self._guard:
+                cached = self._cache.get(key)
+                if cached is not None and cached[1] > now_utc:
+                    return dict(cached[0]) if cached[0] is not None else None
+            weather = fetch_odi_forecast_weather(
+                venue, key[1], opener=self._opener, timeout=self._timeout
+            )
+            if weather is not None:
+                local_midnight = (local_now + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                expiry = (local_midnight + timedelta(hours=6)).astimezone(UTC)
+            else:
+                expiry = now_utc + timedelta(seconds=self._negative_ttl)
+            with self._guard:
+                if key not in self._cache:
+                    self._order.append(key)
+                self._cache[key] = (weather, expiry)
+                while len(self._order) > self._capacity:
+                    oldest = self._order.pop(0)
+                    self._cache.pop(oldest, None)
+                    self._locks.pop(oldest, None)
+            return dict(weather) if weather is not None else None

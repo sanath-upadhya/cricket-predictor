@@ -71,6 +71,41 @@ _OUTCOME_RUNS = {
 }
 
 
+def _sanitised_weather(raw: Any) -> dict[str, float] | None:
+    """Validated ODI weather dict from a request, or None (median path)."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    from cricket_predictor.enrichment.weather import ODI_MATCH_WEATHER_COLUMNS
+
+    weather: dict[str, float] = {}
+    for column in ODI_MATCH_WEATHER_COLUMNS:
+        value = raw.get(column)
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        weather[column] = number
+    if weather.get("wx_available", 1.0) <= 0 or len(weather) < 2:
+        return None
+    weather.setdefault("wx_available", 1.0)
+    return weather
+
+
+def _weather_block(weather: dict[str, float] | None, source: str | None) -> dict[str, Any]:
+    """Data-driven weather disclosure for ODI responses."""
+    if weather:
+        return {
+            "available": True,
+            "source": source or "supplied",
+            "attribution": "Weather data by Open-Meteo.com (CC BY 4.0)",
+        }
+    return {"available": False, "source": "median"}
+
+
 def _cache_key(payload: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -105,7 +140,16 @@ class SerializedSnapshots:
     v3 venue/team split by competition context.
     """
 
-    def __init__(self, bundle_dir: Path) -> None:
+    def __init__(
+        self,
+        bundle_dir: Path,
+        player_attributes: dict[str, Any] | None = None,
+        venue_physics: dict[str, Any] | None = None,
+    ) -> None:
+        # Milestone 14 reference tables from bundle metadata; absent
+        # on old bundles -> unknown attributes/altitude.
+        self._player_attributes = player_attributes or {}
+        self._venue_physics = venue_physics or {}
         state_dir = bundle_dir
         if not (state_dir / "snapshots_index.json").is_file():
             state_dir = bundle_dir / "state"
@@ -166,6 +210,8 @@ class SerializedSnapshots:
         batting_team,
         bowling_team,
         competition_id: str = "ipl",
+        batting_xi=None,
+        bowling_xi=None,
     ):
         if self._venue_team is not None:
             venue_team = self._row(
@@ -178,15 +224,34 @@ class SerializedSnapshots:
                 **self._row(self._team_batting, (competition_id, batting_team)),
                 **self._row(self._team_bowling, (competition_id, bowling_team)),
             }
+        from cricket_predictor.features.reference import venue_physics_features
+
+        batter_ids = list(dict.fromkeys([*batting_order, *(batting_xi or ())]))
+        bowler_ids = list(dict.fromkeys([*bowling_pool, *(bowling_xi or ())]))
+        # Venue physics table in bundle metadata is venue_id ->
+        # {altitude_m, coordinate_precision}; convert to feature dict.
+        physics_entry = self._venue_physics.get(venue_id or "")
+        if physics_entry is not None and "venue_altitude_known" not in physics_entry:
+            physics = venue_physics_features(venue_id, {venue_id: physics_entry})
+        else:
+            physics = physics_entry or venue_physics_features(venue_id, {})
         return SnapshotBundle(
-            batter={p: self._row(self._batter, p) for p in batting_order},
-            bowler={p: self._row(self._bowler, p) for p in bowling_pool},
+            batter={p: self._row(self._batter, p) for p in batter_ids},
+            bowler={p: self._row(self._bowler, p) for p in bowler_ids},
             matchup={
                 (b, w): self._row(self._matchup, (b, w))
                 for b in batting_order
                 for w in bowling_pool
             },
             venue_team=venue_team,
+            prior_batter=self._row(self._batter, self._unknown),
+            prior_bowler=self._row(self._bowler, self._unknown),
+            player_attributes={
+                pid: self._player_attributes[pid]
+                for pid in dict.fromkeys([*batter_ids, *bowler_ids])
+                if pid in self._player_attributes
+            },
+            venue_physics=physics,
         )
 
 
@@ -271,6 +336,18 @@ class PredictorService:
         for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ.setdefault(var, str(threads))
 
+        if metadata is None and predictor is None:
+            metadata = json.loads((self.bundle_dir / "data" / "metadata.json").read_text())
+        self._reference_attributes = (metadata or {}).get("player_attributes") or {}
+        self._reference_venue_physics = (metadata or {}).get("venue_physics") or {}
+
+        def _snapshots(path: Path) -> SerializedSnapshots:
+            return SerializedSnapshots(
+                path,
+                player_attributes=self._reference_attributes,
+                venue_physics=self._reference_venue_physics,
+            )
+
         # Routes: "pooled" (T20, v3+), optionally "ipl" (dual design or
         # v2), and for v5 "odi_pooled" (+ "odi_only" if the ODI gate
         # failed). Each route carries its format for context building.
@@ -279,7 +356,7 @@ class PredictorService:
             self._routes["pooled"] = {"sim": predictor, "ball": predictor, "format": "T20"}
             if snapshot_provider is not None:
                 self._routes["pooled"]["snapshots"] = snapshot_provider
-        elif self.manifest.get("bundle_format_version", 2) in (3, 4, 5, 6):
+        elif self.manifest.get("bundle_format_version", 2) in (3, 4, 5, 6, 7):
             pooled = _load_predictor(self.bundle_dir / "models" / "pooled", threads)
             self._routes["pooled"] = {
                 "format": "T20",
@@ -291,7 +368,7 @@ class PredictorService:
                     pooled.vocabs,
                     chunk_size=pooled.chunk_size,
                 ),
-                "snapshots": SerializedSnapshots(self.bundle_dir / "state" / "pooled"),
+                "snapshots": _snapshots(self.bundle_dir / "state" / "pooled"),
             }
             if self.manifest.get("dual_bundle"):
                 ipl = _load_predictor(self.bundle_dir / "models" / "ipl", threads)
@@ -305,7 +382,7 @@ class PredictorService:
                         ipl.vocabs,
                         chunk_size=ipl.chunk_size,
                     ),
-                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / "ipl"),
+                    "snapshots": _snapshots(self.bundle_dir / "state" / "ipl"),
                 }
         else:
             legacy = _load_predictor(self.bundle_dir / "model", threads)
@@ -319,9 +396,9 @@ class PredictorService:
                     legacy.vocabs,
                     chunk_size=legacy.chunk_size,
                 ),
-                "snapshots": SerializedSnapshots(self.bundle_dir),
+                "snapshots": _snapshots(self.bundle_dir),
             }
-        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6):
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6, 7):
             for route_name in ("odi_pooled", "odi_only"):
                 if route_name == "odi_only" and not self.manifest.get("odi_dual_bundle"):
                     continue
@@ -336,9 +413,9 @@ class PredictorService:
                         odi_predictor.vocabs,
                         chunk_size=odi_predictor.chunk_size,
                     ),
-                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / route_name),
+                    "snapshots": _snapshots(self.bundle_dir / "state" / route_name),
                 }
-        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (6, 7):
             for route_name in ("test_pooled", "test_only"):
                 if route_name == "test_only" and not self.manifest.get("test_dual_bundle"):
                     continue
@@ -353,7 +430,7 @@ class PredictorService:
                         test_predictor.vocabs,
                         chunk_size=test_predictor.chunk_size,
                     ),
-                    "snapshots": SerializedSnapshots(self.bundle_dir / "state" / route_name),
+                    "snapshots": _snapshots(self.bundle_dir / "state" / route_name),
                 }
         default_route = "pooled" if "pooled" in self._routes else "ipl"
         self.sim_predictor = self._routes[default_route]["sim"]
@@ -363,15 +440,15 @@ class PredictorService:
         if event_table is None:
             event_table = _load_event_table(self.bundle_dir)
         self.event_tables: dict[str, EventTable] = {"T20": event_table}
-        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6):
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (5, 6, 7):
             self.event_tables["ODI"] = _load_event_table(self.bundle_dir, "event_table_odi.npz")
-        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (6, 7):
             self.event_tables["TEST"] = _load_event_table(self.bundle_dir, "event_table_test.npz")
         # Multi-day simulator calibration (time budget + follow-on
         # rates) ships in the v6 bundle; absent on older bundles.
         self.test_time_budgets: dict[int, Any] = {}
         self.test_follow_on_rates: dict[str, float] | None = None
-        if predictor is None and self.manifest.get("bundle_format_version", 2) == 6:
+        if predictor is None and self.manifest.get("bundle_format_version", 2) in (6, 7):
             from cricket_predictor.simulator.test_match import TimeBudget
 
             budget_path = self.bundle_dir / "state" / "test_time_budget.npz"
@@ -440,6 +517,17 @@ class PredictorService:
         self.metadata.setdefault(
             "formats", sorted({r.get("format", "T20") for r in self._routes.values()})
         )
+        # Milestone 14 ODI weather: live forecast provider over the
+        # bundle's venue reference. Inert on bundles without weather
+        # enabled / without data/venues_odi.json (median path).
+        self.odi_weather_enabled = bool(self.manifest.get("odi_weather_enabled"))
+        self.metadata["odi_weather_enabled"] = self.odi_weather_enabled
+        self._odi_weather_provider = None
+        venues_path = self.bundle_dir / "data" / "venues_odi.json"
+        if predictor is None and self.odi_weather_enabled and venues_path.is_file():
+            from cricket_predictor.enrichment.weather import OdiWeatherProvider
+
+            self._odi_weather_provider = OdiWeatherProvider(json.loads(venues_path.read_text()))
         self._whatif_cache = _BoundedCache(32)
 
         self._ball_lock = threading.Lock()
@@ -506,6 +594,18 @@ class PredictorService:
         from cricket_predictor.competitions import format_of
 
         return format_of(competition)
+
+    def odi_live_weather(self, venue_id: str | None) -> dict[str, float] | None:
+        """Live ODI morning weather for a venue, or None (median path).
+
+        Fetches (cached) outside the ball/sim locks; callers attach the
+        result as ``_weather`` so next-ball, simulation, DP and the
+        particle filter all see identical conditions, and cache keys
+        (which hash the full request) cannot cross weather states.
+        """
+        if self._odi_weather_provider is None:
+            return None
+        return self._odi_weather_provider.get(venue_id)
 
     def _route(self, competition: str) -> dict[str, Any]:
         if competition not in self.supported_competitions:
@@ -580,6 +680,14 @@ class PredictorService:
         innings_overs: float | None = None,
         innings_totals: tuple[dict[str, Any], ...] = (),
         match_legal_balls_before_innings: int = 0,
+        batting_xi: list[str] | None = None,
+        bowling_xi: list[str] | None = None,
+        batting_xi_known: bool = True,
+        bowling_xi_known: bool = True,
+        appeared_batter_ids: tuple[str, ...] | None = None,
+        bowler_legal_balls_xi: tuple[tuple[str, int], ...] = (),
+        match_date: str | None = None,
+        weather: dict[str, float] | None = None,
     ) -> InningsContext:
         route = self._route(competition)
         provider = route.get("snapshots") or self.snapshot_provider
@@ -590,6 +698,8 @@ class PredictorService:
             batting_team,
             bowling_team,
             competition_id=competition,
+            batting_xi=batting_xi,
+            bowling_xi=bowling_xi,
         )
         from cricket_predictor.competitions import (
             FORMAT_MAX_BOWLER_OVERS,
@@ -630,7 +740,18 @@ class PredictorService:
             scheduled_days=scheduled_days,
             innings_totals=tuple(innings_totals),
             match_legal_balls_before_innings=match_legal_balls_before_innings,
+            batting_xi=tuple(batting_xi[:11]) if batting_xi else None,
+            bowling_xi=tuple(bowling_xi[:11]) if bowling_xi else None,
+            batting_xi_known=batting_xi_known,
+            bowling_xi_known=bowling_xi_known,
+            appeared_batter_ids=appeared_batter_ids,
+            bowler_legal_balls_xi=bowler_legal_balls_xi,
+            # Age features are as of the snapshot date unless the
+            # caller supplies the actual match date (live/what-if).
+            match_date=match_date or SNAPSHOT_AS_OF.isoformat(),
             snapshot=bundle,
+            # ODI route only: weather columns exist only in that encoder.
+            weather=weather if match_format == "ODI" else None,
         )
 
     def _order_with(
@@ -668,13 +789,46 @@ class PredictorService:
             return cached
         competition = request.get("competition") or "ipl"
         route = self._route(competition)
-        batting_order = self._order_with(
-            request["batting_team"],
-            [request["striker_id"], request["non_striker_id"]],
-            competition=competition,
-        )
+        supplied_order = list(request.get("batting_order") or [])
+        if supplied_order:
+            batting_order = self._order_with(
+                request["batting_team"], supplied_order, competition=competition
+            )
+            batting_xi = batting_order
+            batting_xi_known = len(supplied_order) >= 11
+        else:
+            batting_order = self._order_with(
+                request["batting_team"],
+                [request["striker_id"], request["non_striker_id"]],
+                competition=competition,
+            )
+            # Estimated XI: bundle squad (last-seen XI), flag 0, exactly
+            # the builder's masked-training fallback.
+            batting_xi = self._squad_ids(request["batting_team"], competition)[:11] or batting_order
+            batting_xi_known = False
         bowling_pool = self._pool_with(
             request["bowling_team"], [request["bowler_id"]], competition=competition
+        )
+        supplied_bowling_xi = list(request.get("bowling_xi") or [])
+        if supplied_bowling_xi:
+            bowling_xi = supplied_bowling_xi[:11]
+            bowling_xi_known = len(supplied_bowling_xi) >= 11
+        else:
+            bowling_xi = self._squad_ids(request["bowling_team"], competition)[:11] or bowling_pool
+            bowling_xi_known = False
+        dismissed = list(request.get("dismissed_batter_ids") or [])
+        appeared = tuple(
+            dict.fromkeys([request["striker_id"], request["non_striker_id"], *dismissed])
+        )
+        striker_pos = (
+            batting_order.index(request["striker_id"])
+            if request["striker_id"] in batting_order
+            else 0
+        )
+        non_striker_pos = (
+            batting_order.index(request["non_striker_id"])
+            if request["non_striker_id"] in batting_order
+            else 1
         )
         legal_balls = request["over"] * 6 + request["ball_in_over"]
         from cricket_predictor.competitions import FORMAT_OVERS
@@ -703,20 +857,34 @@ class PredictorService:
                 request.get("match_legal_balls_before_innings")
                 or sum(int(t.get("legal_balls", 0)) for t in innings_totals)
             ),
+            batting_xi=batting_xi,
+            bowling_xi=bowling_xi,
+            batting_xi_known=batting_xi_known,
+            bowling_xi_known=bowling_xi_known,
+            appeared_batter_ids=appeared,
+            bowler_legal_balls_xi=tuple(
+                (entry["player_id"], int(entry.get("legal_balls", 0)))
+                for entry in request.get("bowler_figures", [])
+            ),
+            match_date=request.get("match_date"),
+            weather=_sanitised_weather(request.get("_weather") or request.get("weather")),
         )
         initial = InitialState(
             score=request["score"],
             wickets=request["wickets"],
             legal_balls=legal_balls,
-            striker_pos=0,
-            non_striker_pos=1,
-            next_batter_pos=min(2 + request["wickets"], 10),
+            striker_pos=striker_pos,
+            non_striker_pos=non_striker_pos,
+            next_batter_pos=min(
+                max(striker_pos, non_striker_pos) + 1 if supplied_order else 2 + request["wickets"],
+                10,
+            ),
             batter_figures={
-                0: {
+                striker_pos: {
                     "balls": request.get("striker_balls", 0),
                     "runs": request.get("striker_runs", 0),
                 },
-                1: {
+                non_striker_pos: {
                     "balls": request.get("non_striker_balls", 0),
                     "runs": request.get("non_striker_runs", 0),
                 },
@@ -804,6 +972,11 @@ class PredictorService:
             "warnings": warnings,
             "state": {k: v for k, v in request.items() if not k.startswith("_")},
         }
+        if route.get("format") == "ODI":
+            result["weather"] = _weather_block(
+                _sanitised_weather(request.get("_weather") or request.get("weather")),
+                request.get("_weather_source"),
+            )
         if latent_factors:
             result["conditions"] = request.get("_latent_summary")
             result["static_distribution"] = [
@@ -920,6 +1093,7 @@ class PredictorService:
                 request["current_bowler_id"] if over == request["over"] else None
                 for over in range(scheduled)
             )
+        supplied_bowling_xi = list(request.get("bowling_xi") or [])
         context = self._context(
             competition=competition,
             batting_team=request["batting_team"],
@@ -931,6 +1105,21 @@ class PredictorService:
             target_runs=request.get("target_runs"),
             bowling_plan=plan,
             innings_overs=request.get("innings_overs"),
+            batting_xi=batting_order,
+            # Caller order is the XI when supplied in full; padded
+            # orders are estimates. Bowling XI defaults to the bundle
+            # squad estimate unless supplied (pool is only the attack).
+            batting_xi_known=len(request["batting_order"]) >= 11,
+            bowling_xi=supplied_bowling_xi[:11]
+            or self._squad_ids(request["bowling_team"], competition)[:11]
+            or bowling_pool,
+            bowling_xi_known=len(supplied_bowling_xi) >= 11,
+            bowler_legal_balls_xi=tuple(
+                (entry["player_id"], int(entry.get("legal_balls", 0)))
+                for entry in request.get("bowler_figures", [])
+            ),
+            match_date=request.get("match_date"),
+            weather=_sanitised_weather(request.get("_weather") or request.get("weather")),
         )
         striker_id = request.get("striker_id") or batting_order[0]
         non_striker_id = request.get("non_striker_id") or batting_order[1]
@@ -1081,6 +1270,11 @@ class PredictorService:
             ],
             "state": {k: v for k, v in request.items() if not k.startswith("_")},
         }
+        if route.get("format") == "ODI":
+            response["weather"] = _weather_block(
+                _sanitised_weather(request.get("_weather") or request.get("weather")),
+                request.get("_weather_source"),
+            )
         if latent_factors:
             response["conditions"] = request.get("_latent_summary")
         self._sim_cache.put(key, response)
@@ -1137,6 +1331,20 @@ class PredictorService:
             team_names = (batting_team, bowling_team)
         orders_by_team = {batting_team: tuple(batting_order), bowling_team: tuple(other_order)}
         pools_by_team = {bowling_team: tuple(bowling_pool), batting_team: tuple(other_pool)}
+        # XI knowledge: supplied full order/XI = known; squad padding
+        # (other team not supplied) = estimate, flag 0.
+        xi_by_team = {
+            batting_team: tuple(
+                (list(request.get("other_bowling_xi") or []) or batting_order)[:11]
+            ),
+            bowling_team: tuple((list(request.get("bowling_xi") or []) or other_order)[:11]),
+        }
+        known_by_team = {
+            batting_team: len(request.get("batting_order") or []) >= 11
+            or len(request.get("other_bowling_xi") or []) >= 11,
+            bowling_team: len(request.get("other_batting_order") or []) >= 11
+            or len(request.get("bowling_xi") or []) >= 11,
+        }
         provider = route.get("snapshots") or self.snapshot_provider
         snapshots = []
         for team in team_names:
@@ -1149,6 +1357,8 @@ class PredictorService:
                     team,
                     other,
                     competition_id=competition,
+                    batting_xi=list(xi_by_team[team]),
+                    bowling_xi=list(xi_by_team[other]),
                 )
             )
         from cricket_predictor.competitions import rules_version_for
@@ -1163,6 +1373,10 @@ class PredictorService:
             toss_decision=request.get("toss_decision"),
             scheduled_days=scheduled_days_of(competition) or 5,
             snapshots=(snapshots[0], snapshots[1]),
+            batting_xis=(xi_by_team[team_names[0]], xi_by_team[team_names[1]]),
+            bowling_xis=(xi_by_team[team_names[0]], xi_by_team[team_names[1]]),
+            xi_known=(known_by_team[team_names[0]], known_by_team[team_names[1]]),
+            match_date=request.get("match_date") or SNAPSHOT_AS_OF.isoformat(),
         )
         innings_number = int(request.get("innings_number", 1))
         if len(totals_in) != innings_number - 1:
@@ -1361,6 +1575,11 @@ class PredictorService:
             },
             "state": {k: v for k, v in request.items() if not k.startswith("_")},
         }
+        if route.get("format") == "ODI":
+            response["weather"] = _weather_block(
+                _sanitised_weather(request.get("_weather") or request.get("weather")),
+                request.get("_weather_source"),
+            )
         if latent_factors:
             response["conditions"] = request.get("_latent_summary")
         return response
