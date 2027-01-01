@@ -42,10 +42,16 @@ logger = logging.getLogger("cricket_predictor.simulator")
 
 # Outcome order: 0, 1, 2, 3, 4, 5, 6, wicket, wide, no_ball.
 FACTOR_NAMES = ("scoring", "wicket")
+# Milestone 14 refit against the shipped 5-seed T20 ensemble: loadings
+# fitted on 2024 only, scales 0.04/0.12/0.01 selected by 2024 replay.
+# 2025 gate passed: log loss 1.565368 -> 1.565219 (diff -0.000149,
+# match-bootstrap 95% CI [-0.000205, -0.000096]), ECE 0.001252 ->
+# 0.001175; enabled by default. See
+# reports/milestone-14-model-improvements.md.
 LOADINGS = np.array(
     [
-        [-0.887, 0.317, 0.308, 0.599, 0.978, 1.048, 1.147, -0.842, 0.102, 0.130],
-        [0.204, 0.156, 0.051, -0.296, -0.602, -0.397, -0.601, 0.935, -0.041, 0.090],
+        [-1.0105, 0.4740, 0.3912, 0.6016, 1.0326, 1.0468, 0.9596, -0.9218, 0.1444, 0.1822],
+        [0.1266, 0.0942, 0.5137, -0.2562, -0.3846, -0.3933, -0.6278, 0.5732, -0.0658, -0.0811],
     ],
     dtype=np.float64,
 )
@@ -59,15 +65,20 @@ INNINGS_DRIFT_SD = 0.01  # scoring factor drift across the innings break
 # 1.302280 -> 1.302013 (diff -0.000267, match-bootstrap 95% CI
 # [-0.000393, -0.000139]), ECE 0.00253 -> 0.00199; enabled by default.
 # See reports/milestone-12-mens-odi.md.
+# Milestone 14 refit against the shipped ODI model (remaining-resource
+# + weather, 5 seeds): loadings fitted on 2024 only, scales
+# 0.03/0.12/0.005 selected by 2024 replay. 2025 gate passed: log loss
+# 1.300991 -> 1.300872 (diff -0.000119, CI [-0.000180, -0.000065]),
+# ECE 0.001896 -> 0.001800; enabled by default.
 ODI_LOADINGS = np.array(
     [
-        [-1.0742, 0.9334, 0.2147, 0.6223, 0.7495, 1.0561, 1.2283, -0.8809, -0.0463, 0.0971],
-        [-0.2026, 0.0383, 0.3939, -0.2227, -0.5941, -0.4156, -0.5036, 0.7909, -0.0142, 0.2287],
+        [-0.5746, 0.4575, 0.2366, 0.6208, 0.7262, 1.0540, 1.0572, -0.8389, 0.0407, 0.1205],
+        [-0.1331, -0.1892, 0.1616, -0.2875, -0.4658, -0.4140, -0.2906, 0.9453, 0.0716, 0.1007],
     ],
     dtype=np.float64,
 )
-ODI_PRIOR_SD = np.array([0.04, 0.12], dtype=np.float64)
-ODI_INNINGS_DRIFT_SD = 0.01
+ODI_PRIOR_SD = np.array([0.03, 0.12], dtype=np.float64)
+ODI_INNINGS_DRIFT_SD = 0.005
 ODI_GATE_PASSED = True
 
 # Men's Test/first-class constants (Milestone 13): loadings fitted on

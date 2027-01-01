@@ -74,10 +74,42 @@ _VENUE_TEAM_PREFIXES = (
 )
 
 
+# Milestone 14 families, each its own ablation group so a family can be
+# gated per format (PROTOCOL.md). rem_* splits batting/bowling so each
+# half can ship independently.
+BASE_FEATURE_GROUPS: tuple[str, ...] = (
+    "state",
+    "career",
+    "form",
+    "matchup",
+    "venue_team",
+)
+M14_FEATURE_GROUPS: tuple[str, ...] = (
+    "remaining_bat",
+    "remaining_bowl",
+    "experience",
+    "venue_physics",
+    "attributes",
+    "age",
+)
+
+
 def feature_group(column: str) -> str:
     """Assign a feature column to exactly one ablation group."""
     if column in EXCLUDED_FEATURES:
         return "excluded"
+    if column.startswith("rem_bat_"):
+        return "remaining_bat"
+    if column.startswith("rem_bowl_"):
+        return "remaining_bowl"
+    if column.startswith("exp_"):
+        return "experience"
+    if column.startswith("venue_altitude_") or column == "venue_coord_precision":
+        return "venue_physics"
+    if column.startswith("attr_"):
+        return "attributes"
+    if column.startswith("age_"):
+        return "age"
     if column.startswith(_VENUE_TEAM_PREFIXES):
         return "venue_team"
     if column.startswith(_MATCHUP_PREFIX):
@@ -93,7 +125,7 @@ def feature_group(column: str) -> str:
 
 FEATURE_GROUPS: dict[str, list[str]] = {
     group: [c for c in FEATURE_COLUMNS if feature_group(c) == group]
-    for group in ("state", "career", "form", "matchup", "venue_team", "excluded")
+    for group in (*BASE_FEATURE_GROUPS, *M14_FEATURE_GROUPS, "excluded")
 }
 
 # Cumulative ablation ladder. The final step adds the last group, so it is
@@ -103,10 +135,30 @@ ABLATION_LADDER: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("+ career", ("state", "career")),
     ("+ recent form", ("state", "career", "form")),
     ("+ matchup", ("state", "career", "form", "matchup")),
-    ("+ venue/team (full)", ("state", "career", "form", "matchup", "venue_team")),
+    ("+ venue/team (shipped-equivalent)", BASE_FEATURE_GROUPS),
+    ("+ remaining batting", (*BASE_FEATURE_GROUPS, "remaining_bat")),
+    ("+ remaining bowling", (*BASE_FEATURE_GROUPS, "remaining_bat", "remaining_bowl")),
+    (
+        "+ experience/workload",
+        (*BASE_FEATURE_GROUPS, "remaining_bat", "remaining_bowl", "experience"),
+    ),
+    (
+        "+ venue physics",
+        (*BASE_FEATURE_GROUPS, "remaining_bat", "remaining_bowl", "experience", "venue_physics"),
+    ),
+    (
+        "+ attributes/age (full)",
+        (*BASE_FEATURE_GROUPS, *M14_FEATURE_GROUPS),
+    ),
 )
 
 MODEL_FEATURE_COLUMNS: list[str] = [c for c in FEATURE_COLUMNS if c not in EXCLUDED_FEATURES]
+
+# Pre-Milestone-14 shipped feature set: the reference arm for M14 family
+# ablations (columns_for_groups(BASE_FEATURE_GROUPS) in FEATURE order).
+SHIPPED_FEATURE_COLUMNS: list[str] = [
+    c for c in MODEL_FEATURE_COLUMNS if feature_group(c) in BASE_FEATURE_GROUPS
+]
 
 
 def columns_for_groups(groups: tuple[str, ...]) -> list[str]:

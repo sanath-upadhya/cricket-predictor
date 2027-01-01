@@ -124,6 +124,7 @@ def encode_history(
     deliveries: pl.DataFrame,
     players: pl.DataFrame,
     venues: pl.DataFrame,
+    match_weather: pl.DataFrame | None = None,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Encode pre-2026 history (one format) into index + typed arrays.
 
@@ -379,8 +380,26 @@ def encode_history(
                 "innings": innings_entries,
             }
         )
+    # Milestone 14: actual per-match ODI morning weather, held fixed in
+    # the counterfactual. Absent (old bundles / T20) -> median path.
+    weather_columns: list[str] = []
+    if match_weather is not None and match_weather.height:
+        from cricket_predictor.enrichment.weather import ODI_MATCH_WEATHER_COLUMNS
+
+        weather_columns = [c for c in ODI_MATCH_WEATHER_COLUMNS if c in match_weather.columns]
+        by_match = {row["match_id"]: row for row in match_weather.iter_rows(named=True)}
+        weather_matrix = np.full((len(match_rows), len(weather_columns)), np.nan, dtype=np.float32)
+        for order, row in enumerate(match_rows):
+            entry = by_match.get(row["match_id"])
+            if entry is None:
+                continue
+            for j, column in enumerate(weather_columns):
+                if entry[column] is not None:
+                    weather_matrix[order, j] = float(entry[column])
+        arrays["match_weather"] = weather_matrix
     index = {
         "format": HISTORY_FORMAT,
+        "match_weather_columns": weather_columns,
         "match_format": match_format,
         "players": player_ids,
         "player_names": player_names,
@@ -400,9 +419,12 @@ def write_history(
     players: pl.DataFrame,
     venues: pl.DataFrame,
     prefix: str = "history",
+    match_weather: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Write history files into a bundle ``data/`` directory."""
-    index, arrays = encode_history(matches, deliveries, players, venues)
+    index, arrays = encode_history(
+        matches, deliveries, players, venues, match_weather=match_weather
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output_dir / f"{prefix}.npz", **arrays)
     (output_dir / f"{prefix}_index.json").write_text(json.dumps(index, sort_keys=True))
@@ -410,6 +432,11 @@ def write_history(
         "history_matches": len(index["matches"]),
         "history_deliveries": int(len(arrays["innings"])),
         "history_eligible": sum(1 for m in index["matches"] if m["eligible"]),
+        "history_weather_matches": int(
+            np.nansum(arrays["match_weather"][:, 0] > 0)
+            if "match_weather" in arrays and arrays["match_weather"].shape[1]
+            else 0
+        ),
     }
 
 
@@ -460,6 +487,21 @@ class HistoryStore:
         with np.load(arrays_path) as loaded:
             arrays = {name: loaded[name] for name in loaded.files}
         return cls(index, arrays)
+
+    def weather_for(self, order: int) -> dict[str, float] | None:
+        """Actual per-match ODI weather for a match, or None (median)."""
+        columns = self.index.get("match_weather_columns") or []
+        matrix = self.arrays.get("match_weather")
+        if not columns or matrix is None or order >= len(matrix):
+            return None
+        weather = {
+            column: float(matrix[order, j])
+            for j, column in enumerate(columns)
+            if not np.isnan(matrix[order, j])
+        }
+        if weather.get("wx_available", 0.0) <= 0:
+            return None
+        return weather
 
     # -- basic lookups ---------------------------------------------------
     def player_name(self, player_id: str) -> str:
@@ -684,6 +726,8 @@ class HistoryStore:
         bowling_pool: list[str] | tuple[str, ...],
         batting_team: str,
         bowling_team: str,
+        batting_xi: list[str] | tuple[str, ...] | None = None,
+        bowling_xi: list[str] | tuple[str, ...] | None = None,
     ) -> SnapshotBundle:
         """Prior-match snapshots as of the match date, exactly.
 
@@ -694,7 +738,15 @@ class HistoryStore:
         aggregates produces the snapshot dicts, so shrinkage formulas
         are the Milestone 2 ones by construction.
         """
-        cache_key = (order, tuple(batting_order), tuple(bowling_pool), batting_team, bowling_team)
+        cache_key = (
+            order,
+            tuple(batting_order),
+            tuple(bowling_pool),
+            batting_team,
+            bowling_team,
+            tuple(batting_xi or ()),
+            tuple(bowling_xi or ()),
+        )
         cached = self._snapshot_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -811,11 +863,56 @@ class HistoryStore:
                 from collections import deque
 
                 prior.player_recent_matches[player_id] = deque(dates)
+                # Milestone 14 experience/workload, reconstructed
+                # exactly from the encoded prefix. Limited-overs
+                # histories only: match end = match date.
+                prior.player_first_match[player_id] = dates[0]
+                prior.player_last_match_end[player_id] = dates[-1]
+                workload = []
+                batter_innings = 0
+                bowler_innings = 0
+                for match_order in prior_orders:
+                    start = int(self._match_start[match_order])
+                    stop = int(self._match_start[match_order + 1])
+                    if stop <= start:
+                        workload.append((self._dates[match_order], 0, 0))
+                        continue
+                    sl = slice(start, stop)
+                    match_flags = a["flags"][sl]
+                    match_non_super = (match_flags & _FLAG_SUPER) == 0
+                    faced = int(
+                        (
+                            match_non_super
+                            & ((match_flags & _FLAG_WIDE) == 0)
+                            & (a["striker"][sl] == player_idx)
+                        ).sum()
+                    )
+                    bowled = int(
+                        (
+                            match_non_super
+                            & ((match_flags & _FLAG_LEGAL) != 0)
+                            & (a["bowler"][sl] == player_idx)
+                        ).sum()
+                    )
+                    workload.append((self._dates[match_order], faced, bowled))
+                    innings_here = a["innings"][sl][match_non_super]
+                    batted_mask = (a["striker"][sl] == player_idx) | (
+                        a["non_striker"][sl] == player_idx
+                    )
+                    batter_innings += len(set(innings_here[batted_mask[match_non_super]].tolist()))
+                    bowler_innings += len(
+                        set(innings_here[(a["bowler"][sl] == player_idx)[match_non_super]].tolist())
+                    )
+                prior.player_workload[player_id] = workload
+                prior.batter_innings_prior[player_id] = batter_innings
+                prior.bowler_innings_prior[player_id] = bowler_innings
 
-        for player_id in dict.fromkeys([*batting_order, *bowling_pool]):
+        batter_ids = list(dict.fromkeys([*batting_order, *(batting_xi or ())]))
+        bowler_ids = list(dict.fromkeys([*bowling_pool, *(bowling_xi or ())]))
+        for player_id in dict.fromkeys([*batter_ids, *bowler_ids]):
             appearance(self.player_index.get(player_id, -1))
 
-        for player_id in batting_order:
+        for player_id in batter_ids:
             idx = self.player_index.get(player_id, -1)
             if idx < 0:
                 continue
@@ -845,7 +942,7 @@ class HistoryStore:
                     )
                 )
             prior.batter_form[player_id] = form
-        for player_id in bowling_pool:
+        for player_id in bowler_ids:
             idx = self.player_index.get(player_id, -1)
             if idx < 0:
                 continue
@@ -903,6 +1000,8 @@ class HistoryStore:
             batting_team,
             bowling_team,
             competition_id=competition,
+            batting_xi=list(batting_xi) if batting_xi else None,
+            bowling_xi=list(bowling_xi) if bowling_xi else None,
         )
         if len(self._snapshot_cache) > 32:
             self._snapshot_cache.clear()
@@ -974,7 +1073,24 @@ def innings_setup(
     bowling_team = store.teams[inn["bowling_team"]]
     actual_order, pool, actual_plan = _order_and_pool(store, order, innings_number)
     order_list = batting_order or actual_order
-    snapshot = store.snapshot_bundle(order, order_list, pool, batting_team, bowling_team)
+    # Actual XIs from the encoded squads (first 11 listed), known.
+    batting_squad = (
+        match["team1_players"] if inn["batting_team"] == match["team1"] else match["team2_players"]
+    )
+    bowling_squad = (
+        match["team2_players"] if inn["batting_team"] == match["team1"] else match["team1_players"]
+    )
+    batting_xi = [store.players[i] for i in batting_squad[:11] if i >= 0]
+    bowling_xi = [store.players[i] for i in bowling_squad[:11] if i >= 0]
+    snapshot = store.snapshot_bundle(
+        order,
+        order_list,
+        pool,
+        batting_team,
+        bowling_team,
+        batting_xi=batting_xi,
+        bowling_xi=bowling_xi,
+    )
     venue_id = store.venues[match["venue"]][0] if match["venue"] >= 0 else None
     context = InningsContext(
         batting_team=batting_team,
@@ -996,9 +1112,14 @@ def innings_setup(
         match_format=store.match_format,
         bowling_plan=bowling_plan if bowling_plan is not None else actual_plan,
         bowler_priority=tuple(pool),
+        batting_xi=tuple(batting_xi),
+        bowling_xi=tuple(bowling_xi),
+        batting_xi_known=True,
+        bowling_xi_known=True,
         snapshot=snapshot,
         match_id=match["id"],
         match_date=match["date"],
+        weather=store.weather_for(order) if store.match_format == "ODI" else None,
     )
     return InningsSetup(
         context=context,
@@ -1860,6 +1981,17 @@ def run_whatif(
         "chase_method": chase_method,
         "dp": dp_info,
         "conditions": conditions,
+        "weather": (
+            {
+                "available": True,
+                "source": "actual-match-weather",
+                "attribution": "Weather data by Open-Meteo.com (CC BY 4.0)",
+            }
+            if setup.context.weather
+            else {"available": False, "source": "median"}
+        )
+        if store.match_format == "ODI"
+        else None,
         "unedited": unedited_summary,
         "edited": edited_summary,
         "delta": delta,
@@ -1875,6 +2007,15 @@ def run_whatif(
             "remainder, unless the edit swaps not-yet-batted positions.",
             "Player form/skill snapshots are point-in-time as of the match "
             "date (prior matches only); 2026 is excluded from the history.",
+            (
+                "ODI morning weather is the actual match-day weather, held "
+                "fixed across both branches."
+                if setup.context.weather
+                else "ODI weather unavailable for this match/bundle; typical "
+                "(median) conditions are used in both branches."
+            )
+            if store.match_format == "ODI"
+            else "Weather features are not used for this format.",
             "Early branch points produce wide distributions — that width "
             "is the honest answer, not a defect.",
         ],

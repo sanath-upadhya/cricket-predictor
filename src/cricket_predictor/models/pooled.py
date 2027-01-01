@@ -106,7 +106,10 @@ import numpy as np
 import polars as pl
 
 from cricket_predictor.competitions import FULL_MEMBER_TEAMS, split_team_key
-from cricket_predictor.enrichment.weather import TEST_WEATHER_FEATURE_COLUMNS
+from cricket_predictor.enrichment.weather import (
+    ODI_WEATHER_FEATURE_COLUMNS,
+    TEST_WEATHER_FEATURE_COLUMNS,
+)
 from cricket_predictor.evaluation.metrics import (
     OUTCOME_CLASSES,
     bootstrap_log_loss_diff,
@@ -119,6 +122,8 @@ from cricket_predictor.models.neural import (
     DEFAULT_SEEDS,
     ENTITY_COLUMNS,
     NEURAL_CONFIG,
+    _build_model,
+    _class_prior_logits,
     _predict_logits,
     _require_torch,
     _train_one,
@@ -130,8 +135,12 @@ from cricket_predictor.models.neural import (
     softmax,
 )
 from cricket_predictor.models.train import (
+    BASE_FEATURE_GROUPS,
+    M14_FEATURE_GROUPS,
     MODEL_FEATURE_COLUMNS,
+    SHIPPED_FEATURE_COLUMNS,
     OneHotFeatureEncoder,
+    columns_for_groups,
     conditional_mean_runs,
 )
 
@@ -139,6 +148,7 @@ logger = logging.getLogger("cricket_predictor.models")
 
 VARIANTS: tuple[str, ...] = ("all", "restricted")
 ODI_VARIANTS: tuple[str, ...] = ("pooled", "odi_only")
+ODI_WEATHER_VARIANT = "pooled_weather"
 ODI_NONINFERIORITY_MARGIN = 0.002
 TEST_VARIANTS: tuple[str, ...] = ("pooled", "test_only", "pooled_weather")
 TEST_NONINFERIORITY_MARGIN = 0.002
@@ -209,6 +219,122 @@ def variant_mask(frame: pl.DataFrame, variant: str) -> np.ndarray:
         ]
     )
     return (competition != "t20i") | full
+
+
+# Columns added to FEATURE_COLUMNS after the shipped T20 model trained
+# (Milestone 12 format state). The shipped T20 encoder does not carry
+# them, so the per-format "shipped" preset below excludes them for T20;
+# without this, copied T20 seeds 42-44 would be encoder-incompatible
+# with new ensemble seeds. ODI/Test shipped encoders match the shipped
+# groups exactly (Test plus TEST_EXTRA_COLUMNS via extra_columns).
+SHIPPED_FORMAT_EXCLUSIONS: dict[str, tuple[str, ...]] = {
+    "t20": (
+        "overs_per_innings",
+        "innings_total_legal_balls",
+        "legal_balls_remaining_fraction",
+        "is_shortened_innings",
+        "estimated_ball_age_overs",
+        "bowler_balls_remaining_allowance",
+        "wickets_balls_resource",
+    ),
+}
+
+_ENTITY_TABULAR_EXCLUSIONS = ("batting_team", "bowling_team", "competition")
+
+
+def shipped_feature_columns(format_name: str = "t20") -> list[str]:
+    """Exact shipped tabular columns for a format (encoder order)."""
+    excluded = set(_ENTITY_TABULAR_EXCLUSIONS) | set(SHIPPED_FORMAT_EXCLUSIONS.get(format_name, ()))
+    return [c for c in SHIPPED_FEATURE_COLUMNS if c not in excluded]
+
+
+def resolve_feature_columns(
+    feature_groups: tuple[str, ...] | None, format_name: str = "t20"
+) -> list[str] | None:
+    """Tabular columns for an ablation feature-group selection.
+
+    ``None`` keeps the default pooled columns (full current feature
+    set). Otherwise groups are BASE_FEATURE_GROUPS / M14_FEATURE_GROUPS
+    names, plus the ``shipped`` preset token: the exact shipped columns
+    for the format (see SHIPPED_FORMAT_EXCLUSIONS), with any additional
+    groups appended in model-column order. Milestone 14 family
+    ablations are e.g. ``("shipped", "remaining_bat", "remaining_bowl")``
+    vs the shipped reference predictions. Entity identity columns are
+    never tabular (embeddings only).
+    """
+    if feature_groups is None:
+        return None
+    known = {*BASE_FEATURE_GROUPS, *M14_FEATURE_GROUPS, "shipped"}
+    unknown = [g for g in feature_groups if g not in known]
+    if unknown:
+        raise ValueError(f"Unknown feature groups {unknown}; expected subset of {sorted(known)}")
+    if not feature_groups:
+        raise ValueError("feature_groups must be non-empty when given")
+    columns: list[str] = []
+    if "shipped" in feature_groups:
+        columns.extend(shipped_feature_columns(format_name))
+    rest = tuple(g for g in feature_groups if g != "shipped")
+    if rest:
+        for column in columns_for_groups(rest):
+            if column not in _ENTITY_TABULAR_EXCLUSIONS and column not in columns:
+                columns.append(column)
+    if not columns:
+        raise ValueError("feature_groups selected no columns")
+    return columns
+
+
+def _load_reference_predictions(
+    path: str | Path, prefix: str, validation: pl.DataFrame
+) -> np.ndarray:
+    """Saved shipped 2025 probabilities aligned to validation rows.
+
+    Joins on delivery_id (never positional: artifact dirs do not share
+    row order) and fails loudly on any missing/duplicate row.
+    """
+    ref_path = Path(path)
+    if not ref_path.is_file():
+        raise ValueError(f"Reference predictions not found: {ref_path}")
+    columns = [f"{prefix}_p_{outcome}" for outcome in OUTCOME_CLASSES]
+    frame = pl.read_parquet(ref_path)
+    missing = [c for c in ["delivery_id", *columns] if c not in frame.columns]
+    if missing:
+        raise ValueError(f"Reference predictions {ref_path} missing columns {missing}")
+    if frame["delivery_id"].n_unique() != frame.height:
+        raise ValueError(f"Reference predictions {ref_path} have duplicate delivery_id rows")
+    joined = validation.select(pl.col("delivery_id").cast(pl.String)).join(
+        frame.select([pl.col("delivery_id").cast(pl.String), *columns]),
+        on="delivery_id",
+        how="left",
+    )
+    if joined.height != validation.height or joined[columns[0]].null_count():
+        raise ValueError(f"Reference predictions {ref_path} do not cover every 2025 validation row")
+    return joined.select(columns).to_numpy().astype(np.float64)
+
+
+def _gate_vs_reference(
+    y: np.ndarray,
+    proba: np.ndarray,
+    reference: np.ndarray,
+    runs: np.ndarray,
+    mean_runs: np.ndarray,
+    match_ids: np.ndarray,
+) -> dict[str, Any]:
+    """Milestone 14 gate: bootstrap CI below 0 and ECE worsening <= 0.002."""
+    boot = bootstrap_log_loss_diff(y, proba, reference, match_ids)
+    metrics = summarise(y, proba, runs, mean_runs)
+    ref_metrics = summarise(y, reference, runs, mean_runs)
+    return {
+        **boot,
+        "log_loss": metrics["log_loss"],
+        "reference_log_loss": ref_metrics["log_loss"],
+        "ece": metrics["binned_ece"],
+        "reference_ece": ref_metrics["binned_ece"],
+        "ece_tolerance": WEATHER_ECE_TOLERANCE,
+        "passed": bool(
+            boot["ci_95_high"] < 0
+            and metrics["binned_ece"] <= ref_metrics["binned_ece"] + WEATHER_ECE_TOLERANCE
+        ),
+    }
 
 
 def _encoder_to_json(encoder: OneHotFeatureEncoder) -> dict[str, Any]:
@@ -418,7 +544,28 @@ def train_pooled(
     format_name: str = "t20",
     extra_columns: tuple[str, ...] = (),
     weather_columns: tuple[str, ...] = (),
+    feature_groups: tuple[str, ...] | None = None,
+    selected_epochs_override: int | dict[str, int] | None = None,
+    reference_predictions: str | Path | None = None,
+    reference_prefix: str | None = None,
 ) -> dict[str, Any]:
+    """Train pooled variants; Milestone 14 options are keyword-only.
+
+    ``feature_groups`` selects an ablation column subset (see
+    ``resolve_feature_columns``; ``"shipped"`` = exact shipped columns).
+    ``selected_epochs_override`` freezes the final-phase epoch count
+    (int, or per-variant dict) instead of the inner median, so adding
+    ensemble seeds 45/46 cannot invalidate resumed seeds 42-44 trained
+    at the shipped count; inner runs still run for temperature fitting
+    and their best epochs are recorded, not used for selection.
+    ``reference_predictions`` + ``reference_prefix`` gate each variant
+    against saved shipped 2025 probabilities (joined on delivery_id)
+    instead of a retrained comparator variant, so single-variant
+    ablation / weather / seed-expansion runs need no comparator.
+    Inner-year (2024) predictions are persisted for every trained
+    variant (particle-filter refit input), per variant and top-level
+    for the primary variant.
+    """
     torch = _require_torch()
     if threads is not None:
         torch.set_num_threads(threads)
@@ -490,18 +637,30 @@ def train_pooled(
         "format": format_name,
         "config": {k: list(v) if isinstance(v, tuple) else v for k, v in config.items()},
         "seeds": list(seeds),
+        "feature_groups": list(feature_groups) if feature_groups else None,
+        "selected_epochs_override": selected_epochs_override,
+        "reference_predictions": str(reference_predictions) if reference_predictions else None,
+        "reference_prefix": reference_prefix,
         "eligible_rows": frame.height,
         "validation_rows": int(validation_mask.sum()),
         "variants": {},
     }
     predictions: dict[str, np.ndarray] = {}
+    seed_subset_predictions: dict[str, np.ndarray] = {}
 
+    base_columns = resolve_feature_columns(feature_groups, format_name)
+    if base_columns is None:
+        base_columns = list(POOLED_FEATURE_COLUMNS)
     for variant in variants:
         variant_started = time.monotonic()
         variant_columns = [
-            *POOLED_FEATURE_COLUMNS,
-            *extra_columns,
-            *(weather_columns if variant == "pooled_weather" else ()),
+            *base_columns,
+            *[c for c in extra_columns if c not in base_columns],
+            *(
+                [c for c in weather_columns if c not in base_columns]
+                if variant == "pooled_weather"
+                else []
+            ),
         ]
         included = variant_mask(frame, variant)
         masks = {
@@ -542,9 +701,18 @@ def train_pooled(
         for seed in seeds:
             run_path = variant_dir / f"inner_seed{seed}.json"
             if run_path.is_file():
-                inner_runs.append(json.loads(run_path.read_text()))
+                resumed = json.loads(run_path.read_text())
+                if resumed.get("seed") != seed:
+                    raise ValueError(
+                        f"{run_path} records seed {resumed.get('seed')}, expected {seed}; "
+                        "refusing existence-keyed resume of a mismatched run"
+                    )
+                inner_runs.append(resumed)
                 log_event(
-                    logger, logging.INFO, "job.progress", f"{variant} inner seed={seed} resumed"
+                    logger,
+                    logging.INFO,
+                    "job.progress",
+                    f"{variant} inner seed={seed} resumed",
                 )
                 continue
             run = _train_one(
@@ -576,13 +744,23 @@ def train_pooled(
         del inner_data, inner_prepared, inner_encoder, inner_vocabs
         gc.collect()
         _malloc_trim()
-        selected_epochs = int(np.median([r["best_epoch"] for r in inner_runs]))
+        median_epochs = int(np.median([r["best_epoch"] for r in inner_runs]))
+        override = (
+            selected_epochs_override.get(variant)
+            if isinstance(selected_epochs_override, dict)
+            else selected_epochs_override
+        )
+        if override is not None and int(override) < 1:
+            raise ValueError(f"selected_epochs_override must be >= 1, got {override}")
+        selected_epochs = int(override) if override is not None else median_epochs
         log_event(
             logger,
             logging.INFO,
             "job.progress",
             f"{variant}: inner best epochs {[r['best_epoch'] for r in inner_runs]}, "
-            f"selected {selected_epochs}",
+            f"selected {selected_epochs}"
+            + (f" (frozen override; inner median {median_epochs})" if override else ""),
+            flush=True,
         )
 
         # Final phase: retrain on all pre-2025 variant rows.
@@ -594,6 +772,16 @@ def train_pooled(
         }
         final_vocab_sizes = {c: len(v) for c, v in final_vocabs.items()}
         tabular_dim = len(final_encoder.feature_names_)
+        existing_encoder = variant_dir / "encoder.json"
+        if existing_encoder.is_file():
+            existing_columns = json.loads(existing_encoder.read_text()).get("columns")
+            if existing_columns != variant_columns:
+                raise ValueError(
+                    f"{existing_encoder} columns do not match this run's variant "
+                    "columns; resumed checkpoints would be encoder-incompatible. "
+                    "Train into a fresh output directory or match the feature "
+                    "selection (e.g. --feature-groups shipped,...)."
+                )
         (variant_dir / "encoder.json").write_text(
             json.dumps(_encoder_to_json(final_encoder), indent=2, sort_keys=True) + "\n"
         )
@@ -614,12 +802,50 @@ def train_pooled(
             checkpoint_path = variant_dir / f"full_seed{seed}.pt"
             inner_logits_path = variant_dir / f"inner_year_logits_seed{seed}.npy"
             if run_path.is_file() and logits_path.is_file() and checkpoint_path.is_file():
-                final_runs.append(json.loads(run_path.read_text()))
+                resumed = json.loads(run_path.read_text())
+                if resumed.get("seed") != seed:
+                    raise ValueError(
+                        f"{run_path} records seed {resumed.get('seed')}, expected {seed}"
+                    )
+                if abs(float(resumed["temperature"]) - float(inner_run["temperature"])) > 1e-9:
+                    raise ValueError(
+                        f"{run_path} temperature {resumed['temperature']} does not match "
+                        f"inner seed {seed} temperature {inner_run['temperature']}; "
+                        "refusing existence-keyed resume of a mismatched run"
+                    )
+                recorded_epochs = resumed.get("selected_epochs")
+                if recorded_epochs is not None and int(recorded_epochs) != selected_epochs:
+                    raise ValueError(
+                        f"{run_path} was trained at {recorded_epochs} epochs, this run "
+                        f"selected {selected_epochs}; freeze selected_epochs to the "
+                        "resumed value or train into a fresh output directory"
+                    )
+                final_runs.append(resumed)
                 validation_logits.append(np.load(logits_path))
                 if inner_logits_path.is_file():
                     inner_year_logits.append(np.load(inner_logits_path))
+                else:
+                    # Backfill 2024 logits from the resumed checkpoint
+                    # (e.g. copied shipped T20 seeds have none) so the
+                    # particle-filter refit gets the exact ensemble.
+                    model = _build_model(
+                        tabular_dim,
+                        final_vocab_sizes,
+                        "full",
+                        config,
+                        _class_prior_logits(final_data["full_train"]["y"]),
+                    )
+                    model.load_state_dict(torch.load(checkpoint_path, weights_only=True))
+                    inner_logits = _predict_logits(model, _view(final_prepared, inner_year_mask))
+                    np.save(inner_logits_path, inner_logits.astype(np.float32))
+                    inner_year_logits.append(inner_logits)
+                    del model
+                    gc.collect()
                 log_event(
-                    logger, logging.INFO, "job.progress", f"{variant} final seed={seed} resumed"
+                    logger,
+                    logging.INFO,
+                    "job.progress",
+                    f"{variant} final seed={seed} resumed",
                 )
                 continue
             run = _train_one(
@@ -637,12 +863,15 @@ def train_pooled(
             logits = _predict_logits(run["model"], final_data["validation"])
             torch.save(run["model"].state_dict(), checkpoint_path)
             np.save(logits_path, logits.astype(np.float32))
-            if format_name in ("odi", "test") and variant == "pooled":
-                inner_logits = _predict_logits(run["model"], _view(final_prepared, inner_year_mask))
-                np.save(inner_logits_path, inner_logits.astype(np.float32))
-                inner_year_logits.append(inner_logits)
+            # Inner-year (2024) logits for every trained variant: the
+            # particle-filter refit needs the exact shipping ensemble
+            # (ODI pooled_weather included), not only "pooled".
+            inner_logits = _predict_logits(run["model"], _view(final_prepared, inner_year_mask))
+            np.save(inner_logits_path, inner_logits.astype(np.float32))
+            inner_year_logits.append(inner_logits)
             entry = {
                 "seed": seed,
+                "selected_epochs": selected_epochs,
                 "temperature": inner_run["temperature"],
                 "runtime_seconds": run["runtime_seconds"],
                 "validation_log_loss_raw": summarise(y_val, softmax(logits), runs_val, mean_runs)[
@@ -667,11 +896,17 @@ def train_pooled(
             axis=0,
         )
         predictions[f"pooled_{variant}"] = scaled_ensemble
-        if (
-            format_name in ("odi", "test")
-            and variant == "pooled"
-            and len(inner_year_logits) == len(seeds)
-        ):
+        if len(seeds) > 3:
+            # 5-vs-3 seed gate input: first-three-seed subset ensemble
+            # (seeds are passed shipped-first, e.g. 42,43,44,45,46).
+            seed_subset_predictions[f"pooled_{variant}_first3"] = np.mean(
+                [
+                    apply_temperature(logits, run["temperature"])
+                    for logits, run in zip(validation_logits[:3], final_runs[:3], strict=True)
+                ],
+                axis=0,
+            )
+        if len(inner_year_logits) == len(seeds):
             inner_scaled = np.mean(
                 [
                     apply_temperature(logits, run["temperature"])
@@ -691,14 +926,23 @@ def train_pooled(
             )
             for i, outcome in enumerate(OUTCOME_CLASSES):
                 inner_frame = inner_frame.with_columns(
-                    pl.Series(f"pooled_pooled_p_{outcome}", inner_scaled[:, i])
+                    pl.Series(f"pooled_{variant}_p_{outcome}", inner_scaled[:, i])
                 )
-            inner_frame.write_parquet(output / "inner_year_predictions.parquet")
+            inner_frame.write_parquet(variant_dir / "inner_year_predictions.parquet")
+            primary_variant = (
+                "pooled_weather"
+                if "pooled_weather" in variants
+                else "pooled"
+                if "pooled" in variants
+                else variants[0]
+            )
+            if variant == primary_variant:
+                inner_frame.write_parquet(output / "inner_year_predictions.parquet")
             log_event(
                 logger,
                 logging.INFO,
                 "job.progress",
-                f"persisted 2024 predictions {inner_frame.height:,} rows",
+                f"persisted 2024 predictions ({variant}) {inner_frame.height:,} rows",
             )
         variant_metrics = summarise(y_val, scaled_ensemble, runs_val, mean_runs)
         results["variants"][variant] = {
@@ -706,6 +950,8 @@ def train_pooled(
             "inner_train_rows": int(masks["inner_train"].sum()),
             "inner_validation_rows": int(masks["inner_validation"].sum()),
             "selected_epochs": selected_epochs,
+            "selected_epochs_frozen": override is not None,
+            "feature_columns": variant_columns,
             "inner_runs": [{k: v for k, v in r.items() if k != "history"} for r in inner_runs],
             "final_runs": final_runs,
             "tabular_dim": tabular_dim,
@@ -729,7 +975,15 @@ def train_pooled(
             frame,
             years < 2025,
             validation_mask,
-            columns=[*LOGISTIC_FEATURE_COLUMNS, *extra_columns],
+            columns=[
+                *(
+                    [c for c in base_columns if c not in ("batting_team", "bowling_team")]
+                    + (["competition"] if "competition" not in base_columns else [])
+                    if feature_groups is not None
+                    else LOGISTIC_FEATURE_COLUMNS
+                ),
+                *[c for c in extra_columns if c not in base_columns],
+            ],
         )
         log_event(logger, logging.INFO, "job.progress", "logistic baseline done")
         results["baselines"] = {
@@ -748,30 +1002,33 @@ def train_pooled(
     validation = frame.filter(pl.Series(validation_mask))
     if format_name == "odi":
         # ODI non-inferiority gate: pooled vs ODI-only on ODI 2025 rows.
+        # Single-variant Milestone 14 runs (weather/ablation) skip it and
+        # gate against saved reference predictions instead.
         odi_rows = (validation["competition_id"] == "odi").to_numpy()
-        boot = bootstrap_log_loss_diff(
-            y_val[odi_rows],
-            predictions["pooled_pooled"][odi_rows],
-            predictions["pooled_odi_only"][odi_rows],
-            validation["match_id"].to_numpy()[odi_rows],
-        )
-        results["odi_gate"] = {
-            **boot,
-            "margin": ODI_NONINFERIORITY_MARGIN,
-            "passed": bool(boot["ci_95_high"] < ODI_NONINFERIORITY_MARGIN),
-            "odi_log_loss_pooled": summarise(
+        if "pooled_pooled" in predictions and "pooled_odi_only" in predictions:
+            boot = bootstrap_log_loss_diff(
                 y_val[odi_rows],
                 predictions["pooled_pooled"][odi_rows],
-                runs_val[odi_rows],
-                mean_runs,
-            )["log_loss"],
-            "odi_log_loss_odi_only": summarise(
-                y_val[odi_rows],
                 predictions["pooled_odi_only"][odi_rows],
-                runs_val[odi_rows],
-                mean_runs,
-            )["log_loss"],
-        }
+                validation["match_id"].to_numpy()[odi_rows],
+            )
+            results["odi_gate"] = {
+                **boot,
+                "margin": ODI_NONINFERIORITY_MARGIN,
+                "passed": bool(boot["ci_95_high"] < ODI_NONINFERIORITY_MARGIN),
+                "odi_log_loss_pooled": summarise(
+                    y_val[odi_rows],
+                    predictions["pooled_pooled"][odi_rows],
+                    runs_val[odi_rows],
+                    mean_runs,
+                )["log_loss"],
+                "odi_log_loss_odi_only": summarise(
+                    y_val[odi_rows],
+                    predictions["pooled_odi_only"][odi_rows],
+                    runs_val[odi_rows],
+                    mean_runs,
+                )["log_loss"],
+            }
         results["list_a_log_loss"] = {
             variant: summarise(
                 y_val[~odi_rows],
@@ -782,31 +1039,33 @@ def train_pooled(
             for variant in variants
         }
     if format_name == "test":
-        # Test non-inferiority gate: pooled vs Test-only on Test 2025 rows.
+        # Test non-inferiority gate: pooled vs Test-only on Test 2025
+        # rows. Single-variant Milestone 14 runs skip it (reference gate).
         test_rows = (validation["competition_id"] == "test").to_numpy()
-        boot = bootstrap_log_loss_diff(
-            y_val[test_rows],
-            predictions["pooled_pooled"][test_rows],
-            predictions["pooled_test_only"][test_rows],
-            validation["match_id"].to_numpy()[test_rows],
-        )
-        results["test_gate"] = {
-            **boot,
-            "margin": TEST_NONINFERIORITY_MARGIN,
-            "passed": bool(boot["ci_95_high"] < TEST_NONINFERIORITY_MARGIN),
-            "test_log_loss_pooled": summarise(
+        if "pooled_pooled" in predictions and "pooled_test_only" in predictions:
+            boot = bootstrap_log_loss_diff(
                 y_val[test_rows],
                 predictions["pooled_pooled"][test_rows],
-                runs_val[test_rows],
-                mean_runs,
-            )["log_loss"],
-            "test_log_loss_test_only": summarise(
-                y_val[test_rows],
                 predictions["pooled_test_only"][test_rows],
-                runs_val[test_rows],
-                mean_runs,
-            )["log_loss"],
-        }
+                validation["match_id"].to_numpy()[test_rows],
+            )
+            results["test_gate"] = {
+                **boot,
+                "margin": TEST_NONINFERIORITY_MARGIN,
+                "passed": bool(boot["ci_95_high"] < TEST_NONINFERIORITY_MARGIN),
+                "test_log_loss_pooled": summarise(
+                    y_val[test_rows],
+                    predictions["pooled_pooled"][test_rows],
+                    runs_val[test_rows],
+                    mean_runs,
+                )["log_loss"],
+                "test_log_loss_test_only": summarise(
+                    y_val[test_rows],
+                    predictions["pooled_test_only"][test_rows],
+                    runs_val[test_rows],
+                    mean_runs,
+                )["log_loss"],
+            }
         results["fc_log_loss"] = {
             variant: summarise(
                 y_val[~test_rows],
@@ -816,7 +1075,7 @@ def train_pooled(
             )["log_loss"]
             for variant in variants
         }
-        if "pooled_pooled_weather" in predictions:
+        if "pooled_pooled_weather" in predictions and "pooled_pooled" in predictions:
             # Weather gate (predeclared): primary rows are Test
             # internationals 2025; overall diff is secondary.
             weather_boot = bootstrap_log_loss_diff(
@@ -854,6 +1113,86 @@ def train_pooled(
                     and ece_weather <= ece_pooled + WEATHER_ECE_TOLERANCE
                 ),
             }
+    # Milestone 14 reference-prediction gate: each variant (and its
+    # first-three-seed subset) vs saved shipped 2025 probabilities on
+    # identical rows. No comparator variant training required. Primary
+    # subset rows are ODI/Test internationals for those formats.
+    if reference_predictions is not None:
+        if not reference_prefix:
+            raise ValueError("reference_prefix is required with reference_predictions")
+        reference_proba = _load_reference_predictions(
+            reference_predictions, reference_prefix, validation
+        )
+        primary_competition = {"odi": "odi", "test": "test"}.get(format_name)
+        primary_rows = (
+            (validation["competition_id"] == primary_competition).to_numpy()
+            if primary_competition
+            else None
+        )
+        match_ids = validation["match_id"].to_numpy()
+        competitions = validation["competition_id"].to_numpy()
+        results["reference_gate"] = {}
+        gate_inputs = {f"pooled_{v}": predictions[f"pooled_{v}"] for v in variants}
+        gate_inputs.update(seed_subset_predictions)
+        for name, proba in gate_inputs.items():
+            entry = _gate_vs_reference(
+                y_val, proba, reference_proba, runs_val, mean_runs, match_ids
+            )
+            if primary_rows is not None and primary_rows.any():
+                entry["primary"] = {
+                    "competition_id": primary_competition,
+                    **_gate_vs_reference(
+                        y_val[primary_rows],
+                        proba[primary_rows],
+                        reference_proba[primary_rows],
+                        runs_val[primary_rows],
+                        mean_runs,
+                        match_ids[primary_rows],
+                    ),
+                }
+            entry["per_competition"] = {}
+            for competition_id in sorted(set(competitions.tolist())):
+                rows = competitions == competition_id
+                entry["per_competition"][competition_id] = {
+                    "matches": int(len(set(match_ids[rows].tolist()))),
+                    "log_loss": summarise(y_val[rows], proba[rows], runs_val[rows], mean_runs)[
+                        "log_loss"
+                    ],
+                    "reference_log_loss": summarise(
+                        y_val[rows], reference_proba[rows], runs_val[rows], mean_runs
+                    )["log_loss"],
+                }
+            results["reference_gate"][name] = entry
+            print(
+                f"reference gate {name}: log loss {entry['log_loss']:.4f} vs "
+                f"{entry['reference_log_loss']:.4f}, passed={entry['passed']}",
+                flush=True,
+            )
+    if seed_subset_predictions:
+        # 5-vs-3 seed gate within this run (full ensemble vs first
+        # three seeds), same CI/ECE rule; factorial with weather for
+        # ODI (weather effect is the first3-vs-reference entry above).
+        match_ids = validation["match_id"].to_numpy()
+        results["seed_subset_gate"] = {}
+        for name, subset_proba in seed_subset_predictions.items():
+            variant = name.removeprefix("pooled_").removesuffix("_first3")
+            results["seed_subset_gate"][variant] = {
+                "subset_seeds": list(seeds[:3]),
+                "full_seeds": list(seeds),
+                **_gate_vs_reference(
+                    y_val,
+                    predictions[f"pooled_{variant}"],
+                    subset_proba,
+                    runs_val,
+                    mean_runs,
+                    match_ids,
+                ),
+            }
+            subset_metrics = summarise(y_val, subset_proba, runs_val, mean_runs)
+            results["variants"][variant]["first3_metrics"] = {
+                k: subset_metrics[k]
+                for k in ("log_loss", "brier_wicket", "brier_boundary", "binned_ece")
+            }
     # Baseline gate per major competition.
     results["baseline_gate"] = {}
     for variant in variants:
@@ -883,39 +1222,99 @@ def train_pooled(
 
     if format_name == "test":
         baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
-        single = bool(results["test_gate"]["passed"] and baseline_passed)
-        weather_passed = bool(results.get("weather_gate", {}).get("passed"))
-        results["shipping"] = {
-            "variant": "pooled_weather" if weather_passed else "pooled",
-            "dual_bundle": not single,
-            "weather_enabled": weather_passed,
-            "rule": (
-                "single pooled Test/first-class model"
-                + (" with weather features (weather gate passed)" if weather_passed else "")
-                + ": Test non-inferiority and baseline gates passed"
-                if single
-                else "dual within format: test_only model for Test "
-                "internationals, pooled model for first-class "
-                "(gate failure reported, not hidden)"
-                + (
-                    "; weather gate passed for the pooled route"
-                    if weather_passed
-                    else "; weather stays off (gate not passed)"
-                )
-            ),
-        }
+        if "test_gate" in results:
+            single = bool(results["test_gate"]["passed"] and baseline_passed)
+            weather_passed = bool(results.get("weather_gate", {}).get("passed"))
+            results["shipping"] = {
+                "variant": "pooled_weather" if weather_passed else "pooled",
+                "dual_bundle": not single,
+                "weather_enabled": weather_passed,
+                "rule": (
+                    "single pooled Test/first-class model"
+                    + (" with weather features (weather gate passed)" if weather_passed else "")
+                    + ": Test non-inferiority and baseline gates passed"
+                    if single
+                    else "dual within format: test_only model for Test "
+                    "internationals, pooled model for first-class "
+                    "(gate failure reported, not hidden)"
+                    + (
+                        "; weather gate passed for the pooled route"
+                        if weather_passed
+                        else "; weather stays off (gate not passed)"
+                    )
+                ),
+            }
+        else:
+            # Milestone 14 single-variant run: shipping is the trained
+            # variant; the reference gate verdict is recorded, not hidden.
+            variant = "pooled_weather" if "pooled_weather" in variants else variants[0]
+            gate = results.get("reference_gate", {}).get(f"pooled_{variant}", {})
+            results["shipping"] = {
+                "variant": variant,
+                "dual_bundle": False,
+                "weather_enabled": bool(variant == "pooled_weather" and gate.get("passed")),
+                "rule": (
+                    "Milestone 14 single-variant run; reference gate "
+                    + ("passed" if gate.get("passed") else "not passed/unmeasured")
+                    + " vs saved shipped predictions (see reference_gate)"
+                ),
+            }
     elif format_name == "odi":
-        baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
-        single = bool(results["odi_gate"]["passed"] and baseline_passed)
+        if "odi_gate" in results and "pooled_weather" not in variants:
+            baseline_passed = results["baseline_gate"].get("pooled", {}).get("passed", True)
+            single = bool(results["odi_gate"]["passed"] and baseline_passed)
+            results["shipping"] = {
+                "variant": "pooled",
+                "dual_bundle": not single,
+                "weather_enabled": False,
+                "rule": (
+                    "single pooled ODI/List A model: ODI non-inferiority and baseline gates passed"
+                    if single
+                    else "dual within format: odi_only model for ODI "
+                    "internationals, pooled model for List A competitions "
+                    "(gate failure reported, not hidden)"
+                ),
+            }
+        else:
+            # Milestone 14: ODI weather (gate predeclared/passed in the
+            # ablation; repo-trained ensemble re-gated vs the saved
+            # Milestone 12 reference) or a single-variant ablation.
+            variant = "pooled_weather" if "pooled_weather" in variants else variants[0]
+            gate = results.get("reference_gate", {}).get(f"pooled_{variant}", {})
+            first3_gate = results.get("reference_gate", {}).get(f"pooled_{variant}_first3", {})
+            weather_gate_passed = bool(
+                variant == "pooled_weather"
+                and (first3_gate.get("passed") if first3_gate else gate.get("passed"))
+            )
+            results["shipping"] = {
+                "variant": variant,
+                "dual_bundle": False,
+                "weather_enabled": weather_gate_passed,
+                "rule": (
+                    "single pooled ODI/List A model"
+                    + (
+                        " with morning weather features (Milestone 14; "
+                        "re-gate vs Milestone 12 reference "
+                        + ("passed" if weather_gate_passed else "FAILED - do not ship weather")
+                        + ")"
+                        if variant == "pooled_weather"
+                        else "; Milestone 14 single-variant run, reference gate "
+                        + ("passed" if gate.get("passed") else "not passed/unmeasured")
+                    )
+                ),
+            }
+    elif reference_predictions is not None or len(variants) == 1:
+        # Milestone 14 single-variant / reference-gated T20 run: no IPL
+        # comparator retraining; verdict lives in reference_gate.
+        variant = variants[0]
+        gate = results.get("reference_gate", {}).get(f"pooled_{variant}", {})
         results["shipping"] = {
-            "variant": "pooled",
-            "dual_bundle": not single,
+            "variant": variant,
+            "dual_bundle": False,
             "rule": (
-                "single pooled ODI/List A model: ODI non-inferiority and baseline gates passed"
-                if single
-                else "dual within format: odi_only model for ODI "
-                "internationals, pooled model for List A competitions "
-                "(gate failure reported, not hidden)"
+                "Milestone 14 single-variant run; reference gate "
+                + ("passed" if gate.get("passed") else "not passed/unmeasured")
+                + " vs saved shipped predictions (see reference_gate)"
             ),
         }
     else:
@@ -1029,18 +1428,42 @@ def train_odi(
     seeds: tuple[int, ...] = DEFAULT_SEEDS,
     threads: int | None = 4,
     config: dict | None = None,
+    weather_features_path: str | Path | None = None,
+    variants: tuple[str, ...] | None = None,
+    baselines: bool = True,
+    feature_groups: tuple[str, ...] | None = None,
+    selected_epochs_override: int | dict[str, int] | None = None,
+    reference_predictions: str | Path | None = None,
+    reference_prefix: str | None = None,
 ) -> dict[str, Any]:
-    """Train men's ODI/List A pooled vs ODI-only models (Milestone 12)."""
+    """Train men's ODI/List A models (Milestone 12 + 14 weather).
 
+    Default is the Milestone 12 pooled vs ODI-only pair. When
+    ``weather_features_path`` is given (features parquet carrying the
+    ODI weather columns, from ``build-odi-weather-features``) the
+    default variant is ``pooled_weather`` only, mirroring ``train_test``;
+    pass ``variants`` explicitly for any other combination. Milestone 14
+    options (feature-group subsets, frozen epochs, reference gate) pass
+    through to ``train_pooled``.
+    """
+
+    path = weather_features_path or features_path
+    chosen = variants or ((ODI_WEATHER_VARIANT,) if weather_features_path else ODI_VARIANTS)
     return train_pooled(
-        features_path,
+        path,
         output_dir,
-        variants=ODI_VARIANTS,
+        variants=chosen,
         seeds=seeds,
         threads=threads,
         config=config,
         ipl_reference_predictions=None,
+        baselines=baselines,
         format_name="odi",
+        weather_columns=tuple(ODI_WEATHER_FEATURE_COLUMNS),
+        feature_groups=feature_groups,
+        selected_epochs_override=selected_epochs_override,
+        reference_predictions=reference_predictions,
+        reference_prefix=reference_prefix,
     )
 
 
@@ -1053,13 +1476,19 @@ def train_test(
     config: dict | None = None,
     weather_features_path: str | Path | None = None,
     variants: tuple[str, ...] | None = None,
+    baselines: bool = True,
+    feature_groups: tuple[str, ...] | None = None,
+    selected_epochs_override: int | dict[str, int] | None = None,
+    reference_predictions: str | Path | None = None,
+    reference_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Train men's Test/first-class models (Milestone 13).
 
     When ``weather_features_path`` is given it must be a features parquet
     carrying the base + TEST_EXTRA + weather columns; all variants train
     from it (non-weather variants simply do not select the weather
-    columns) so every variant sees identical rows.
+    columns) so every variant sees identical rows. Milestone 14 options
+    pass through to ``train_pooled``.
     """
 
     path = weather_features_path or features_path
@@ -1072,7 +1501,12 @@ def train_test(
         threads=threads,
         config={**TEST_CONFIG, **(config or {})},
         ipl_reference_predictions=None,
+        baselines=baselines,
         format_name="test",
         extra_columns=tuple(TEST_EXTRA_COLUMNS),
         weather_columns=tuple(TEST_WEATHER_FEATURE_COLUMNS),
+        feature_groups=feature_groups,
+        selected_epochs_override=selected_epochs_override,
+        reference_predictions=reference_predictions,
+        reference_prefix=reference_prefix,
     )

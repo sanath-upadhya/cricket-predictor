@@ -937,6 +937,12 @@ function MatchupLab({ metadata }: { metadata: Metadata }) {
         snapshots are as of the end of 2025 (men's T20, ODI/List A and Test/first-class models). Use{" "}
         <strong>Copy share link</strong> to share a scenario.
       </p>
+      {formatOf(metadata, competition) === "ODI" && metadata.odi_weather_enabled && (
+        <p className="note">
+          The ODI model uses morning weather when available (live matches);
+          manual simulations use typical (median) conditions.
+        </p>
+      )}
       {formatOf(metadata, competition) === "T20" && (<PresetBar presets={presets} getShareUrl={() => buildShareUrl("matchup", snapshotEntries)} />)}
       <div className="grid">
         <div className="card form form-card">
@@ -1260,6 +1266,12 @@ function Simulator({ metadata }: { metadata: Metadata }) {
         most recent XI (end of 2025). Use <strong>Copy share link</strong> to
         share a scenario.
       </p>
+      {formatOf(metadata, competition) === "ODI" && metadata.odi_weather_enabled && (
+        <p className="note">
+          The ODI model uses morning weather when available (live matches);
+          manual simulations use typical (median) conditions.
+        </p>
+      )}
       {formatOf(metadata, competition) === "T20" && (<PresetBar presets={presets} getShareUrl={() => buildShareUrl("simulator", snapshotEntries)} />)}
       <div className="grid">
         <div className="card form form-card">
@@ -1690,6 +1702,9 @@ function ModelReport() {
           <p><strong>Training:</strong> {report.odi.training_window}</p>
           <p><strong>Validation:</strong> {report.odi.validation_window}</p>
           <p><strong>Pooling gate:</strong> {report.odi.gate}</p>
+          {report.odi.weather_gate && (
+            <p><strong>Weather gate:</strong> {report.odi.weather_gate}</p>
+          )}
           <p><strong>Particle filter:</strong> {report.odi.particle_filter}</p>
           <table>
             <thead><tr><th>Model</th><th>Log loss ↓</th><th>ECE ↓</th></tr></thead>
@@ -1731,6 +1746,11 @@ function ModelReport() {
               </tbody>
             </table>
           )}
+          {report.odi.data_sources?.map((s) => (
+            <p key={s.name} className="note">
+              <strong>{s.name}</strong> — {s.licence}. {s.use}
+            </p>
+          ))}
           <ul>
             {report.odi.limitations.map((item) => (
               <li key={item}>{item}</li>
@@ -1921,6 +1941,18 @@ function Live() {
                           {pred.mapping.venue_known === false && "; venue not in model history (league-average priors)"}.
                         </p>
                       )}
+                      {pred.weather?.available && (
+                        <p className="note">
+                          ODI morning weather included. Weather data by{" "}
+                          <a href="https://open-meteo.com">Open-Meteo.com</a> (CC BY 4.0).
+                        </p>
+                      )}
+                      {pred.weather && !pred.weather.available && (
+                        <p className="note">
+                          ODI weather unavailable for this venue; typical (median)
+                          conditions used.
+                        </p>
+                      )}
                     </>
                   ) : (
                     <p className="note">{pred?.reason ?? d.predictions_reason}</p>
@@ -2015,7 +2047,9 @@ export default function App() {
       <footer>
         <p>
           Ball-by-ball data: <a href="https://cricsheet.org">Cricsheet</a> (Open
-          Data Commons Attribution License). Personal, non-commercial project.
+          Data Commons Attribution License). Weather data by{" "}
+          <a href="https://open-meteo.com">Open-Meteo.com</a> (CC BY 4.0).
+          Personal, non-commercial project.
           Probabilities are model estimates — see the Model Report for held-out
           performance and limitations.
         </p>

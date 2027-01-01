@@ -646,6 +646,42 @@ fallback if bundle automation is not set up yet.
    pre-v0.9.0 image while the v6 bundle is in place.
 
 
+### Milestone 14 bundle (format v7, model improvements) safe sequence
+
+The v1.1.0 image reads bundle formats **v2-v7**; older images reject
+v7, so order matters exactly as for v6: **image first, bundle second**.
+Primary path with automated bundle deploys:
+
+1. Merge the Milestone 14 PR, cut tag `v1.1.0` on the merge commit,
+   wait for the release workflow to publish the image.
+2. Upload `cricket-serving-bundle-v7.zip` as a release asset on
+   `v1.1.0` (release edit page, assets box; the uploaded filename and
+   size appearing is the success signal). The zip contains
+   `serving-bundle/` with `bundle_format_version: 7`,
+   `model_version: m14-t20-odi-test-v1`, `odi_weather_enabled: true`,
+   T20/ODI `ensemble_seeds` 42-46, Test 42-44, and
+   `test_draw_recalibration_enabled: false` (draw tables inert).
+3. Land the descriptor PR generated with:
+
+   ```bash
+   python3 deploy/bundle_descriptor.py cricket-serving-bundle-v7.zip \
+       --release-tag v1.1.0 --whatif-formats ODI,T20 \
+       > deploy/bundle-release.json
+   ```
+
+   (What-if stays limited-overs only, so expected formats remain
+   `ODI,T20`.) The deployer proves the running image can read v7
+   before swapping, so image-first ordering is enforced.
+4. Verify health shows `m14-t20-odi-test-v1`, metadata formats
+   T20/ODI/TEST and `"whatif_formats":["ODI","T20"]`, an ODI manual
+   simulation shows the weather attribution (typical/median
+   conditions), and the Model Report shows the Milestone 14 numbers.
+   Manual fallback is the Milestone 13 sequence with v7 paths;
+   `--force-recreate` is required (bundle read only at startup).
+5. Rollback: restore the previous descriptor (bundle v6) and/or pin
+   the previous image; the v1.1.0 image reads the v6 bundle. Never
+   pin a pre-v1.1.0 image while the v7 bundle is in place.
+
 ## Rollback
 
 A release that fails its health check rolls back automatically. To roll

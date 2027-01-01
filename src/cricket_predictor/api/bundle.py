@@ -79,7 +79,7 @@ from cricket_predictor.api.report_data import MODEL_VERSION
 
 SEALED_FROM = date(2026, 1, 1)
 SNAPSHOT_AS_OF = date(2026, 1, 1)
-BUNDLE_FORMAT_VERSION = 6
+BUNDLE_FORMAT_VERSION = 7
 UNKNOWN_KEY = "__unknown__"
 
 REQUIRED_FILES = (
@@ -92,6 +92,29 @@ REQUIRED_FILES = (
     "state/event_table.npz",
     "data/metadata.json",
 )
+
+
+def _reference_metadata() -> dict[str, Any]:
+    """Milestone 14 reference tables for bundle metadata (v7+).
+
+    Venue physics (Open-Meteo Elevation / Copernicus DEM, CC BY) and
+    player attributes (Wikidata CC0 via Cricsheet register ID join).
+    Old bundles lack these keys; serving treats them as unknown.
+    """
+    from cricket_predictor.features.reference import (
+        load_player_attributes,
+        load_venue_physics,
+    )
+
+    return {
+        "venue_physics": load_venue_physics(),
+        "player_attributes": load_player_attributes(),
+        "reference_attribution": (
+            "Venue altitude: Open-Meteo Elevation API / Copernicus DEM "
+            "GLO-90 (CC BY 4.0). Player attributes: Wikidata (CC0) "
+            "joined via Cricsheet Register (ODC-BY) identifiers."
+        ),
+    }
 
 
 class BundleError(RuntimeError):
@@ -421,6 +444,7 @@ def _build_legacy_bundle(
     )
 
     metadata = _build_metadata(matches, deliveries, players, venues)
+    metadata.update(_reference_metadata())
     (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
 
     files = {}
@@ -457,8 +481,83 @@ def _build_legacy_bundle(
     }
 
 
+def _checkpoint_seeds(model_dir: Path) -> list[int]:
+    seeds = []
+    for path in model_dir.glob("full_seed*.pt"):
+        stem = path.stem.removeprefix("full_seed")
+        if stem.isdigit():
+            seeds.append(int(stem))
+    return sorted(seeds)
+
+
+def _validate_ensemble_seeds(bundle: Path, manifest: dict[str, Any], version: int) -> None:
+    """Exact seed-set validation (Milestone 14 bundle v7).
+
+    Manifest ``ensemble_seeds`` must name every route present, and for
+    each route the checkpoint files and metrics ``final_runs`` must
+    match that seed list exactly (no stray/missing seeds). Required
+    for v7; validated when present on older bundles.
+    """
+    routes = ["pooled"]
+    if manifest.get("dual_bundle"):
+        routes.append("ipl")
+    if version in (5, 6, 7):
+        routes.append("odi_pooled")
+        if manifest.get("odi_dual_bundle"):
+            routes.append("odi_only")
+    if version in (6, 7):
+        routes.append("test_pooled")
+        if manifest.get("test_dual_bundle"):
+            routes.append("test_only")
+    ensemble_seeds = manifest.get("ensemble_seeds")
+    if ensemble_seeds is None:
+        if version == 7:
+            raise BundleError(
+                f"Serving bundle at {bundle} manifest lacks ensemble_seeds "
+                "(required for bundle v7); rebuild it."
+            )
+        return
+    if not isinstance(ensemble_seeds, dict) or set(ensemble_seeds) != set(routes):
+        raise BundleError(
+            f"Serving bundle at {bundle} ensemble_seeds routes "
+            f"{sorted(ensemble_seeds) if isinstance(ensemble_seeds, dict) else ensemble_seeds!r} "
+            f"do not match bundle routes {sorted(routes)}; rebuild it."
+        )
+    for route in routes:
+        declared = ensemble_seeds[route]
+        if (
+            not isinstance(declared, list)
+            or not declared
+            or len(set(declared)) != len(declared)
+            or not all(isinstance(seed, int) for seed in declared)
+        ):
+            raise BundleError(
+                f"Serving bundle at {bundle} ensemble_seeds[{route!r}] is not a "
+                f"non-empty unique seed list: {declared!r}."
+            )
+        checkpoints = _checkpoint_seeds(bundle / "models" / route)
+        if checkpoints != sorted(declared):
+            raise BundleError(
+                f"Serving bundle at {bundle} route {route} checkpoints {checkpoints} "
+                f"do not match manifest ensemble_seeds {sorted(declared)}; rebuild it."
+            )
+        metrics = json.loads((bundle / "models" / route / "metrics.json").read_text())
+        final_runs = (
+            metrics.get("final_runs")
+            or ((metrics.get("variants") or {}).get("full") or {}).get("final_runs")
+            or []
+        )
+        metric_seeds = sorted(run.get("seed") for run in final_runs)
+        if metric_seeds != sorted(declared):
+            raise BundleError(
+                f"Serving bundle at {bundle} route {route} metrics final_runs seeds "
+                f"{metric_seeds} do not match manifest ensemble_seeds "
+                f"{sorted(declared)}; rebuild it."
+            )
+
+
 def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Validate a bundle directory (format v2-v6) and return its manifest."""
+    """Validate a bundle directory (format v2-v7) and return its manifest."""
     bundle = Path(bundle_dir)
     manifest_path = bundle / "manifest.json"
     if not manifest_path.is_file():
@@ -469,13 +568,13 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("bundle_format_version", 2)
-    if version not in (2, 3, 4, 5, 6):
+    if version not in (2, 3, 4, 5, 6, 7):
         raise BundleError(
             f"Serving bundle at {bundle} has unsupported bundle_format_version "
-            f"{version!r} (this image reads v2-v6); deploy a newer image "
+            f"{version!r} (this image reads v2-v7); deploy a newer image "
             "or restore the previous bundle."
         )
-    if version in (3, 4, 5, 6):
+    if version in (3, 4, 5, 6, 7):
         # Manifest is authoritative: a dual bundle must carry the IPL
         # route, and a non-dual bundle must not carry a stray one. Silent
         # fallback would defeat the IPL non-inferiority gate.
@@ -493,10 +592,10 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             "state/event_table.npz",
             "data/metadata.json",
         ]
-        if version in (4, 5, 6):
+        if version in (4, 5, 6, 7):
             # v4 adds the what-if historical match index (pre-2026 only).
             required += ["data/history.npz", "data/history_index.json"]
-        if version in (5, 6):
+        if version in (5, 6, 7):
             required += [
                 "models/odi_pooled/encoder.json",
                 "models/odi_pooled/vocabs.json",
@@ -527,7 +626,7 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                     f"Serving bundle at {bundle} is non-dual for ODI in its "
                     "manifest but carries an odi_only route; rebuild it."
                 )
-        if version == 6:
+        if version in (6, 7):
             required += [
                 "models/test_pooled/encoder.json",
                 "models/test_pooled/vocabs.json",
@@ -538,6 +637,14 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                 "state/test_time_budget.npz",
                 "state/test_follow_on.json",
             ]
+            policy_path = bundle / "state" / "test_draw_policy.json"
+            if policy_path.is_file():
+                # Optional M14 tables: must parse as a DrawPolicy, but
+                # old bundles without the file still load (M13 policy).
+                from cricket_predictor.simulator.test_match import load_draw_policy
+
+                if load_draw_policy(bundle) is None:
+                    raise BundleError(f"Serving bundle at {bundle} has an unreadable draw policy.")
             test_dual = manifest.get("test_dual_bundle")
             if not isinstance(test_dual, bool):
                 raise BundleError(
@@ -578,7 +685,7 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             raise BundleError(f"Serving bundle at {bundle} has no pooled checkpoints; rebuild it.")
         if dual and not sorted((bundle / "models" / "ipl").glob("full_seed*.pt")):
             raise BundleError(f"Serving bundle at {bundle} has no IPL checkpoints; rebuild it.")
-        if version in (5, 6):
+        if version in (5, 6, 7):
             if not sorted((bundle / "models" / "odi_pooled").glob("full_seed*.pt")):
                 raise BundleError(f"Serving bundle at {bundle} has no ODI checkpoints; rebuild it.")
             if manifest.get("odi_dual_bundle") and not sorted(
@@ -587,7 +694,7 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                 raise BundleError(
                     f"Serving bundle at {bundle} has no odi_only checkpoints; rebuild it."
                 )
-        if version == 6:
+        if version in (6, 7):
             if not sorted((bundle / "models" / "test_pooled").glob("full_seed*.pt")):
                 raise BundleError(
                     f"Serving bundle at {bundle} has no Test checkpoints; rebuild it."
@@ -598,6 +705,46 @@ def check_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                 raise BundleError(
                     f"Serving bundle at {bundle} has no test_only checkpoints; rebuild it."
                 )
+        _validate_ensemble_seeds(bundle, manifest, version)
+        if version == 7:
+            if not isinstance(manifest.get("odi_weather_enabled"), bool):
+                raise BundleError(
+                    f"Serving bundle at {bundle} manifest lacks a boolean "
+                    "odi_weather_enabled flag (required for bundle v7)."
+                )
+            if not manifest.get("weather_source"):
+                raise BundleError(
+                    f"Serving bundle at {bundle} manifest lacks weather_source "
+                    "attribution (required for bundle v7)."
+                )
+        if manifest.get("odi_weather_enabled"):
+            if not (bundle / "data" / "venues_odi.json").is_file():
+                raise BundleError(
+                    f"Serving bundle at {bundle} enables ODI weather but lacks "
+                    "data/venues_odi.json; rebuild it."
+                )
+            from cricket_predictor.enrichment.weather import ODI_WEATHER_FEATURE_COLUMNS
+
+            encoder = json.loads((bundle / "models" / "odi_pooled" / "encoder.json").read_text())
+            missing_weather = [
+                c for c in ODI_WEATHER_FEATURE_COLUMNS if c not in encoder.get("columns", [])
+            ]
+            if missing_weather:
+                raise BundleError(
+                    f"Serving bundle at {bundle} enables ODI weather but the ODI "
+                    f"encoder lacks weather columns {missing_weather}; rebuild it."
+                )
+        elif manifest.get("odi_weather_enabled") is False and version in (5, 6, 7):
+            from cricket_predictor.enrichment.weather import ODI_WEATHER_FEATURE_COLUMNS
+
+            encoder_path = bundle / "models" / "odi_pooled" / "encoder.json"
+            if encoder_path.is_file():
+                encoder = json.loads(encoder_path.read_text())
+                if any(c in encoder.get("columns", []) for c in ODI_WEATHER_FEATURE_COLUMNS):
+                    raise BundleError(
+                        f"Serving bundle at {bundle} ODI encoder carries weather "
+                        "columns but manifest odi_weather_enabled is false; rebuild it."
+                    )
         return manifest
     if (bundle / "models" / "pooled").exists():
         raise BundleError(
@@ -887,7 +1034,7 @@ def _load_bundle_tables(
 
 def _copy_variant_model(
     artifacts: Path, metrics: dict[str, Any], variant: str, model_dir: Path
-) -> None:
+) -> list[int]:
     """Copy one trained variant's encoder/vocabs/checkpoints into the bundle."""
 
     variant_dir = artifacts / variant
@@ -911,6 +1058,7 @@ def _copy_variant_model(
         "final_runs": metrics["variants"][variant]["final_runs"],
     }
     (model_dir / "metrics.json").write_text(json.dumps(variant_metrics, indent=2, sort_keys=True))
+    return [int(seed) for seed in seeds]
 
 
 def _write_event_table(path: Path, deliveries: pl.DataFrame) -> None:
@@ -937,8 +1085,16 @@ def build_pooled_bundle(
     odi_artifact_dir: str | Path | None = None,
     test_data_dir: str | Path | None = None,
     test_artifact_dir: str | Path | None = None,
+    odi_venues_reference: str | Path = "data/reference/venues_odi.csv",
+    odi_match_weather_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build bundle v4 (T20), v5 (+ODI/List A) or v6 (+Test/first-class).
+    """Build bundle v4 (T20), v5 (+ODI/List A), v6/v7 (+Test/first-class).
+
+    Milestone 14 (v7): manifest records ``ensemble_seeds`` per route,
+    ``odi_weather_enabled`` and ``weather_source`` attribution; the ODI
+    shipping variant comes from the ODI metrics (``pooled_weather``
+    when the weather re-gate passed) and ``data/venues_odi.json`` plus
+    per-match ODI weather in the what-if history ship with the bundle.
 
     Dual design: when the pooled model failed the IPL gate
     (``metrics.json`` shipping.dual_bundle), ``ipl_bundle_dir`` must point
@@ -1046,6 +1202,7 @@ def build_pooled_bundle(
         "final_runs": metrics["variants"][variant]["final_runs"],
     }
     (model_dir / "metrics.json").write_text(json.dumps(variant_metrics, indent=2, sort_keys=True))
+    ensemble_seeds: dict[str, list[int]] = {"pooled": [int(seed) for seed in seeds]}
 
     if dual:
         previous = Path(ipl_bundle_dir)  # type: ignore[arg-type]
@@ -1055,6 +1212,7 @@ def build_pooled_bundle(
             shutil.copyfile(previous / "model" / name, ipl_model / name)
         for checkpoint in sorted((previous / "model").glob("full_seed*.pt")):
             shutil.copyfile(checkpoint, ipl_model / checkpoint.name)
+        ensemble_seeds["ipl"] = _checkpoint_seeds(ipl_model)
         ipl_state = output / "state" / "ipl"
         ipl_state.mkdir(parents=True)
         for name in ("snapshots.npz", "snapshots_index.json"):
@@ -1079,6 +1237,7 @@ def build_pooled_bundle(
     _release_memory()
     bundle_version = 4
     odi_dual = False
+    odi_weather_enabled = False
     odi_rows: dict[str, Any] = {}
     if odi_data_dir is not None and odi_artifact_dir is not None:
         from cricket_predictor.competitions import ODI_COMPETITIONS
@@ -1090,14 +1249,30 @@ def build_pooled_bundle(
                 f"{odi_metrics_path} not found; run `cricket-predictor train-odi` first"
             )
         odi_metrics = json.loads(odi_metrics_path.read_text())
-        odi_dual = bool(odi_metrics.get("shipping", {}).get("dual_bundle"))
+        odi_shipping = odi_metrics.get("shipping", {})
+        odi_dual = bool(odi_shipping.get("dual_bundle"))
+        odi_variant = odi_shipping.get("variant", "pooled")
+        odi_weather_enabled = bool(odi_shipping.get("weather_enabled"))
+        if odi_variant == "pooled_weather" and not odi_weather_enabled:
+            raise BundleError(
+                "ODI shipping variant is pooled_weather but weather_enabled is "
+                "false (re-gate failed); refusing to ship weather. Retrain or "
+                "ship the pooled variant."
+            )
+        if odi_weather_enabled and odi_variant != "pooled_weather":
+            raise BundleError(
+                f"ODI weather_enabled but shipping variant is {odi_variant!r}, "
+                "not pooled_weather; inconsistent metrics, rebuild training."
+            )
         o_matches, o_deliveries, o_players, o_venues = _load_bundle_tables(Path(odi_data_dir))
-        _copy_variant_model(odi_artifacts, odi_metrics, "pooled", output / "models" / "odi_pooled")
+        ensemble_seeds["odi_pooled"] = _copy_variant_model(
+            odi_artifacts, odi_metrics, odi_variant, output / "models" / "odi_pooled"
+        )
         odi_snapshot_rows = _write_pooled_snapshots(
             output, o_matches, o_deliveries, o_players["player_id"].to_list(), route="odi_pooled"
         )
         if odi_dual:
-            _copy_variant_model(
+            ensemble_seeds["odi_only"] = _copy_variant_model(
                 odi_artifacts, odi_metrics, "odi_only", output / "models" / "odi_only"
             )
             _write_pooled_snapshots(
@@ -1108,8 +1283,46 @@ def build_pooled_bundle(
                 route="odi_only",
             )
         _write_event_table(output / "state" / "event_table_odi.npz", o_deliveries)
+        # Venue coordinates for live forecast fetch, filtered to venues
+        # present in ODI metadata (unknown/new venue -> median path).
+        venues_reference = Path(odi_venues_reference)
+        if venues_reference.is_file():
+            from cricket_predictor.enrichment.weather import load_venue_reference
+
+            reference = load_venue_reference(venues_reference)
+            present = set(o_matches["venue_id"].unique().to_list())
+            venues_odi = {
+                row["venue_id"]: {
+                    "venue_id": row["venue_id"],
+                    "venue_name": row["venue_name"],
+                    "city": row["city"],
+                    "latitude": float(row["latitude"]),
+                    "longitude": float(row["longitude"]),
+                    "timezone": row["timezone"],
+                }
+                for row in reference.iter_rows(named=True)
+                if row["venue_id"] in present
+            }
+            (output / "data" / "venues_odi.json").write_text(json.dumps(venues_odi, sort_keys=True))
+        elif odi_weather_enabled:
+            raise BundleError(
+                f"{venues_reference} not found; ODI weather needs the venue "
+                "reference for live forecast fetch."
+            )
+        weather_path = (
+            Path(odi_match_weather_path)
+            if odi_match_weather_path
+            else Path(odi_data_dir) / "match_weather_odi.parquet"
+        )
+        match_weather = pl.read_parquet(weather_path) if weather_path.is_file() else None
         odi_history_rows = write_history(
-            output / "data", o_matches, o_deliveries, o_players, o_venues, prefix="history_odi"
+            output / "data",
+            o_matches,
+            o_deliveries,
+            o_players,
+            o_venues,
+            prefix="history_odi",
+            match_weather=match_weather,
         )
         odi_metadata = _build_pooled_metadata(
             o_matches,
@@ -1183,14 +1396,14 @@ def build_pooled_bundle(
         test_weather_enabled = bool(shipping_test.get("weather_enabled"))
         shipping_variant = shipping_test.get("variant", "pooled")
         t_matches, t_deliveries, t_players, t_venues = _load_bundle_tables(Path(test_data_dir))
-        _copy_variant_model(
+        ensemble_seeds["test_pooled"] = _copy_variant_model(
             test_artifacts, test_metrics, shipping_variant, output / "models" / "test_pooled"
         )
         test_snapshot_rows = _write_pooled_snapshots(
             output, t_matches, t_deliveries, t_players["player_id"].to_list(), route="test_pooled"
         )
         if test_dual:
-            _copy_variant_model(
+            ensemble_seeds["test_only"] = _copy_variant_model(
                 test_artifacts, test_metrics, "test_only", output / "models" / "test_only"
             )
             _write_pooled_snapshots(
@@ -1202,9 +1415,27 @@ def build_pooled_bundle(
             )
         _write_event_table(output / "state" / "event_table_test.npz", t_deliveries)
         budgets = fit_time_budget(t_matches, t_deliveries)
+        # Milestone 14 draw recalibration tables (fitted pre-2025 only;
+        # 2025 rows in t_matches/t_deliveries are filtered out inside
+        # fit_draw_policy). Legacy keys keep their M13 meaning so old
+        # images/services load this bundle unchanged and keep M13
+        # behaviour; the recalibration takes effect only when the
+        # service loads state/test_draw_policy.json and passes
+        # policy=... to simulate_test_match (gate-contingent).
+        from cricket_predictor.simulator.test_match import fit_draw_policy
+
+        draw_policy = fit_draw_policy(t_matches, t_deliveries)
+        rng = np.random.default_rng(20261230)
         np.savez_compressed(
             output / "state" / "test_time_budget.npz",
             **{f"lost_balls_{days}day": budgets[days].lost_balls_samples[days] for days in budgets},
+            **{
+                f"latent_lost_balls_{days}day": draw_policy.time_models[days].sample_lost(rng, 4000)
+                for days in draw_policy.time_models
+            },
+        )
+        (output / "state" / "test_draw_policy.json").write_text(
+            json.dumps(draw_policy.to_dict(), indent=2, sort_keys=True)
         )
         follow_on = fit_follow_on_rate(t_matches, t_deliveries)
         rates = {
@@ -1212,7 +1443,19 @@ def build_pooled_bundle(
             for key, entry in follow_on["buckets"].items()
         }
         (output / "state" / "test_follow_on.json").write_text(
-            json.dumps({"rates": rates, "fit": follow_on}, indent=2, sort_keys=True)
+            json.dumps(
+                {
+                    "rates": rates,
+                    "fit": follow_on,
+                    "model": (
+                        draw_policy.follow_on_model.to_dict()
+                        if draw_policy.follow_on_model
+                        else None
+                    ),
+                },
+                indent=2,
+                sort_keys=True,
+            )
         )
         test_metadata = _build_pooled_metadata(
             t_matches,
@@ -1256,6 +1499,31 @@ def build_pooled_bundle(
             "test_venues": t_venues.height,
             **{f"test_{k}": v for k, v in test_snapshot_rows.items()},
         }
+    metadata.update(_reference_metadata())
+    metadata["odi_weather_enabled"] = odi_weather_enabled
+    if bundle_version == BUNDLE_FORMAT_VERSION:
+        # Milestone 14 naming when the bundle actually carries M14
+        # inputs (weather, expanded ensembles, or M14 feature columns);
+        # a rebuild from shipped artifacts keeps the m13 name.
+        m14_prefixes = ("rem_", "exp_", "venue_altitude_", "attr_", "age_", "wx_temp_morning")
+        carries_m14 = odi_weather_enabled or any(
+            seeds_for_route != [42, 43, 44] for seeds_for_route in ensemble_seeds.values()
+        )
+        if not carries_m14:
+            for route in ensemble_seeds:
+                encoder_path = output / "models" / route / "encoder.json"
+                if encoder_path.is_file():
+                    columns = json.loads(encoder_path.read_text()).get("columns", [])
+                    if any(c.startswith(m14_prefixes) for c in columns):
+                        carries_m14 = True
+                        break
+        if carries_m14:
+            model_version = (
+                "m14-t20-odi-test-dual-v1"
+                if (dual or odi_dual or test_dual)
+                else "m14-t20-odi-test-v1"
+            )
+            metadata["model_version"] = model_version
     (output / "data" / "metadata.json").write_text(json.dumps(metadata, sort_keys=True))
 
     files = {}
@@ -1273,6 +1541,16 @@ def build_pooled_bundle(
         "odi_dual_bundle": odi_dual,
         "test_dual_bundle": test_dual,
         "test_weather_enabled": test_weather_enabled,
+        "odi_weather_enabled": odi_weather_enabled,
+        "weather_source": "Open-Meteo (CC BY 4.0)",
+        "ensemble_seeds": ensemble_seeds,
+        # M14 draw-recalibration tables are present in the bundle
+        # (state/test_draw_policy.json) but DISABLED: the 2025 gate
+        # was NO-SHIP (see reports/milestone-14-model-improvements.md),
+        # so the service must not load/pass the policy; policy=None
+        # reproduces M13 behaviour exactly.
+        "test_draw_recalibration_tables": bool(test_rows),
+        "test_draw_recalibration_enabled": False,
         "competitions": [c["competition_id"] for c in metadata["competitions"]],
         "built_at": datetime.now(UTC).isoformat(),
         "snapshot_as_of": "2026-01-01 (all data through calendar 2025)",
@@ -1296,6 +1574,8 @@ def build_pooled_bundle(
         "odi_dual_bundle": odi_dual,
         "test_dual_bundle": test_dual,
         "test_weather_enabled": test_weather_enabled,
+        "odi_weather_enabled": odi_weather_enabled,
+        "ensemble_seeds": ensemble_seeds,
         "rows": manifest["rows"],
         "total_bytes": manifest["total_bytes"],
         "files": sorted(files),
@@ -1312,8 +1592,10 @@ def build_bundle(
     odi_artifact_dir: str | Path | None = None,
     test_data_dir: str | Path | None = None,
     test_artifact_dir: str | Path | None = None,
+    odi_venues_reference: str | Path = "data/reference/venues_odi.csv",
+    odi_match_weather_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Build a serving bundle; pooled artifacts produce v4, +ODI v5, +Test v6."""
+    """Build a serving bundle; pooled artifacts produce v4, +ODI v5, +Test v7."""
 
     metrics_path = Path(artifact_dir) / "metrics.json"
     if metrics_path.is_file():
@@ -1328,5 +1610,7 @@ def build_bundle(
                 odi_artifact_dir=odi_artifact_dir,
                 test_data_dir=test_data_dir,
                 test_artifact_dir=test_artifact_dir,
+                odi_venues_reference=odi_venues_reference,
+                odi_match_weather_path=odi_match_weather_path,
             )
     return _build_legacy_bundle(data_dir, artifact_dir, output_dir)
